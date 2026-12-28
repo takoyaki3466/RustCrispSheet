@@ -856,6 +856,7 @@ impl InputModes {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::timing::frame(window);
         self.theme = Theme::current(&self.settings, window.appearance());
         // 裏の処理のために保留した入力を、使えるようになりしだい反映する。
         if !self.workspace.pending_commits.is_empty() {

@@ -13,7 +13,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TARGET = "x86_64-pc-windows-msvc"
-NAMES = re.compile(r"^(licen[sc]e|copying|copyright|notice|unlicense)", re.I)
+NAMES = re.compile(r"^(licen[sc]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
 
 
 def metadata() -> dict:

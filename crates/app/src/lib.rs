@@ -11,6 +11,7 @@ pub mod log;
 pub mod settings;
 pub mod system;
 pub mod theme;
+pub mod timing;
 pub mod views;
 pub mod widgets;
 
