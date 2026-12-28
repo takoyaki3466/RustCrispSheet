@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 formualizer = { version = "=0.18.0", default-features = false, features = ["eval", "workbook", "parse", "common", "system-clock"] }
+chrono = { version = "0.4", default-features = false }

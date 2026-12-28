@@ -10,4 +10,3 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-table_editor_core.workspace = true

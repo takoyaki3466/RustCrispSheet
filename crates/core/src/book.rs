@@ -1,0 +1,912 @@
+//! ブック。セルの中身・数式・履歴をまとめて持ち、変更はすべてここを通す。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use formualizer::eval::engine::EditorError;
+use formualizer::workbook::traits::CellData;
+use formualizer::{ASTNode, ExcelError, ReferenceType, Workbook, WorkbookConfig};
+
+use crate::address::{Axis, MAX_COLUMNS, Pos};
+use crate::history::{Change, Edit, Formula, History, SavedSheet, Step};
+use crate::input::{ColumnKind, Input, interpret};
+use crate::value::{Content, Value};
+
+/// セルの中身と、表示形式。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cell {
+    pub content: Content,
+    pub format: Option<Arc<str>>,
+}
+
+impl From<Content> for Cell {
+    fn from(content: Content) -> Self {
+        Self { content, format: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditError {
+    /// 数式の書き方の誤り。`position` は、数式の中の文字の番号（0から）。
+    Formula {
+        message: String,
+        position: Option<usize>,
+    },
+    /// 表の大きさの上限を超える。
+    OutOfRange,
+    NoSuchSheet,
+    /// シートの名前が使えない。理由を持つ。
+    SheetName(&'static str),
+    LastSheet,
+    /// エンジンの内部の失敗。
+    Engine(String),
+}
+
+impl fmt::Display for EditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EditError::Formula { message, .. } => f.write_str(message),
+            EditError::OutOfRange => f.write_str("表の端を超えるため、変更できません"),
+            EditError::NoSuchSheet => f.write_str("シートがありません"),
+            EditError::SheetName(reason) => f.write_str(reason),
+            EditError::LastSheet => f.write_str("最後のシートは削除できません"),
+            EditError::Engine(message) => write!(f, "変更できませんでした（{message}）"),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+impl From<ExcelError> for EditError {
+    fn from(error: ExcelError) -> Self {
+        EditError::Engine(error.to_string())
+    }
+}
+
+impl From<EditorError> for EditError {
+    fn from(error: EditorError) -> Self {
+        EditError::Engine(error.to_string())
+    }
+}
+
+impl From<formualizer::workbook::IoError> for EditError {
+    fn from(error: formualizer::workbook::IoError) -> Self {
+        EditError::Engine(error.to_string())
+    }
+}
+
+type Result<T> = std::result::Result<T, EditError>;
+
+struct Sheet {
+    name: String,
+    /// 数式のあるセル。
+    formulas: BTreeSet<Pos>,
+    formats: BTreeMap<Pos, Arc<str>>,
+    kinds: BTreeMap<u32, ColumnKind>,
+}
+
+impl Sheet {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            formulas: BTreeSet::new(),
+            formats: BTreeMap::new(),
+            kinds: BTreeMap::new(),
+        }
+    }
+}
+
+pub struct Book {
+    engine: Workbook,
+    sheets: Vec<Sheet>,
+    history: History,
+}
+
+impl Default for Book {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Book {
+    /// 空のシートを1枚持つブック。
+    pub fn new() -> Self {
+        let mut book = Self {
+            engine: Workbook::new_with_config(WorkbookConfig::ephemeral()),
+            sheets: Vec::new(),
+            history: History::default(),
+        };
+        // エンジンは、初めから「Sheet1」を持つことがある。
+        let name = "Sheet1";
+        if !book.engine.has_sheet(name) {
+            book.engine.add_sheet(name).expect("空のブックには、必ずシートを足せる");
+        }
+        book.sheets.push(Sheet::new(name));
+        book
+    }
+
+    // ---- 読む ----
+
+    pub fn sheet_names(&self) -> impl Iterator<Item = &str> {
+        self.sheets.iter().map(|sheet| sheet.name.as_str())
+    }
+
+    pub fn sheet_index(&self, name: &str) -> Option<usize> {
+        self.sheets.iter().position(|sheet| same_name(&sheet.name, name))
+    }
+
+    /// 計算した後の値。
+    pub fn value(&self, sheet: usize, at: Pos) -> Value {
+        self.sheets
+            .get(sheet)
+            .and_then(|sheet| self.engine.get_value(&sheet.name, at.row, at.column))
+            .map_or(Value::Empty, Value::from)
+    }
+
+    /// セルに入っているもの。数式の結果が広がっただけのセルは空と見なす。
+    pub fn cell(&self, sheet: usize, at: Pos) -> Cell {
+        let Some(data) = self.sheets.get(sheet) else { return Cell::default() };
+        let content = if data.formulas.contains(&at) {
+            self.formula_text(sheet, at).map_or(Content::Empty, Content::Formula)
+        } else if self.engine.engine().cell_has_spill_projection(&data.name, at.row, at.column) {
+            Content::Empty
+        } else {
+            self.value(sheet, at).into()
+        };
+        Cell { content, format: data.formats.get(&at).cloned() }
+    }
+
+    /// 数式のあるセルと、その数式。
+    pub fn formulas(&self, sheet: usize) -> impl Iterator<Item = (Pos, String)> {
+        self.sheets
+            .get(sheet)
+            .into_iter()
+            .flat_map(|data| data.formulas.iter())
+            .filter_map(move |at| Some((*at, self.formula_text(sheet, *at)?)))
+    }
+
+    /// 使っている範囲の大きさ（行数、列数）。
+    pub fn size(&self, sheet: usize) -> (u32, u32) {
+        self.sheets
+            .get(sheet)
+            .and_then(|sheet| self.engine.sheet_dimensions(&sheet.name))
+            .unwrap_or_default()
+    }
+
+    pub fn column_kind(&self, sheet: usize, column: u32) -> ColumnKind {
+        self.sheets
+            .get(sheet)
+            .and_then(|sheet| sheet.kinds.get(&column))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn undo_label(&self) -> Option<&'static str> {
+        self.history.undo_label()
+    }
+
+    pub fn redo_label(&self) -> Option<&'static str> {
+        self.history.redo_label()
+    }
+
+    fn formula_text(&self, sheet: usize, at: Pos) -> Option<String> {
+        let name = &self.sheets.get(sheet)?.name;
+        self.engine.get_formula(name, at.row, at.column).map(|text| tidy(&lost_sheets(&text)))
+    }
+
+    // ---- 変える ----
+
+    /// 打ち込まれた文字を、列の型に従って解釈して入れる。
+    pub fn type_text(&mut self, sheet: usize, at: Pos, text: &str) -> Result<()> {
+        let cell = self.read_input(sheet, at, text);
+        self.set_cells(sheet, "入力", vec![(at, cell)])
+    }
+
+    /// 打ち込まれた文字を、入れずに解釈だけする。
+    pub fn read_input(&self, sheet: usize, at: Pos, text: &str) -> Cell {
+        let kept = || self.sheets.get(sheet).and_then(|s| s.formats.get(&at)).cloned();
+        match interpret(text, self.column_kind(sheet, at.column)) {
+            Input::Empty => Cell { content: Content::Empty, format: kept() },
+            Input::Text(text) => Cell { content: Content::Text(text), format: kept() },
+            Input::Bool(on) => Cell { content: Content::Bool(on), format: kept() },
+            Input::Formula(text) => Cell { content: Content::Formula(text), format: kept() },
+            Input::Number { value, format } => Cell {
+                content: Content::Number(value),
+                format: format.map(Arc::from).or_else(kept),
+            },
+        }
+    }
+
+    /// 複数のセルを、1回の操作として変える。1つでも誤りがあれば、何も変えない。
+    pub fn set_cells(
+        &mut self,
+        sheet: usize,
+        label: &'static str,
+        cells: Vec<(Pos, Cell)>,
+    ) -> Result<()> {
+        self.data(sheet)?;
+        for (at, cell) in &cells {
+            if !at.is_valid() {
+                return Err(EditError::OutOfRange);
+            }
+            if let Content::Formula(text) = &cell.content {
+                let tree = check_formula(text)?;
+                self.check_references(&tree)?;
+            }
+        }
+        // 同じセルが2度あれば、後のものを使う。
+        let cells: BTreeMap<Pos, Cell> = cells.into_iter().collect();
+        let changes = cells
+            .into_iter()
+            .map(|(at, after)| Change { at, before: self.cell(sheet, at), after })
+            .filter(|change| change.before != change.after)
+            .collect::<Vec<_>>();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.perform(label, Edit::Cells { sheet, changes })
+    }
+
+    pub fn insert(&mut self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+        self.check_lines(sheet, axis, at, count)?;
+        let label = match axis {
+            Axis::Rows => "行の挿入",
+            Axis::Columns => "列の挿入",
+        };
+        let before = self.all_formulas();
+        // 端から押し出される列の型。
+        let kinds = match axis {
+            Axis::Rows => Vec::new(),
+            Axis::Columns => {
+                let first = (MAX_COLUMNS + 1).saturating_sub(count).max(at);
+                self.data(sheet)?.kinds.range(first..).map(|(c, k)| (*c, *k)).collect()
+            }
+        };
+        let edit = Edit::Insert { sheet, axis, at, count, kinds, formulas: Vec::new() };
+        self.perform(label, edit)?;
+        // 端から押し出された参照だけは、行を消しても元に戻らない。
+        let lost = before
+            .into_iter()
+            .filter(|old| {
+                let at =
+                    if old.sheet == sheet { axis.after_insert(old.at, at, count) } else { old.at };
+                self.formula_text(old.sheet, at)
+                    .is_none_or(|now| now.contains("#REF!") && !old.text.contains("#REF!"))
+            })
+            .collect();
+        self.amend_formulas(lost);
+        Ok(())
+    }
+
+    pub fn delete(&mut self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+        self.check_lines(sheet, axis, at, count)?;
+        let label = match axis {
+            Axis::Rows => "行の削除",
+            Axis::Columns => "列の削除",
+        };
+        let cells = self.cells_in_lines(sheet, axis, at, count);
+        let kinds = match axis {
+            Axis::Rows => Vec::new(),
+            Axis::Columns => {
+                self.data(sheet)?.kinds.range(at..at + count).map(|(c, k)| (*c, *k)).collect()
+            }
+        };
+        let before = self.all_formulas();
+        let edit = Edit::Delete { sheet, axis, at, count, cells, kinds, formulas: Vec::new() };
+        self.perform(label, edit)?;
+        let changed = before
+            .into_iter()
+            .filter(|old| {
+                let now = if old.sheet == sheet {
+                    // 消えた数式は `cells` にある。
+                    let Some(now) = axis.after_delete(old.at, at, count) else { return false };
+                    now
+                } else {
+                    old.at
+                };
+                self.formula_text(old.sheet, now).is_none_or(|text| text != old.text)
+            })
+            .collect();
+        self.amend_formulas(changed);
+        Ok(())
+    }
+
+    /// 列の型を選ぶ。すでにあるセルの中身は変えない。
+    pub fn set_column_kind(&mut self, sheet: usize, column: u32, kind: ColumnKind) -> Result<()> {
+        self.data(sheet)?;
+        if !(1..=MAX_COLUMNS).contains(&column) {
+            return Err(EditError::OutOfRange);
+        }
+        let before = self.column_kind(sheet, column);
+        if before == kind {
+            return Ok(());
+        }
+        self.perform("列の型の変更", Edit::Kind { sheet, column, before, after: kind })
+    }
+
+    /// 最後にシートを足す。名前が空いていなければ番号を付ける。
+    pub fn add_sheet(&mut self) -> Result<usize> {
+        let name = (1..)
+            .map(|number| format!("Sheet{number}"))
+            .find(|name| self.sheet_index(name).is_none())
+            .unwrap_or_default();
+        let index = self.sheets.len();
+        self.perform("シートの追加", Edit::AddSheet { index, name })?;
+        Ok(index)
+    }
+
+    pub fn rename_sheet(&mut self, index: usize, name: &str) -> Result<()> {
+        let before = self.data(index)?.name.clone();
+        let name = name.trim();
+        if before == name {
+            return Ok(());
+        }
+        check_sheet_name(name)?;
+        if self.sheet_index(name).is_some_and(|other| other != index) {
+            return Err(EditError::SheetName("同じ名前のシートがあります"));
+        }
+        let edit = Edit::RenameSheet { index, before, after: name.to_owned() };
+        self.perform("シートの名前の変更", edit)
+    }
+
+    pub fn move_sheet(&mut self, from: usize, to: usize) -> Result<()> {
+        self.data(from)?;
+        self.data(to)?;
+        if from == to {
+            return Ok(());
+        }
+        self.perform("シートの移動", Edit::MoveSheet { from, to })
+    }
+
+    pub fn delete_sheet(&mut self, index: usize) -> Result<()> {
+        let data = self.data(index)?;
+        if self.sheets.len() == 1 {
+            return Err(EditError::LastSheet);
+        }
+        let saved = Arc::new(SavedSheet {
+            name: data.name.clone(),
+            kinds: data.kinds.iter().map(|(column, kind)| (*column, *kind)).collect(),
+            cells: self.cells_in_lines(index, Axis::Rows, 1, Axis::Rows.limit()),
+        });
+        let mut before = self.all_formulas();
+        before.retain(|old| old.sheet != index);
+        self.perform("シートの削除", Edit::DeleteSheet { index, saved, formulas: Vec::new() })?;
+        before.retain(|old| {
+            let sheet = if old.sheet > index { old.sheet - 1 } else { old.sheet };
+            self.formula_text(sheet, old.at).is_none_or(|text| text != old.text)
+        });
+        self.amend_formulas(before);
+        Ok(())
+    }
+
+    /// 直前の操作を取り消し、その名前を返す。
+    pub fn undo(&mut self) -> Result<Option<&'static str>> {
+        let Some(step) = self.history.take_undo() else { return Ok(None) };
+        let done = step.edits.iter().rev().try_for_each(|edit| self.revert(edit));
+        if let Err(error) = done {
+            // 失敗しても、操作の記録は失わない。
+            self.history.put_done(step);
+            return Err(error);
+        }
+        let label = step.label;
+        self.history.put_undone(step);
+        self.recalculate()?;
+        Ok(Some(label))
+    }
+
+    pub fn redo(&mut self) -> Result<Option<&'static str>> {
+        let Some(step) = self.history.take_redo() else { return Ok(None) };
+        let done = step.edits.iter().try_for_each(|edit| self.apply(edit));
+        if let Err(error) = done {
+            self.history.put_undone(step);
+            return Err(error);
+        }
+        let label = step.label;
+        self.history.put_done(step);
+        self.recalculate()?;
+        Ok(Some(label))
+    }
+
+    // ---- 内部 ----
+
+    fn data(&self, sheet: usize) -> Result<&Sheet> {
+        self.sheets.get(sheet).ok_or(EditError::NoSuchSheet)
+    }
+
+    /// エンジンが受け取れない参照を、書き込む前に断る。
+    fn check_references(&self, tree: &ASTNode) -> Result<()> {
+        let refuse = |message: String| Err(EditError::Formula { message, position: None });
+        for reference in tree.get_dependencies() {
+            let names = match reference {
+                ReferenceType::External(_) => {
+                    return refuse("ほかのブックへの参照には対応していません".to_owned());
+                }
+                ReferenceType::Cell { sheet, .. } | ReferenceType::Range { sheet, .. } => {
+                    [sheet.as_deref(), None]
+                }
+                ReferenceType::Cell3D { sheet_first, sheet_last, .. }
+                | ReferenceType::Range3D { sheet_first, sheet_last, .. } => {
+                    [Some(sheet_first.as_str()), Some(sheet_last.as_str())]
+                }
+                ReferenceType::Table(_) | ReferenceType::NamedRange(_) => [None, None],
+            };
+            for name in names.into_iter().flatten() {
+                if self.sheet_index(name).is_none() {
+                    return refuse(format!("「{name}」というシートはありません"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_lines(&self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+        self.data(sheet)?;
+        let last = at.checked_add(count).ok_or(EditError::OutOfRange)?;
+        if at == 0 || count == 0 || last > axis.limit() + 1 {
+            return Err(EditError::OutOfRange);
+        }
+        Ok(())
+    }
+
+    fn perform(&mut self, label: &'static str, edit: Edit) -> Result<()> {
+        if let Err(error) = self.apply(&edit) {
+            // 途中まで書いたセルを、元の中身に戻す。
+            if matches!(edit, Edit::Cells { .. }) {
+                self.revert(&edit)?;
+                self.recalculate()?;
+            }
+            return Err(error);
+        }
+        self.history.push(Step { label, edits: vec![edit] });
+        self.recalculate()
+    }
+
+    /// 直前の操作に、戻すときに要る数式を書き足す。
+    fn amend_formulas(&mut self, found: Vec<Formula>) {
+        if found.is_empty() {
+            return;
+        }
+        let Some(mut step) = self.history.take_undo() else { return };
+        if let Some(
+            Edit::Insert { formulas, .. }
+            | Edit::Delete { formulas, .. }
+            | Edit::DeleteSheet { formulas, .. },
+        ) = step.edits.last_mut()
+        {
+            *formulas = found;
+        }
+        self.history.put_done(step);
+    }
+
+    fn recalculate(&mut self) -> Result<()> {
+        self.engine.evaluate_all()?;
+        Ok(())
+    }
+
+    fn all_formulas(&self) -> Vec<Formula> {
+        (0..self.sheets.len())
+            .flat_map(|sheet| {
+                self.formulas(sheet).map(move |(at, text)| Formula { sheet, at, text })
+            })
+            .collect()
+    }
+
+    /// 指定した行（または列）にある、空でないセル。
+    fn cells_in_lines(&self, sheet: usize, axis: Axis, at: u32, count: u32) -> Vec<(Pos, Cell)> {
+        let (rows, columns) = self.size(sheet);
+        let end = at.saturating_add(count);
+        let (rows, columns) = match axis {
+            Axis::Rows => (at..end.min(rows + 1), 1..columns + 1),
+            Axis::Columns => (1..rows + 1, at..end.min(columns + 1)),
+        };
+        let mut found: BTreeMap<Pos, Cell> = rows
+            .flat_map(|row| columns.clone().map(move |column| Pos { row, column }))
+            .map(|pos| (pos, self.cell(sheet, pos)))
+            .filter(|(_, cell)| *cell != Cell::default())
+            .collect();
+        // 表示形式だけのセルは、使っている範囲の外にもありうる。
+        if let Some(data) = self.sheets.get(sheet) {
+            for (pos, format) in &data.formats {
+                if (at..end).contains(&axis.of(*pos)) {
+                    found.entry(*pos).or_default().format = Some(format.clone());
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    fn write<'a>(
+        &mut self,
+        sheet: usize,
+        cells: impl Iterator<Item = (Pos, &'a Cell)>,
+    ) -> Result<()> {
+        let cells: Vec<_> = cells.collect();
+        self.clear_spills(sheet, &cells)?;
+        let data = self.sheets.get_mut(sheet).ok_or(EditError::NoSuchSheet)?;
+        let mut batch = BTreeMap::new();
+        let mut circular = Vec::new();
+        for (at, cell) in &cells {
+            let mut formula = None;
+            if let Content::Formula(text) = &cell.content {
+                // 自分を参照する数式を、エンジンは1つずつの編集では断る。
+                // 一括の入口なら受け取り、値を #CIRC! にするので、そちらを使う。
+                match refers_to_itself(text, &data.name, *at) {
+                    // 前の中身は、先に空にしておく。
+                    Some(tree) => circular.push((at.row, at.column, tree)),
+                    None => formula = Some(text.clone()),
+                }
+            }
+            let value = formula.is_none().then(|| cell.content.literal());
+            batch.insert((at.row, at.column), CellData { value, formula, style: None });
+        }
+        let Some(start) = batch.keys().next().copied() else { return Ok(()) };
+        self.engine.write_range(&data.name, start, batch)?;
+        if !circular.is_empty() {
+            self.engine.engine_mut().bulk_set_formulas(&data.name, circular)?;
+        }
+        // エンジンが受け取った後で、こちらの記録を合わせる。
+        for (at, cell) in cells {
+            match &cell.format {
+                Some(format) => data.formats.insert(at, format.clone()),
+                None => data.formats.remove(&at),
+            };
+            match cell.content {
+                Content::Formula(_) => data.formulas.insert(at),
+                _ => data.formulas.remove(&at),
+            };
+        }
+        Ok(())
+    }
+
+    /// 結果が隣へ広がっている数式を別の数式で置き換える前に、広がりを消しておく。
+    /// 消さないと、エンジンは前の広がりの値を新しい数式の計算に使ってしまう。
+    fn clear_spills(&mut self, sheet: usize, cells: &[(Pos, &Cell)]) -> Result<()> {
+        let data = self.data(sheet)?;
+        let engine = self.engine.engine();
+        let spilled = |row, column| engine.cell_has_spill_projection(&data.name, row, column);
+        let anchors: BTreeMap<_, _> = cells
+            .iter()
+            .filter(|(at, cell)| {
+                matches!(cell.content, Content::Formula(_))
+                    && data.formulas.contains(at)
+                    && (spilled(at.row + 1, at.column) || spilled(at.row, at.column + 1))
+            })
+            .map(|(at, _)| {
+                let empty =
+                    CellData { value: Some(Content::Empty.literal()), formula: None, style: None };
+                ((at.row, at.column), empty)
+            })
+            .collect();
+        let Some(start) = anchors.keys().next().copied() else { return Ok(()) };
+        let name = data.name.clone();
+        self.engine.write_range(&name, start, anchors)?;
+        self.recalculate()
+    }
+
+    /// 今の形と違う数式だけを書き直す。
+    fn restore_formulas(&mut self, formulas: &[Formula]) -> Result<()> {
+        for old in formulas {
+            if self.formula_text(old.sheet, old.at).as_deref() != Some(old.text.as_str()) {
+                let format = self.data(old.sheet)?.formats.get(&old.at).cloned();
+                let cell = Cell { content: Content::Formula(old.text.clone()), format };
+                self.write(old.sheet, std::iter::once((old.at, &cell)))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_lines(&mut self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+        let data = self.sheets.get_mut(sheet).ok_or(EditError::NoSuchSheet)?;
+        let last = data.formats.keys().chain(&data.formulas).map(|pos| axis.of(*pos)).max();
+        if last.is_some_and(|last| last >= at && last.saturating_add(count) > axis.limit()) {
+            return Err(EditError::OutOfRange);
+        }
+        let engine = self.engine.engine_mut();
+        let done = match axis {
+            Axis::Rows => engine.insert_rows(&data.name, at, count),
+            Axis::Columns => engine.insert_columns(&data.name, at, count),
+        };
+        done.map_err(|error| match error {
+            // 端のセルが押し出されるとき。
+            EditorError::Excel(_) => EditError::OutOfRange,
+            other => other.into(),
+        })?;
+        let moved = |pos: Pos| axis.after_insert(pos, at, count);
+        data.formulas = std::mem::take(&mut data.formulas).into_iter().map(moved).collect();
+        data.formats =
+            std::mem::take(&mut data.formats).into_iter().map(|(p, f)| (moved(p), f)).collect();
+        if axis == Axis::Columns {
+            data.kinds = std::mem::take(&mut data.kinds)
+                .into_iter()
+                .map(|(column, kind)| (if column < at { column } else { column + count }, kind))
+                .filter(|(column, _)| *column <= MAX_COLUMNS)
+                .collect();
+        }
+        Ok(())
+    }
+
+    fn delete_lines(&mut self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+        // 消す範囲の数式は、先に空にする。エンジン（0.18.0）は、数式のある行を消すと内部に
+        // 跡を残し、後の挿入でその跡が、生きている数式の場所を奪う。奪われた数式は再計算
+        // されず、誤った値が残る。空にした数式は跡を残さない。
+        let empty = Cell::default();
+        let doomed: Vec<Pos> = self
+            .data(sheet)?
+            .formulas
+            .iter()
+            .filter(|pos| (at..at + count).contains(&axis.of(**pos)))
+            .copied()
+            .collect();
+        self.write(sheet, doomed.into_iter().map(|pos| (pos, &empty)))?;
+        let data = self.sheets.get_mut(sheet).ok_or(EditError::NoSuchSheet)?;
+        let engine = self.engine.engine_mut();
+        match axis {
+            Axis::Rows => engine.delete_rows(&data.name, at, count)?,
+            Axis::Columns => engine.delete_columns(&data.name, at, count)?,
+        };
+        let moved = |pos: Pos| axis.after_delete(pos, at, count);
+        data.formulas = std::mem::take(&mut data.formulas).into_iter().filter_map(moved).collect();
+        data.formats = std::mem::take(&mut data.formats)
+            .into_iter()
+            .filter_map(|(pos, format)| Some((moved(pos)?, format)))
+            .collect();
+        if axis == Axis::Columns {
+            data.kinds = std::mem::take(&mut data.kinds)
+                .into_iter()
+                .filter_map(|(column, kind)| {
+                    Some((axis.after_delete(Pos::new(1, column), at, count)?.column, kind))
+                })
+                .collect();
+        }
+        Ok(())
+    }
+
+    fn put_kind(&mut self, sheet: usize, column: u32, kind: ColumnKind) {
+        if let Some(data) = self.sheets.get_mut(sheet) {
+            match kind {
+                ColumnKind::Auto => data.kinds.remove(&column),
+                _ => data.kinds.insert(column, kind),
+            };
+        }
+    }
+
+    fn add_named(&mut self, index: usize, name: &str) -> Result<()> {
+        self.engine.add_sheet(name)?;
+        self.sheets.insert(index, Sheet::new(name));
+        Ok(())
+    }
+
+    fn remove_at(&mut self, index: usize) -> Result<()> {
+        let name = self.data(index)?.name.clone();
+        self.engine.delete_sheet(&name)?;
+        self.sheets.remove(index);
+        Ok(())
+    }
+
+    fn rename_at(&mut self, index: usize, name: &str) -> Result<()> {
+        let before = self.data(index)?.name.clone();
+        self.engine.rename_sheet(&before, name)?;
+        self.sheets[index].name = name.to_owned();
+        Ok(())
+    }
+
+    fn move_at(&mut self, from: usize, to: usize) {
+        let sheet = self.sheets.remove(from);
+        self.sheets.insert(to, sheet);
+    }
+
+    fn apply(&mut self, edit: &Edit) -> Result<()> {
+        match edit {
+            Edit::Cells { sheet, changes } => {
+                self.write(*sheet, changes.iter().map(|change| (change.at, &change.after)))
+            }
+            Edit::Insert { sheet, axis, at, count, .. } => {
+                self.insert_lines(*sheet, *axis, *at, *count)
+            }
+            Edit::Delete { sheet, axis, at, count, .. } => {
+                self.delete_lines(*sheet, *axis, *at, *count)
+            }
+            Edit::Kind { sheet, column, after, .. } => {
+                self.put_kind(*sheet, *column, *after);
+                Ok(())
+            }
+            Edit::AddSheet { index, name } => self.add_named(*index, name),
+            Edit::DeleteSheet { index, .. } => self.remove_at(*index),
+            Edit::RenameSheet { index, after, .. } => self.rename_at(*index, after),
+            Edit::MoveSheet { from, to } => {
+                self.move_at(*from, *to);
+                Ok(())
+            }
+        }
+    }
+
+    fn revert(&mut self, edit: &Edit) -> Result<()> {
+        match edit {
+            Edit::Cells { sheet, changes } => {
+                self.write(*sheet, changes.iter().map(|change| (change.at, &change.before)))
+            }
+            Edit::Insert { sheet, axis, at, count, kinds, formulas } => {
+                self.delete_lines(*sheet, *axis, *at, *count)?;
+                for (column, kind) in kinds {
+                    self.put_kind(*sheet, *column, *kind);
+                }
+                self.restore_formulas(formulas)
+            }
+            Edit::Delete { sheet, axis, at, count, cells, kinds, formulas } => {
+                self.insert_lines(*sheet, *axis, *at, *count)?;
+                self.write(*sheet, cells.iter().map(|(at, cell)| (*at, cell)))?;
+                for (column, kind) in kinds {
+                    self.put_kind(*sheet, *column, *kind);
+                }
+                self.restore_formulas(formulas)
+            }
+            Edit::Kind { sheet, column, before, .. } => {
+                self.put_kind(*sheet, *column, *before);
+                Ok(())
+            }
+            Edit::AddSheet { index, .. } => self.remove_at(*index),
+            Edit::DeleteSheet { index, saved, formulas } => {
+                self.add_named(*index, &saved.name)?;
+                self.write(*index, saved.cells.iter().map(|(at, cell)| (*at, cell)))?;
+                for (column, kind) in &saved.kinds {
+                    self.put_kind(*index, *column, *kind);
+                }
+                self.restore_formulas(formulas)
+            }
+            Edit::RenameSheet { index, before, .. } => self.rename_at(*index, before),
+            Edit::MoveSheet { from, to } => {
+                self.move_at(*to, *from);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// シートの名前は、大文字と小文字を区別しない。
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Excel で開けなくなる名前を断る。
+fn check_sheet_name(name: &str) -> Result<()> {
+    let reason = if name.is_empty() {
+        "シートの名前を入れてください"
+    } else if name.encode_utf16().count() > 31 {
+        "シートの名前は31文字までです"
+    } else if name.contains(['\\', '/', '?', '*', '[', ']', ':']) {
+        "シートの名前に \\ / ? * [ ] : は使えません"
+    } else if name.starts_with('\'') || name.ends_with('\'') {
+        "シートの名前の先頭と末尾に ' は使えません"
+    } else {
+        return Ok(());
+    };
+    Err(EditError::SheetName(reason))
+}
+
+fn check_formula(text: &str) -> Result<ASTNode> {
+    let error = match formualizer::parse::parser::parse(text) {
+        Ok(tree) => return Ok(tree),
+        Err(error) => error,
+    };
+    let count = |c: char| outside_quotes(text).filter(|(_, found)| *found == c).count();
+    let (open, close) = (count('('), count(')'));
+    let message = if text.matches('"').count() % 2 == 1 {
+        "文字を囲む「\"」が閉じていません".to_owned()
+    } else if open > close {
+        format!("「)」が{}個足りません", open - close)
+    } else if close > open {
+        format!("「)」が{}個多くあります", close - open)
+    } else if text.contains(['（', '）', '，', '＋', '＊']) {
+        "数式の記号が全角になっています。半角で入れてください".to_owned()
+    } else {
+        "数式の書き方が正しくありません".to_owned()
+    };
+    // 解析器の位置はバイト数なので、文字の番号に直す。
+    let position = error
+        .position
+        .map(|bytes| text.char_indices().take_while(|(index, _)| *index < bytes).count());
+    Err(EditError::Formula { message, position })
+}
+
+/// 数式が、それを入れるセル自身を参照していれば、その構文木を返す。
+fn refers_to_itself(text: &str, sheet: &str, at: Pos) -> Option<ASTNode> {
+    let tree = formualizer::parse::parser::parse(text).ok()?;
+    let here = |name: &Option<String>| name.as_ref().is_none_or(|name| same_name(name, sheet));
+    let found = tree.get_dependencies().into_iter().any(|reference| match reference {
+        ReferenceType::Cell { sheet, row, col, .. } => here(sheet) && Pos::new(*row, *col) == at,
+        ReferenceType::Range { sheet, start_row, start_col, end_row, end_col, .. } => {
+            let within = |line: u32, start: &Option<u32>, end: &Option<u32>| {
+                start.is_none_or(|start| start <= line) && end.is_none_or(|end| line <= end)
+            };
+            here(sheet)
+                && within(at.row, start_row, end_row)
+                && within(at.column, start_col, end_col)
+        }
+        _ => false,
+    });
+    found.then_some(tree)
+}
+
+/// 「"」と「'」で囲まれた部分を除いた文字。
+fn outside_quotes(text: &str) -> impl Iterator<Item = (usize, char)> {
+    let mut quote = None;
+    text.char_indices().filter(move |(_, c)| match quote {
+        Some(open) => {
+            if *c == open {
+                quote = None;
+            }
+            false
+        }
+        None if *c == '"' || *c == '\'' => {
+            quote = Some(*c);
+            false
+        }
+        None => true,
+    })
+}
+
+/// 削除されたシートへの参照を、エンジンは内部の名前で残す。Excel と同じ `#REF!` にする。
+fn lost_sheets(text: &str) -> String {
+    const MARK: &str = "__FZ_MISSING_SHEET__";
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(MARK) {
+        let quoted = rest[..start].ends_with('\'');
+        result.push_str(&rest[..start - usize::from(quoted)]);
+        let after = &rest[start + MARK.len()..];
+        let end = if quoted { "'!" } else { "!" };
+        let place = after.find(end).map_or("", |at| &after[at + end.len()..]);
+        result.push_str("#REF!");
+        rest =
+            place.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '$' || c == ':');
+    }
+    result.push_str(rest);
+    result
+}
+
+/// エンジンが演算子の前後に入れる空白を除き、Excel と同じ書き方にする。
+/// 範囲の重なりを表す空白は、演算子に隣り合わないので残る。
+fn tidy(text: &str) -> String {
+    let outside: BTreeSet<usize> = outside_quotes(text).map(|(index, _)| index).collect();
+    let is_operator = |c: Option<char>| c.is_some_and(|c| "+-*/^&=<>,".contains(c));
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        let next = chars.peek().map(|(_, next)| *next);
+        let extra = c == ' '
+            && outside.contains(&index)
+            && (is_operator(result.chars().last()) || is_operator(next));
+        if !extra {
+            result.push(c);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_to_lost_sheets_become_errors() {
+        for (from, to) in [
+            ("=__FZ_MISSING_SHEET__Sheet2!A1 + 1", "=#REF! + 1"),
+            ("=SUM('__FZ_MISSING_SHEET__売上 表'!$A$1:B2, C1)", "=SUM(#REF!, C1)"),
+            ("=A1", "=A1"),
+        ] {
+            assert_eq!(lost_sheets(from), to);
+        }
+    }
+
+    #[test]
+    fn tidy_keeps_text_and_intersections() {
+        for (from, to) in [
+            ("=A1 * 2 + 1", "=A1*2+1"),
+            ("=IF(A1 >= 1, \"a + b\", 'x - y'!A1)", "=IF(A1>=1,\"a + b\",'x - y'!A1)"),
+            ("=SUM(A1:B3 B2:C4)", "=SUM(A1:B3 B2:C4)"),
+        ] {
+            assert_eq!(tidy(from), to);
+        }
+    }
+}
