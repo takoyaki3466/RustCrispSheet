@@ -11,6 +11,7 @@ use formualizer::{ASTNode, ExcelError, ReferenceType, Workbook, WorkbookConfig};
 
 use crate::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
 use crate::arguments;
+use crate::extras::BookExtras;
 use crate::history::{Change, Edit, Formula, History, SavedSheet, Step};
 use crate::input::{ColumnKind, Input, interpret};
 use crate::layout::{Layout, Structure};
@@ -108,13 +109,13 @@ impl Sheet {
 pub struct Book {
     pub(crate) engine: Workbook,
     pub(crate) sheets: Vec<Sheet>,
-    history: History,
+    pub(crate) history: History,
+    pub(crate) extras: BookExtras,
     /// 読み込んだときのシートの名前。
     pub(crate) first_names: Vec<String>,
     /// 読み込んだ後に構造を変えた操作。元に戻せば、ここからも消える。
     journal: Vec<Structure>,
     pub(crate) names: Vec<Name>,
-    revision: u64,
 }
 
 /// 使っているセル。
@@ -156,10 +157,10 @@ impl Book {
             engine,
             sheets: first_names.iter().map(|name| Sheet::new(name)).collect(),
             history: History::default(),
+            extras: BookExtras::new(first_names.len()),
             first_names,
             journal: Vec::new(),
             names: Vec::new(),
-            revision: 0,
         })
     }
 
@@ -390,11 +391,6 @@ impl Book {
         self.history.is_empty()
     }
 
-    /// 変えるたびに増える番号。保存した後に変わったかを調べるのに使う。
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
     /// 控えから戻すときに、列の型を入れ直す。履歴には残さない。
     pub fn restore_column_kind(&mut self, sheet: usize, column: u32, kind: ColumnKind) {
         self.put_kind(sheet, column, kind);
@@ -612,7 +608,6 @@ impl Book {
     /// 直前の操作を取り消し、その名前を返す。
     pub fn undo(&mut self) -> Result<Option<&'static str>> {
         let Some(step) = self.history.take_undo() else { return Ok(None) };
-        self.revision += 1;
         let structures = step.edits.iter().filter(|edit| edit.structure().is_some()).count();
         let undone = self.journal.split_off(self.journal.len() - structures);
         let done = step.edits.iter().rev().try_for_each(|edit| self.revert(edit));
@@ -631,7 +626,6 @@ impl Book {
 
     pub fn redo(&mut self) -> Result<Option<&'static str>> {
         let Some(step) = self.history.take_redo() else { return Ok(None) };
-        self.revision += 1;
         let done = step.edits.iter().try_for_each(|edit| self.apply(edit));
         if let Err(error) = done {
             self.history.put_undone(step);
@@ -646,7 +640,7 @@ impl Book {
 
     // ---- 内部 ----
 
-    fn data(&self, sheet: usize) -> Result<&Sheet> {
+    pub(crate) fn data(&self, sheet: usize) -> Result<&Sheet> {
         self.sheets.get(sheet).ok_or(EditError::NoSuchSheet)
     }
 
@@ -686,7 +680,7 @@ impl Book {
     }
 
     fn perform(&mut self, label: &'static str, edit: Edit) -> Result<()> {
-        self.revision += 1;
+        let extras = self.prepare_extras_for(&edit);
         if let Err(error) = self.apply(&edit) {
             // 途中まで書いたセルを、元の中身に戻す。
             if matches!(edit, Edit::Cells { .. }) {
@@ -696,7 +690,12 @@ impl Book {
             return Err(error);
         }
         self.journal.extend(edit.structure());
-        self.history.push(Step { label, edits: vec![edit] });
+        let mut edits = vec![edit];
+        if let Some(extra) = extras {
+            self.apply_extras(&extra);
+            edits.push(Edit::Extras(extra));
+        }
+        self.history.push(Step::new(label, edits));
         self.recalculate()
     }
 
@@ -710,7 +709,7 @@ impl Book {
             Edit::Insert { formulas, .. }
             | Edit::Delete { formulas, .. }
             | Edit::DeleteSheet { formulas, .. },
-        ) = step.edits.last_mut()
+        ) = step.edits.first_mut()
         {
             *formulas = found;
         }
@@ -937,7 +936,7 @@ impl Book {
         self.sheets.insert(to, sheet);
     }
 
-    fn apply(&mut self, edit: &Edit) -> Result<()> {
+    pub(crate) fn apply(&mut self, edit: &Edit) -> Result<()> {
         match edit {
             Edit::Cells { sheet, changes } => {
                 self.write(*sheet, changes.iter().map(|change| (change.at, &change.after)))
@@ -959,10 +958,14 @@ impl Book {
                 self.move_at(*from, *to);
                 Ok(())
             }
+            Edit::Extras(extra) => {
+                self.apply_extras(extra);
+                Ok(())
+            }
         }
     }
 
-    fn revert(&mut self, edit: &Edit) -> Result<()> {
+    pub(crate) fn revert(&mut self, edit: &Edit) -> Result<()> {
         match edit {
             Edit::Cells { sheet, changes } => {
                 self.write(*sheet, changes.iter().map(|change| (change.at, &change.before)))
@@ -998,6 +1001,10 @@ impl Book {
             Edit::RenameSheet { index, before, .. } => self.rename_at(*index, before),
             Edit::MoveSheet { from, to } => {
                 self.move_at(*to, *from);
+                Ok(())
+            }
+            Edit::Extras(extra) => {
+                self.revert_extras(extra);
                 Ok(())
             }
         }

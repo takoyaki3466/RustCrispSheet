@@ -7,6 +7,7 @@ pub mod chart;
 pub mod condition;
 pub mod date;
 pub mod explain;
+pub mod extras;
 pub mod filter;
 pub mod find;
 pub mod format;
@@ -23,6 +24,7 @@ pub mod value;
 
 pub use address::{Axis, Pos};
 pub use book::{Book, Cell, EditError, Used};
+pub use extras::{ChartEntry, ChartId, Frozen, MergeCellsError, SheetExtras, SortExecError};
 pub use input::ColumnKind;
 pub use layout::{Area, Layout, Structure};
 pub use value::{Content, ErrorKind, Kept, Value};

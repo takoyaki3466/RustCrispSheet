@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::address::{Axis, Pos};
 use crate::book::Cell;
+use crate::extras::ExtrasEdit;
 use crate::input::ColumnKind;
 use crate::layout::Structure;
 
@@ -78,13 +79,14 @@ pub(crate) enum Edit {
         from: usize,
         to: usize,
     },
+    Extras(ExtrasEdit),
 }
 
 impl Edit {
     /// 行・列・シートの構造を変えるなら、その内容。
     pub fn structure(&self) -> Option<Structure> {
         Some(match self {
-            Edit::Cells { .. } | Edit::Kind { .. } => return None,
+            Edit::Cells { .. } | Edit::Kind { .. } | Edit::Extras(_) => return None,
             Edit::Insert { sheet, axis, at, count, .. } => {
                 Structure::Insert { sheet: *sheet, axis: *axis, at: *at, count: *count }
             }
@@ -108,19 +110,33 @@ impl Edit {
 pub(crate) struct Step {
     pub label: &'static str,
     pub edits: Vec<Edit>,
+    pub before_revision: u64,
+    pub after_revision: u64,
+}
+
+impl Step {
+    pub fn new(label: &'static str, edits: Vec<Edit>) -> Self {
+        Self { label, edits, before_revision: 0, after_revision: 0 }
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct History {
     done: Vec<Step>,
     undone: Vec<Step>,
+    revision: u64,
+    next_revision: u64,
 }
 
 const LIMIT: usize = 1_000;
 
 impl History {
-    pub fn push(&mut self, step: Step) {
+    pub fn push(&mut self, mut step: Step) {
         self.undone.clear();
+        self.next_revision += 1;
+        step.before_revision = self.revision;
+        step.after_revision = self.next_revision;
+        self.revision = step.after_revision;
         self.done.push(step);
         if self.done.len() > LIMIT {
             self.done.remove(0);
@@ -129,6 +145,10 @@ impl History {
 
     pub fn is_empty(&self) -> bool {
         self.done.is_empty() && self.undone.is_empty()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn take_undo(&mut self) -> Option<Step> {
@@ -140,10 +160,12 @@ impl History {
     }
 
     pub fn put_undone(&mut self, step: Step) {
+        self.revision = step.before_revision;
         self.undone.push(step);
     }
 
     pub fn put_done(&mut self, step: Step) {
+        self.revision = step.after_revision;
         self.done.push(step);
     }
 
