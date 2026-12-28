@@ -1,20 +1,29 @@
 //! 表の画面の状態と操作。GPUI に依存せず、単体テスト・結合テストで直接検証できる。
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use table_editor_core::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
+use table_editor_core::address::{Axis, MAX_COLUMNS, Pos};
 use table_editor_core::explain::{Explanation, explain};
 use table_editor_core::{Area, Book, Cell, Content, EditError};
 
 use crate::grid::batch::{
-    MoveDir, SelectionSummary, collect_clear_cells, ctrl_jump, selection_summary,
+    MoveDir, SelectionSummary, collect_clear_cells_visible, ctrl_jump_visible,
+    selection_summary_visible,
 };
+use crate::grid::commands::PaletteState;
 pub use crate::grid::document::{
     CachedCell, CellKind, Document, Selection, SheetView, VisibleCache, cell_edit_text,
 };
-use crate::grid::fill::{plan_autofill, plan_fill_down, plan_fill_right};
-use crate::grid::tsv::{InternalClipboard, copy_area, plan_paste};
+use crate::grid::fill::{plan_autofill_visible, plan_fill_down_visible, plan_fill_right_visible};
+use crate::grid::geometry::HiddenIndex;
+use crate::grid::m4::{
+    FilterPanelState, FindReplaceState, HiddenRowsCache, HiddenRowsKey, MergePromptState,
+    SidePanel, SortPanelState,
+};
+use crate::grid::style_ui::{
+    next_visible_row, selection_extended_for_merges, selection_for_cell, step_arrow_target,
+};
+use crate::grid::tsv::{InternalClipboard, copy_area_visible, plan_paste_visible};
 
 /// 閉じる確認の対象。ブックは並び替えに強い `doc_id` で指す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +100,10 @@ pub struct PendingCommit {
     pub text: String,
 }
 
-/// 集計キャッシュの鍵。ブック・シート・選択範囲・変更番号が一致すれば再計算しない。
+/// 操作の前に、裏の計算が終わるのを待つ長さの上限。
+const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// 集計キャッシュの鍵。ブック・シート・選択範囲・版が一致すれば再計算しない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SummaryKey {
     pub doc_id: u64,
@@ -175,6 +187,13 @@ pub struct WorkspaceState {
     pub notice: Option<Notice>,
     summary_key: Option<SummaryKey>,
     pub summary_state: SummaryState,
+    pub hidden_cache: HiddenRowsCache,
+    pub side_panel: Option<SidePanel>,
+    pub sort_panel: Option<SortPanelState>,
+    pub filter_panel: Option<FilterPanelState>,
+    pub find_replace: FindReplaceState,
+    pub merge_prompt: Option<MergePromptState>,
+    pub palette: PaletteState,
 }
 
 impl Default for WorkspaceState {
@@ -197,6 +216,13 @@ impl WorkspaceState {
             notice: None,
             summary_key: None,
             summary_state: SummaryState::Empty,
+            hidden_cache: HiddenRowsCache::default(),
+            side_panel: None,
+            sort_panel: None,
+            filter_panel: None,
+            find_replace: FindReplaceState::default(),
+            merge_prompt: None,
+            palette: PaletteState::default(),
         }
     }
 
@@ -234,14 +260,73 @@ impl WorkspaceState {
         self.notice = None;
     }
 
-    /// 操作の前に未確定の編集を確定する。数式の誤りで確定できなければ操作を中止する。
+    /// 操作の前に未確定の編集を確定する（変換中を含む）。数式の誤りで確定できなければ操作を中止する。
     pub fn commit_before_action(&mut self) -> Result<(), EditError> {
+        if let Some(edit) = &mut self.editing {
+            edit.composing = false;
+        }
         if self.editing.is_some()
             && let Err(msg) = self.commit_edit()
         {
             return Err(EditError::Formula { message: msg, position: None });
         }
+        self.wait_for_background();
+        if !self.pending_commits.is_empty()
+            && let Err(msg) = self.flush_pending_commits()
+        {
+            return Err(EditError::Formula { message: msg, position: None });
+        }
         Ok(())
+    }
+
+    /// 裏の計算（合計・隠れた行）がブックを使っている間だけ、短く待つ。
+    /// 保存のように長くかかるときは、待つのをやめて呼び出し側に任せる。
+    fn wait_for_background(&self) {
+        let until = std::time::Instant::now() + BACKGROUND_WAIT;
+        while self.doc().read_book(|_| ()).is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    // ---- 隠れた行のキャッシュ ----
+
+    pub fn hidden_rows_key(&self) -> HiddenRowsKey {
+        let doc = self.doc();
+        HiddenRowsKey { doc_id: doc.id, sheet: doc.active_sheet, revision: doc.current_revision() }
+    }
+
+    pub fn hidden_rows_needs_update(&self) -> bool {
+        self.hidden_cache.needs_update(self.hidden_rows_key())
+    }
+
+    /// 現在シートの隠れた行の索引（キャッシュ済み）。
+    pub fn hidden_index(&self) -> &HiddenIndex {
+        &self.hidden_cache.index
+    }
+
+    /// 隠れた行を同期で更新する（小さい表・単体テスト・操作直前用）。
+    pub fn ensure_hidden_rows_sync(&mut self) {
+        let key = self.hidden_rows_key();
+        if !self.hidden_cache.needs_update(key) && !self.hidden_cache.computing {
+            return;
+        }
+        if let Some(hidden) = self.doc().read_book(|b| b.hidden_rows(key.sheet)) {
+            self.hidden_cache.set_ready(key, hidden);
+        }
+    }
+
+    pub fn begin_async_hidden_rows(&mut self) -> HiddenRowsKey {
+        let key = self.hidden_rows_key();
+        self.hidden_cache.begin_async(key);
+        key
+    }
+
+    pub fn apply_async_hidden_rows(
+        &mut self,
+        key: HiddenRowsKey,
+        hidden: std::collections::BTreeSet<u32>,
+    ) -> bool {
+        self.hidden_cache.apply_async(key, hidden)
     }
 
     // ---- ブック管理 ----
@@ -254,6 +339,8 @@ impl WorkspaceState {
         let doc = Document::new(id, Book::new(), None, self.untitled_counter);
         self.docs.push(doc);
         self.active_doc = self.docs.len() - 1;
+        self.hidden_cache.invalidate();
+        self.filter_panel = None;
         Ok(self.active_doc)
     }
 
@@ -263,6 +350,7 @@ impl WorkspaceState {
             && let Some(existing) = self.docs.iter().position(|d| d.path.as_ref() == Some(target))
         {
             self.active_doc = existing;
+            self.hidden_cache.invalidate();
             return Ok(existing);
         }
         if self.docs.len() == 1
@@ -274,6 +362,7 @@ impl WorkspaceState {
             self.next_id += 1;
             self.docs[0] = Document::new(id, book, path, 1);
             self.active_doc = 0;
+            self.hidden_cache.invalidate();
             return Ok(0);
         }
         let id = self.next_id;
@@ -286,6 +375,7 @@ impl WorkspaceState {
         };
         self.docs.push(Document::new(id, book, path, untitled));
         self.active_doc = self.docs.len() - 1;
+        self.hidden_cache.invalidate();
         Ok(self.active_doc)
     }
 
@@ -293,6 +383,8 @@ impl WorkspaceState {
         if index < self.docs.len() && index != self.active_doc {
             self.commit_before_action()?;
             self.active_doc = index;
+            self.hidden_cache.invalidate();
+            self.filter_panel = None;
         }
         Ok(())
     }
@@ -320,6 +412,8 @@ impl WorkspaceState {
         } else if index < self.active_doc {
             self.active_doc -= 1;
         }
+        self.hidden_cache.invalidate();
+        self.filter_panel = None;
         Ok(())
     }
 
@@ -330,6 +424,8 @@ impl WorkspaceState {
         if index < count && index != self.doc().active_sheet {
             self.commit_before_action()?;
             self.doc_mut().active_sheet = index;
+            self.hidden_cache.invalidate();
+            self.filter_panel = None;
         }
         Ok(())
     }
@@ -343,20 +439,17 @@ impl WorkspaceState {
         let doc = self.doc_mut();
         doc.sheets.insert(index, SheetView::default());
         doc.active_sheet = index;
-        doc.record_edit(true);
+        self.hidden_cache.invalidate();
+        self.filter_panel = None;
         Ok(index)
     }
 
     pub fn rename_sheet(&mut self, index: usize, name: &str) -> Result<(), EditError> {
         self.commit_before_action()?;
-        let Some(result) = self.doc_mut().write_book(|b| {
-            let changed = b.sheet_names().nth(index).is_some_and(|cur| cur != name.trim());
-            b.rename_sheet(index, name).map(|()| changed)
-        }) else {
+        let Some(result) = self.doc_mut().write_book(|b| b.rename_sheet(index, name)) else {
             return Err(EditError::Engine("保存中のため変更できません".to_owned()));
         };
-        let changed = result?;
-        self.doc_mut().record_edit(changed);
+        result?;
         Ok(())
     }
 
@@ -371,7 +464,8 @@ impl WorkspaceState {
             doc.sheets.remove(index);
         }
         doc.sync_sheet_views();
-        doc.record_edit(true);
+        self.hidden_cache.invalidate();
+        self.filter_panel = None;
         Ok(())
     }
 
@@ -396,11 +490,11 @@ impl WorkspaceState {
                 doc.active_sheet += 1;
             }
         }
-        doc.record_edit(true);
+        self.hidden_cache.invalidate();
         Ok(())
     }
 
-    // ---- 選択・移動（Excel と同じキー操作） ----
+    // ---- 選択・移動（Excel と同じキー操作・結合と隠れ行に対応） ----
 
     pub fn active_cell(&self) -> Pos {
         self.doc().sheet_view().selection.active
@@ -408,6 +502,32 @@ impl WorkspaceState {
 
     pub fn selection_area(&self) -> Area {
         self.doc().sheet_view().selection.area()
+    }
+
+    /// セルをクリック・ドラッグして選ぶ（結合セルなら結合全体を選ぶ）。
+    pub fn select_cell(&mut self, pos: Pos, extend: bool) {
+        let doc = self.doc();
+        let sheet = doc.active_sheet;
+        let anchor = doc.sheet_view().selection.anchor;
+        let next = doc
+            .read_book(|b| {
+                let merges = b.merges(sheet);
+                if extend {
+                    selection_extended_for_merges(anchor, pos, merges)
+                } else {
+                    selection_for_cell(pos, merges)
+                }
+            })
+            .unwrap_or_else(|| {
+                let mut s = doc.sheet_view().selection;
+                if extend {
+                    s.extend_to(pos);
+                } else {
+                    s.move_to(pos);
+                }
+                s
+            });
+        self.doc_mut().sheet_view_mut().selection = next;
     }
 
     pub fn pending_display(&self, doc_id: u64, sheet: usize, pos: Pos) -> Option<&str> {
@@ -422,77 +542,131 @@ impl WorkspaceState {
         let doc = self.doc();
         let sheet = doc.active_sheet;
         let pos = doc.sheet_view().selection.active;
-        if let Some(pending) = self.pending_display(doc.id, sheet, pos) {
+        let canonical =
+            doc.read_book(|b| b.merges(sheet).find(pos).map_or(pos, |m| m.first)).unwrap_or(pos);
+        if let Some(pending) = self.pending_display(doc.id, sheet, canonical) {
             return pending.to_owned();
         }
-        doc.read_book(|b| cell_edit_text(b, sheet, pos)).unwrap_or_default()
+        doc.read_book(|b| cell_edit_text(b, sheet, canonical)).unwrap_or_default()
     }
 
     pub fn move_arrow(&mut self, dir: MoveDir, shift: bool, ctrl: bool) {
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
         let doc = self.doc();
         let sheet = doc.active_sheet;
         let sel = doc.sheet_view().selection;
         let base = if shift { sel.focus } else { sel.active };
         let target = if ctrl {
-            doc.read_book(|b| ctrl_jump(b, sheet, base, dir)).unwrap_or(base)
+            doc.read_book(|b| ctrl_jump_visible(b, sheet, base, dir, &hidden)).unwrap_or(base)
         } else {
-            match dir {
-                MoveDir::Up => Pos::new(base.row.saturating_sub(1).max(1), base.column),
-                MoveDir::Down => Pos::new(base.row.saturating_add(1).min(MAX_ROWS), base.column),
-                MoveDir::Left => Pos::new(base.row, base.column.saturating_sub(1).max(1)),
-                MoveDir::Right => {
-                    Pos::new(base.row, base.column.saturating_add(1).min(MAX_COLUMNS))
-                }
-            }
+            doc.read_book(|b| step_arrow_target(base, dir, b.merges(sheet), &hidden))
+                .unwrap_or_else(|| match dir {
+                    MoveDir::Up => Pos::new(next_visible_row(base.row, -1, &hidden), base.column),
+                    MoveDir::Down => Pos::new(next_visible_row(base.row, 1, &hidden), base.column),
+                    MoveDir::Left => Pos::new(base.row, base.column.saturating_sub(1).max(1)),
+                    MoveDir::Right => {
+                        Pos::new(base.row, base.column.saturating_add(1).min(MAX_COLUMNS))
+                    }
+                })
         };
+        self.select_cell(target, shift);
+    }
+
+    /// 隠れた行と結合セルを考慮した Enter / Shift+Enter 移動。
+    pub fn step_enter(&mut self, backward: bool) {
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
+        let area = self.selection_area();
+        let is_single_unit = self
+            .doc()
+            .read_book(|b| {
+                let sheet = self.doc().active_sheet;
+                area.first == area.last
+                    || b.merges(sheet).find(area.first).is_some_and(|m| m == area)
+            })
+            .unwrap_or(area.first == area.last);
+
+        if is_single_unit {
+            let dir = if backward { MoveDir::Up } else { MoveDir::Down };
+            self.move_arrow(dir, false, false);
+            return;
+        }
         let sel = &mut self.doc_mut().sheet_view_mut().selection;
-        if shift {
-            sel.extend_to(target);
-        } else {
-            sel.move_to(target);
+        let max_tries = (area.last.row - area.first.row + 1)
+            .saturating_mul(area.last.column - area.first.column + 1)
+            .min(1024);
+        for _ in 0..max_tries {
+            sel.step_enter(backward);
+            if !hidden.contains(&sel.active.row) {
+                break;
+            }
+        }
+    }
+
+    /// 隠れた行と結合セルを考慮した Tab / Shift+Tab 移動。
+    pub fn step_tab(&mut self, backward: bool) {
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
+        let area = self.selection_area();
+        let is_single_unit = self
+            .doc()
+            .read_book(|b| {
+                let sheet = self.doc().active_sheet;
+                area.first == area.last
+                    || b.merges(sheet).find(area.first).is_some_and(|m| m == area)
+            })
+            .unwrap_or(area.first == area.last);
+
+        if is_single_unit {
+            let dir = if backward { MoveDir::Left } else { MoveDir::Right };
+            self.move_arrow(dir, false, false);
+            return;
+        }
+        let sel = &mut self.doc_mut().sheet_view_mut().selection;
+        let max_tries = (area.last.row - area.first.row + 1)
+            .saturating_mul(area.last.column - area.first.column + 1)
+            .min(1024);
+        for _ in 0..max_tries {
+            sel.step_tab(backward);
+            if !hidden.contains(&sel.active.row) {
+                break;
+            }
         }
     }
 
     pub fn move_home(&mut self, shift: bool, ctrl: bool) {
+        self.ensure_hidden_rows_sync();
         let sel = self.doc().sheet_view().selection;
         let base = if shift { sel.focus } else { sel.active };
-        let target = if ctrl { Pos::new(1, 1) } else { Pos::new(base.row, 1) };
-        let sel = &mut self.doc_mut().sheet_view_mut().selection;
-        if shift {
-            sel.extend_to(target);
+        let target = if ctrl {
+            let first_row = self.hidden_cache.index.next_visible_at_or_after(1).unwrap_or(1);
+            Pos::new(first_row, 1)
         } else {
-            sel.move_to(target);
-        }
+            Pos::new(base.row, 1)
+        };
+        self.select_cell(target, shift);
     }
 
     pub fn move_ctrl_end(&mut self, shift: bool) {
+        self.ensure_hidden_rows_sync();
         let doc = self.doc();
         let (rows, cols) = doc.read_book(|b| b.size(doc.active_sheet)).unwrap_or((1, 1));
-        let target = Pos::new(rows.max(1), cols.max(1));
-        let sel = &mut self.doc_mut().sheet_view_mut().selection;
-        if shift {
-            sel.extend_to(target);
-        } else {
-            sel.move_to(target);
-        }
+        let row =
+            self.hidden_cache.index.prev_visible_at_or_before(rows.max(1)).unwrap_or(rows.max(1));
+        let target = Pos::new(row, cols.max(1));
+        self.select_cell(target, shift);
     }
 
     pub fn move_page(&mut self, down: bool, page_rows: u32, shift: bool) {
-        let step = page_rows.max(1);
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
+        let step = page_rows.max(1).min(i32::MAX as u32) as i32;
         let sel = self.doc().sheet_view().selection;
         let base = if shift { sel.focus } else { sel.active };
-        let row = if down {
-            base.row.saturating_add(step).min(MAX_ROWS)
-        } else {
-            base.row.saturating_sub(step).max(1)
-        };
+        let row = next_visible_row(base.row, if down { step } else { -step }, &hidden);
         let target = Pos::new(row, base.column);
-        let sel = &mut self.doc_mut().sheet_view_mut().selection;
-        if shift {
-            sel.extend_to(target);
-        } else {
-            sel.move_to(target);
-        }
+        self.select_cell(target, shift);
     }
 
     pub fn select_all(&mut self, first_visible: Pos) {
@@ -509,14 +683,22 @@ impl WorkspaceState {
         self.editing.as_ref().is_some_and(|e| e.composing)
     }
 
-    /// F2・ダブルクリック・数式バーで既存の値を編集し始める。
+    fn edit_target_cell(&self) -> Pos {
+        let doc = self.doc();
+        let sheet = doc.active_sheet;
+        let pos = doc.sheet_view().selection.active;
+        doc.read_book(|b| b.merges(sheet).find(pos).map_or(pos, |m| m.first)).unwrap_or(pos)
+    }
+
+    /// F2・ダブルクリック・数式バーで既存の値を編集し始める。結合セルは左上を編集する。
     pub fn start_edit(&mut self, origin: EditOrigin) -> String {
         let text = self.active_cell_edit_text();
+        let cell = self.edit_target_cell();
         let doc = self.doc();
         self.editing = Some(EditState {
             doc_id: doc.id,
             sheet: doc.active_sheet,
-            cell: doc.sheet_view().selection.active,
+            cell,
             origin,
             text: text.clone(),
             composing: false,
@@ -533,11 +715,12 @@ impl WorkspaceState {
             edit.error = None;
             return;
         }
+        let cell = self.edit_target_cell();
         let doc = self.doc();
         self.editing = Some(EditState {
             doc_id: doc.id,
             sheet: doc.active_sheet,
-            cell: doc.sheet_view().selection.active,
+            cell,
             origin: if from_formula_bar { EditOrigin::FormulaBar } else { EditOrigin::Overwrite },
             text,
             composing,
@@ -560,14 +743,14 @@ impl WorkspaceState {
             }
             EditKey::Enter { shift } => match self.commit_edit() {
                 Ok(()) => {
-                    self.doc_mut().sheet_view_mut().selection.step_enter(shift);
+                    self.step_enter(shift);
                     EditKeyOutcome::Committed
                 }
                 Err(_) => EditKeyOutcome::InvalidFormula,
             },
             EditKey::Tab { shift } => match self.commit_edit() {
                 Ok(()) => {
-                    self.doc_mut().sheet_view_mut().selection.step_tab(shift);
+                    self.step_tab(shift);
                     EditKeyOutcome::Committed
                 }
                 Err(_) => EditKeyOutcome::InvalidFormula,
@@ -589,7 +772,7 @@ impl WorkspaceState {
     }
 
     /// 編集中の内容をセルへ書き込む。
-    /// 保存中でロックが取れないときは入力を捨てず保留キューへ積み、保存完了後に反映する。
+    /// 保存や裏の計算でロックが取れないときは、入力を捨てず保留キューへ積み、使えるようになったら反映する。
     pub fn commit_edit(&mut self) -> Result<(), String> {
         let Some(edit) = self.editing.clone() else {
             return Ok(());
@@ -598,15 +781,18 @@ impl WorkspaceState {
             self.editing = None;
             return Ok(());
         };
-        let result = self.docs[doc_index].write_book(|b| {
-            let before = b.cell(edit.sheet, edit.cell);
-            let after = b.read_input(edit.sheet, edit.cell, &edit.text);
-            let changed = before != after;
-            b.type_text(edit.sheet, edit.cell, &edit.text).map(|()| changed)
-        });
+        // 古い保留を先に反映する。残っているなら、順番が入れ替わらないように後ろへ並べる。
+        if !self.pending_commits.is_empty() {
+            let _ = self.flush_pending_commits();
+        }
+        let result = if self.pending_commits.iter().any(|p| p.doc_id == edit.doc_id) {
+            None
+        } else {
+            self.docs[doc_index].write_book(|b| b.type_text(edit.sheet, edit.cell, &edit.text))
+        };
         match result {
             None => {
-                // 裏で保存中のため、打った文字を捨てずに保留し、保存後に反映する。
+                // 裏でブックを使っているため、打った文字を捨てずに保留し、後で反映する。
                 self.pending_commits.push(PendingCommit {
                     doc_id: edit.doc_id,
                     sheet: edit.sheet,
@@ -614,11 +800,10 @@ impl WorkspaceState {
                     text: edit.text,
                 });
                 self.editing = None;
-                self.set_info("保存の完了後に反映します");
+                self.set_info("裏の処理が終わりしだい反映します");
                 Ok(())
             }
-            Some(Ok(changed)) => {
-                self.docs[doc_index].record_edit(changed);
+            Some(Ok(())) => {
                 self.editing = None;
                 self.clear_notice();
                 Ok(())
@@ -634,7 +819,7 @@ impl WorkspaceState {
         }
     }
 
-    /// 保存完了後に、保留していた入力を順番に Book へ反映する。
+    /// 保留していた入力を、打った順に Book へ反映する。まだ使えないブックの分は残す。
     pub fn flush_pending_commits(&mut self) -> Result<usize, String> {
         let pending = std::mem::take(&mut self.pending_commits);
         let mut applied = 0usize;
@@ -643,21 +828,20 @@ impl WorkspaceState {
             let Some(doc_index) = self.doc_index_by_id(item.doc_id) else {
                 continue;
             };
-            let res = self.docs[doc_index].write_book(|b| {
-                let before = b.cell(item.sheet, item.cell);
-                let after = b.read_input(item.sheet, item.cell, &item.text);
-                let changed = before != after;
-                b.type_text(item.sheet, item.cell, &item.text).map(|()| changed)
-            });
+            if self.pending_commits.iter().any(|p| p.doc_id == item.doc_id) {
+                self.pending_commits.push(item);
+                continue;
+            }
+            let res =
+                self.docs[doc_index].write_book(|b| b.type_text(item.sheet, item.cell, &item.text));
             match res {
                 None => self.pending_commits.push(item),
-                Some(Ok(changed)) => {
-                    self.docs[doc_index].record_edit(changed);
+                Some(Ok(())) => {
                     applied += 1;
                 }
                 Some(Err(err)) => {
-                    let msg = err.to_string();
-                    if first_err.is_none() {
+                    let mut msg = err.to_string();
+                    if self.editing.is_none() {
                         self.editing = Some(EditState {
                             doc_id: item.doc_id,
                             sheet: item.sheet,
@@ -667,9 +851,16 @@ impl WorkspaceState {
                             composing: false,
                             error: Some(msg.clone()),
                         });
-                        self.set_error(msg.clone());
-                        first_err = Some(msg);
+                    } else {
+                        // ほかのセルを編集中なので割り込まず、打った内容を知らせに残す。
+                        msg = format!("{} の「{}」を反映できません：{msg}", item.cell, item.text);
                     }
+                    let all = match first_err.take() {
+                        Some(before) => format!("{before}\n{msg}"),
+                        None => msg,
+                    };
+                    self.set_error(all.clone());
+                    first_err = Some(all);
                 }
             }
         }
@@ -683,53 +874,65 @@ impl WorkspaceState {
         self.editing = None;
     }
 
-    // ---- 消去・コピー・貼り付け・フィル・行と列の操作 ----
+    // ---- 消去・コピー・貼り付け・フィル・行と列の操作（フィルター中の可視行のみ対象） ----
 
     pub fn clear_selection(&mut self) -> Result<(), EditError> {
         self.commit_before_action()?;
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
         let sheet = self.doc().active_sheet;
         let area = self.selection_area();
         let clears = self
             .doc()
-            .read_book(|b| collect_clear_cells(b, sheet, area))
+            .read_book(|b| collect_clear_cells_visible(b, sheet, area, &hidden))
             .ok_or_else(|| EditError::Engine("保存中のため変更できません".to_owned()))?;
         if clears.is_empty() {
             return Ok(());
         }
-        let Some(res) = self.doc_mut().write_book(|b| {
-            let changed = cells_will_change(b, sheet, &clears);
-            b.set_cells(sheet, "消去", clears).map(|()| changed)
-        }) else {
+        let Some(res) = self.doc_mut().write_book(|b| b.set_cells(sheet, "消去", clears)) else {
             return Err(EditError::Engine("保存中のため変更できません".to_owned()));
         };
-        let changed = res?;
-        self.doc_mut().record_edit(changed);
-        Ok(())
+        res
     }
 
     pub fn copy(&mut self, is_cut: bool) -> Option<String> {
+        if self.commit_before_action().is_err() {
+            return None;
+        }
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
         let doc = self.doc();
         let doc_id = doc.id;
         let sheet = doc.active_sheet;
         let area = doc.sheet_view().selection.area();
-        let clip = doc.read_book(|b| copy_area(b, doc_id, sheet, area, is_cut))?;
+        let clip = doc.read_book(|b| copy_area_visible(b, doc_id, sheet, area, is_cut, &hidden))?;
         let tsv = clip.tsv.clone();
         self.clipboard = Some(clip);
         Some(tsv)
     }
 
-    /// クリップボードの文字を貼り付ける。
-    /// 同一ブック・同一シートの切り取りなら1回の操作で移動し、
-    /// 別シート・別ブックへの切り取りはコピーとして貼って知らせる。
+    /// クリップボードの文字を貼り付ける（フィルター中は見えている行だけを対象にする）。
     pub fn paste_text(&mut self, clipboard_text: &str) -> Result<Area, EditError> {
         self.commit_before_action()?;
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
         let doc_id = self.doc().id;
         let sheet = self.doc().active_sheet;
         let target = self.selection_area();
         let internal = self.clipboard.clone();
         let (mut writes, pasted_area) = self
             .doc()
-            .read_book(|b| plan_paste(b, doc_id, sheet, target, clipboard_text, internal.as_ref()))
+            .read_book(|b| {
+                plan_paste_visible(
+                    b,
+                    doc_id,
+                    sheet,
+                    target,
+                    clipboard_text,
+                    internal.as_ref(),
+                    &hidden,
+                )
+            })
             .ok_or_else(|| EditError::Engine("保存中のため変更できません".to_owned()))??;
 
         let cut_match = internal.as_ref().filter(|c| c.is_cut && c.tsv == clipboard_text);
@@ -739,11 +942,16 @@ impl WorkspaceState {
             cut_match.is_some_and(|c| c.source_doc_id != doc_id || c.source_sheet != sheet);
 
         if let Some(cut) = same_sheet_cut {
+            let written_positions: std::collections::BTreeSet<Pos> =
+                writes.iter().map(|(p, _)| *p).collect();
             let mut combined = Vec::with_capacity(cut.cells.len() + writes.len());
             for (dr, dc, cell) in &cut.cells {
-                let pos =
-                    Pos::new(cut.source_area.first.row + dr, cut.source_area.first.column + dc);
-                if !pasted_area.contains(pos) {
+                let row = cut.original_row(*dr);
+                if hidden.contains(&row) {
+                    continue;
+                }
+                let pos = Pos::new(row, cut.source_area.first.column + dc);
+                if !written_positions.contains(&pos) {
                     combined
                         .push((pos, Cell { content: Content::Empty, format: cell.format.clone() }));
                 }
@@ -774,15 +982,11 @@ impl WorkspaceState {
         if writes.is_empty() {
             return Ok(());
         }
-        let Some(res) = self.doc_mut().write_book(|b| {
-            let changed = cells_will_change(b, sheet, &writes);
-            b.set_cells(sheet, label, writes).map(|()| changed)
-        }) else {
+        let Some(res) = self.doc_mut().write_book(|b| b.set_cells(sheet, label, writes)) else {
             return Err(EditError::Engine("保存中のため変更できません".to_owned()));
         };
-        let changed = res?;
+        res?;
         let doc = self.doc_mut();
-        doc.record_edit(changed);
         if doc.active_sheet == sheet {
             doc.sheet_view_mut().selection = Selection::from_area(select_area);
         }
@@ -791,32 +995,38 @@ impl WorkspaceState {
 
     pub fn fill_down(&mut self) -> Result<(), EditError> {
         self.commit_before_action()?;
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
         let sheet = self.doc().active_sheet;
         let area = self.selection_area();
         let writes = self
             .doc()
-            .read_book(|b| plan_fill_down(b, sheet, area))
+            .read_book(|b| plan_fill_down_visible(b, sheet, area, &hidden))
             .ok_or_else(|| EditError::Engine("保存中のため変更できません".to_owned()))?;
         self.apply_cells_batch(sheet, "下へフィル", writes, area)
     }
 
     pub fn fill_right(&mut self) -> Result<(), EditError> {
         self.commit_before_action()?;
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
         let sheet = self.doc().active_sheet;
         let area = self.selection_area();
         let writes = self
             .doc()
-            .read_book(|b| plan_fill_right(b, sheet, area))
+            .read_book(|b| plan_fill_right_visible(b, sheet, area, &hidden))
             .ok_or_else(|| EditError::Engine("保存中のため変更できません".to_owned()))?;
         self.apply_cells_batch(sheet, "右へフィル", writes, area)
     }
 
     pub fn autofill(&mut self, source: Area, target: Area) -> Result<(), EditError> {
         self.commit_before_action()?;
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
         let sheet = self.doc().active_sheet;
         let writes = self
             .doc()
-            .read_book(|b| plan_autofill(b, sheet, source, target))
+            .read_book(|b| plan_autofill_visible(b, sheet, source, target, &hidden))
             .ok_or_else(|| EditError::Engine("保存中のため変更できません".to_owned()))?;
         self.apply_cells_batch(sheet, "フィル", writes, target)
     }
@@ -835,7 +1045,6 @@ impl WorkspaceState {
         res?;
         let doc = self.doc_mut();
         doc.sheets[sheet].sizes.insert(axis, at, count);
-        doc.record_edit(true);
         Ok(())
     }
 
@@ -853,24 +1062,18 @@ impl WorkspaceState {
         res?;
         let doc = self.doc_mut();
         doc.sheets[sheet].sizes.delete(axis, at, count);
-        doc.record_edit(true);
         Ok(())
     }
 
     pub fn undo(&mut self) -> Result<Option<&'static str>, EditError> {
         self.commit_before_action()?;
-        let Some(res) = self.doc_mut().write_book(|b| {
-            let label = b.undo()?;
-            let empty = b.undo_label().is_none();
-            Ok::<_, EditError>((label, empty))
-        }) else {
+        let Some(res) = self.doc_mut().write_book(Book::undo) else {
             return Err(EditError::Engine("保存中のため変更できません".to_owned()));
         };
-        let (label, empty) = res?;
+        let label = res?;
         if label.is_some() {
-            let doc = self.doc_mut();
-            doc.sync_sheet_views();
-            doc.record_undo(empty);
+            self.doc_mut().sync_sheet_views();
+            self.hidden_cache.invalidate();
         }
         Ok(label)
     }
@@ -882,14 +1085,13 @@ impl WorkspaceState {
         };
         let label = res?;
         if label.is_some() {
-            let doc = self.doc_mut();
-            doc.sync_sheet_views();
-            doc.record_redo();
+            self.doc_mut().sync_sheet_views();
+            self.hidden_cache.invalidate();
         }
         Ok(label)
     }
 
-    // ---- 集計キャッシュ（変更・選択が変わったときだけ計算し、計算中は前の値を消す） ----
+    // ---- 集計キャッシュ（版・選択が変わったときだけ計算し、計算中は前の値を消す） ----
 
     pub fn summary_key(&self) -> SummaryKey {
         let doc = self.doc();
@@ -897,7 +1099,7 @@ impl WorkspaceState {
             doc_id: doc.id,
             sheet: doc.active_sheet,
             area: doc.sheet_view().selection.area(),
-            revision: doc.revision,
+            revision: doc.current_revision(),
         }
     }
 
@@ -907,9 +1109,13 @@ impl WorkspaceState {
 
     /// 同期で全件集計してキャッシュへ入れる（小さい範囲・テスト用）。
     pub fn refresh_summary_sync(&mut self) -> SelectionSummary {
+        self.ensure_hidden_rows_sync();
+        let hidden = self.hidden_cache.index.arc();
         let key = self.summary_key();
-        let summary =
-            self.doc().read_book(|b| selection_summary(b, key.sheet, key.area)).unwrap_or_default();
+        let summary = self
+            .doc()
+            .read_book(|b| selection_summary_visible(b, key.sheet, key.area, &hidden))
+            .unwrap_or_default();
         self.summary_key = Some(key);
         self.summary_state = if summary.count > 0 {
             SummaryState::Ready(summary.clone())
@@ -948,26 +1154,22 @@ impl WorkspaceState {
         self.commit_before_action()?;
         let count = self.doc().sheets.len();
         if sheet < count {
+            let switched = self.doc().active_sheet != sheet;
             self.doc_mut().active_sheet = sheet;
-            self.doc_mut().sheet_view_mut().selection.move_to(pos);
+            if switched {
+                self.hidden_cache.invalidate();
+            }
+            self.select_cell(pos, false);
         }
         Ok(())
     }
-}
-
-/// `Book::set_cells` と同じ重複解決で、実際に1つでもセルが変わるかを判定する。
-fn cells_will_change(book: &Book, sheet: usize, cells: &[(Pos, Cell)]) -> bool {
-    let mut latest: BTreeMap<Pos, &Cell> = BTreeMap::new();
-    for (at, cell) in cells {
-        latest.insert(*at, cell);
-    }
-    latest.into_iter().any(|(at, after)| book.cell(sheet, at) != *after)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use table_editor_core::Value;
+    use table_editor_core::address::MAX_ROWS;
 
     #[test]
     fn close_plan_saves_all_dirty_books_in_order_by_id() {
@@ -1037,7 +1239,7 @@ mod tests {
         ws.doc_mut().mark_saved(Some(PathBuf::from("a.xlsx")), 1);
         assert!(!ws.doc().is_dirty());
 
-        // 同じ値を確定しても履歴が増えないため、直後の元に戻すで変更ありに戻る。
+        // 同じ値を確定しても版が増えないため、直後の元に戻すで変更ありに戻る。
         ws.on_input_changed("100".into(), false, false);
         ws.commit_edit().unwrap();
         assert!(!ws.doc().is_dirty());
@@ -1067,6 +1269,7 @@ mod tests {
         ws.doc().read_book(|b| cache.update_from_book(doc_id, 0, b, 1..=10, 1..=5)).unwrap();
 
         // 裏で保存中を再現（Mutex を占有）。
+        let saved_rev = ws.doc().current_revision();
         let shared = ws.doc().shared_book();
         let guard = shared.lock().unwrap();
         assert!(ws.doc().read_book(|_| ()).is_none());
@@ -1080,9 +1283,9 @@ mod tests {
         assert_eq!(ws.pending_display(doc_id, 0, Pos::new(2, 1)), Some("保存中の入力"));
         assert!(ws.is_doc_dirty_by_id(doc_id));
 
-        // 保存終了（ロック解放）-> 旧状態の mark_saved -> 保留分を反映すると変更ありに戻る。
+        // 保存終了（ロック解放）-> 保存開始時の版で mark_saved_revision -> 保留分を反映すると変更ありに戻る。
         drop(guard);
-        ws.doc_mut().mark_saved(Some(PathBuf::from("a.xlsx")), 1);
+        ws.doc_mut().mark_saved_revision(saved_rev, Some(PathBuf::from("a.xlsx")), 1);
         let applied = ws.flush_pending_commits().unwrap();
         assert_eq!(applied, 1);
         assert_eq!(
@@ -1090,6 +1293,50 @@ mod tests {
             Value::Text("保存中の入力".into())
         );
         assert!(ws.doc().is_dirty());
+    }
+
+    #[test]
+    fn deferred_input_during_background_work_keeps_typed_order() {
+        let mut ws = WorkspaceState::new();
+        let shared = ws.doc().shared_book();
+        let at = Pos::new(1, 1);
+        let enter = |ws: &mut WorkspaceState, text: &str| {
+            ws.select_cell(at, false);
+            ws.on_input_changed(text.into(), false, false);
+            ws.commit_edit().unwrap();
+        };
+
+        // 保存ではない裏の計算がブックを使っている間に、同じセルへ2回打つ。
+        let guard = shared.lock().unwrap();
+        enter(&mut ws, "古い");
+        enter(&mut ws, "途中");
+        assert_eq!(ws.pending_commits.len(), 2);
+        drop(guard);
+
+        // 使えるようになった後の入力では、古い保留が先に反映され、最後の入力が残る。
+        enter(&mut ws, "新しい");
+        assert!(ws.pending_commits.is_empty());
+        let value = |ws: &WorkspaceState| ws.doc().read_book(|b| b.value(0, at)).unwrap();
+        assert_eq!(value(&ws), Value::Text("新しい".into()));
+        ws.undo().unwrap();
+        assert_eq!(value(&ws), Value::Text("途中".into()));
+
+        // 保存しなくても、次の操作の前に反映される。
+        let guard = shared.lock().unwrap();
+        enter(&mut ws, "保留");
+        drop(guard);
+        ws.commit_before_action().unwrap();
+        assert_eq!(value(&ws), Value::Text("保留".into()));
+
+        // ほかのセルを編集中に、保留した数式の誤りがわかっても、編集中の文字は消えない。
+        let guard = shared.lock().unwrap();
+        enter(&mut ws, "=1+");
+        drop(guard);
+        ws.select_cell(Pos::new(5, 5), false);
+        ws.on_input_changed("編集中".into(), false, false);
+        assert!(ws.flush_pending_commits().is_err());
+        assert_eq!(ws.editing.as_ref().unwrap().text, "編集中");
+        assert!(ws.notice.as_ref().unwrap().message.contains("=1+"));
     }
 
     #[test]

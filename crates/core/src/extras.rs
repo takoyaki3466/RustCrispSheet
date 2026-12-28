@@ -594,15 +594,42 @@ impl Book {
         keys: &[sort::Key],
         options: sort::Options,
     ) -> std::result::Result<(), SortExecError> {
-        let planned = sort::plan(self, sheet, area, keys, options, self.merges(sheet))?;
+        self.sort_inner(sheet, area, keys, options, false)
+    }
+
+    /// 範囲と重なる結合を解除してから並べ替える。解除と並べ替えは1回の「元に戻す」で戻る。
+    pub fn sort_unmerging(
+        &mut self,
+        sheet: usize,
+        area: Area,
+        keys: &[sort::Key],
+        options: sort::Options,
+    ) -> std::result::Result<(), SortExecError> {
+        self.sort_inner(sheet, area, keys, options, true)
+    }
+
+    fn sort_inner(
+        &mut self,
+        sheet: usize,
+        area: Area,
+        keys: &[sort::Key],
+        options: sort::Options,
+        unmerge: bool,
+    ) -> std::result::Result<(), SortExecError> {
+        let mut merges = self.merges(sheet).clone();
+        if unmerge && let Some(area) = normalize_area(area) {
+            merges.remove(area);
+        }
+        let planned = sort::plan(self, sheet, area, keys, options, &merges)?;
         let changes = self.validated_changes(sheet, planned.cells.clone())?;
 
         let before_extras = self.extras(sheet).clone();
         let mut after_extras = before_extras.clone();
         permute_styles(before_extras.style(), &mut after_extras.style, &planned);
-        let style_changed = after_extras.style != before_extras.style;
+        after_extras.merges = merges;
+        let extras_changed = after_extras != before_extras;
 
-        if changes.is_empty() && !style_changed {
+        if changes.is_empty() && !extras_changed {
             return Ok(());
         }
 
@@ -610,7 +637,7 @@ impl Book {
         if !changes.is_empty() {
             edits.push(Edit::Cells { sheet, changes });
         }
-        if style_changed {
+        if extras_changed {
             edits.push(Edit::Extras(ExtrasEdit::Sheet {
                 sheet,
                 before: before_extras,

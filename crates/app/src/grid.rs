@@ -1,11 +1,15 @@
 //! 表の画面部品・キー操作の割り当て・マウス操作。
 
 pub mod batch;
+pub mod commands;
 pub mod document;
 pub mod fill;
 pub mod geometry;
+pub mod m4;
 mod paint;
 pub mod state;
+mod state_m4;
+pub mod style_ui;
 pub mod tsv;
 
 use std::cell::{Cell as StdCell, RefCell};
@@ -24,7 +28,7 @@ use crate::grid::document::VisibleCache;
 use crate::grid::fill::autofill_target;
 use crate::grid::geometry::{
     COL_HEADER_HEIGHT, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, HitTarget, ROW_HEADER_WIDTH,
-    SCROLLBAR_SIZE, hit_test, scroll_extent, scrollbar_thumb,
+    SCROLLBAR_SIZE, hit_test_view, scroll_extent_view, scrollbar_thumb,
 };
 use crate::grid::paint::{PaintContext, paint_grid};
 use crate::grid::state::{EditOrigin, WorkspaceState};
@@ -75,6 +79,15 @@ actions!(
         Undo,
         Redo,
         SelectAll,
+        ToggleBold,
+        ToggleItalic,
+        ToggleUnderline,
+        ToggleStrikethrough,
+        OpenFormat,
+        OpenFind,
+        OpenReplace,
+        ToggleFilter,
+        OpenCommandPalette,
         Save,
         SaveAs,
         Open,
@@ -133,6 +146,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-y", Redo, grid),
         KeyBinding::new("ctrl-shift-z", Redo, grid),
         KeyBinding::new("ctrl-a", SelectAll, grid),
+        // M4：書式・検索・フィルター・コマンド検索（ワークスペース全体で受け付ける）
+        KeyBinding::new("ctrl-b", ToggleBold, ws),
+        KeyBinding::new("ctrl-i", ToggleItalic, ws),
+        KeyBinding::new("ctrl-u", ToggleUnderline, ws),
+        KeyBinding::new("ctrl-5", ToggleStrikethrough, ws),
+        KeyBinding::new("ctrl-1", OpenFormat, ws),
+        KeyBinding::new("ctrl-f", OpenFind, ws),
+        KeyBinding::new("ctrl-h", OpenReplace, ws),
+        KeyBinding::new("ctrl-shift-l", ToggleFilter, ws),
+        KeyBinding::new("ctrl-k", OpenCommandPalette, ws),
         KeyBinding::new("ctrl-s", Save, ws),
         KeyBinding::new("ctrl-shift-s", SaveAs, ws),
         KeyBinding::new("ctrl-o", Open, ws),
@@ -179,6 +202,7 @@ pub enum GridMouseOutcome {
     FocusGrid,
     DoubleClickCell,
     SelectionChanged,
+    FilterButton(u32),
 }
 
 /// 表の画面操作の状態（描画枠・ドラッグ・カーソル・保存中用の直前キャッシュ）。
@@ -216,25 +240,31 @@ impl GridInteraction {
     /// 画面に見えている先頭セル（最低でも 1行目・1列目）。
     pub fn first_visible_pos(&self, ws: &WorkspaceState) -> Pos {
         let (w, h) = self.content_size();
+        let frozen = ws.current_frozen();
+        let hidden = ws.hidden_index();
         let view = ws.doc().sheet_view();
-        let row = view.sizes.visible_rows(view.scroll.y, h).first;
-        let col = view.sizes.visible_cols(view.scroll.x, w).first;
+        let row = view.sizes.row_at_local_y(0., view.scroll.y, frozen, hidden, h);
+        let col = view.sizes.col_at_local_x(0., view.scroll.x, frozen, w);
         Pos::new(row.max(1), col.max(1))
     }
 
     pub fn ensure_active_visible(&self, ws: &mut WorkspaceState) {
         let (w, h) = self.content_size();
+        let frozen = ws.current_frozen();
+        let hidden = ws.hidden_index().clone();
         let view = ws.doc_mut().sheet_view_mut();
         let active = view.selection.active;
-        view.sizes.ensure_visible(active, &mut view.scroll, w, h);
+        view.sizes.ensure_visible_view(active, &mut view.scroll, frozen, &hidden, w, h);
     }
 
     /// Shift による範囲拡張のときは、伸びた先の端を見えるようにする。
     pub fn ensure_focus_visible(&self, ws: &mut WorkspaceState) {
         let (w, h) = self.content_size();
+        let frozen = ws.current_frozen();
+        let hidden = ws.hidden_index().clone();
         let view = ws.doc_mut().sheet_view_mut();
         let focus = view.selection.focus;
-        view.sizes.ensure_visible(focus, &mut view.scroll, w, h);
+        view.sizes.ensure_visible_view(focus, &mut view.scroll, frozen, &hidden, w, h);
     }
 
     fn local_xy(&self, position: gpui::Point<Pixels>) -> (f32, f32, f32, f32) {
@@ -255,13 +285,34 @@ impl GridInteraction {
         let (x, y, gw, gh) = self.local_xy(event.position);
         let shift = event.modifiers.shift;
         let first_visible = self.first_visible_pos(ws);
+        let frozen = ws.current_frozen();
+        let hidden = ws.hidden_index().clone();
+        let filter_area = {
+            let doc = ws.doc();
+            doc.read_book(|b| b.filter(doc.active_sheet).map(|f| f.area())).flatten()
+        };
         let view = ws.doc().sheet_view();
-        let target = hit_test(&view.sizes, view.scroll, view.selection.area(), gw, gh, x, y);
+        let target = hit_test_view(
+            &view.sizes,
+            view.scroll,
+            view.selection.area(),
+            frozen,
+            &hidden,
+            filter_area,
+            gw,
+            gh,
+            x,
+            y,
+        );
 
         match target {
             HitTarget::SelectAll => {
                 ws.select_all(first_visible);
                 GridMouseOutcome::SelectionChanged
+            }
+            HitTarget::FilterButton(col) => {
+                self.drag = DragMode::None;
+                GridMouseOutcome::FilterButton(col)
             }
             HitTarget::ColResize(col) => {
                 let start_width = ws.doc().sheet_view().sizes.col_width(col);
@@ -294,16 +345,11 @@ impl GridInteraction {
             }
             HitTarget::Cell(pos) => {
                 if event.click_count >= 2 {
-                    ws.doc_mut().sheet_view_mut().selection.move_to(pos);
+                    ws.select_cell(pos, false);
                     self.drag = DragMode::None;
                     return GridMouseOutcome::DoubleClickCell;
                 }
-                let sel = &mut ws.doc_mut().sheet_view_mut().selection;
-                if shift {
-                    sel.extend_to(pos);
-                } else {
-                    sel.move_to(pos);
-                }
+                ws.select_cell(pos, shift);
                 self.drag = DragMode::SelectCells;
                 GridMouseOutcome::SelectionChanged
             }
@@ -312,8 +358,17 @@ impl GridInteraction {
                 let doc = ws.doc();
                 let (ur, uc) = doc.read_book(|b| b.size(doc.active_sheet)).unwrap_or((1, 1));
                 let view = doc.sheet_view();
-                let (_, max_y) =
-                    scroll_extent(&view.sizes, ur, uc, view.selection.active, view.scroll, cw, ch);
+                let (_, max_y) = scroll_extent_view(
+                    &view.sizes,
+                    ur,
+                    uc,
+                    view.selection.active,
+                    view.scroll,
+                    frozen,
+                    &hidden,
+                    cw,
+                    ch,
+                );
                 let (ty, th) = scrollbar_thumb(ch, ch, max_y, view.scroll.y);
                 let local_y = y - COL_HEADER_HEIGHT;
                 if local_y < ty || local_y > ty + th {
@@ -331,8 +386,17 @@ impl GridInteraction {
                 let doc = ws.doc();
                 let (ur, uc) = doc.read_book(|b| b.size(doc.active_sheet)).unwrap_or((1, 1));
                 let view = doc.sheet_view();
-                let (max_x, _) =
-                    scroll_extent(&view.sizes, ur, uc, view.selection.active, view.scroll, cw, ch);
+                let (max_x, _) = scroll_extent_view(
+                    &view.sizes,
+                    ur,
+                    uc,
+                    view.selection.active,
+                    view.scroll,
+                    frozen,
+                    &hidden,
+                    cw,
+                    ch,
+                );
                 let (tx, tw) = scrollbar_thumb(cw, cw, max_x, view.scroll.x);
                 let local_x = x - ROW_HEADER_WIDTH;
                 if local_x < tx || local_x > tx + tw {
@@ -351,13 +415,31 @@ impl GridInteraction {
 
     pub fn on_mouse_move(&mut self, event: &MouseMoveEvent, ws: &mut WorkspaceState) -> bool {
         let (x, y, gw, gh) = self.local_xy(event.position);
+        let frozen = ws.current_frozen();
+        let hidden = ws.hidden_index().clone();
         if self.drag == DragMode::None {
+            let filter_area = {
+                let doc = ws.doc();
+                doc.read_book(|b| b.filter(doc.active_sheet).map(|f| f.area())).flatten()
+            };
             let view = ws.doc().sheet_view();
-            let hit = hit_test(&view.sizes, view.scroll, view.selection.area(), gw, gh, x, y);
+            let hit = hit_test_view(
+                &view.sizes,
+                view.scroll,
+                view.selection.area(),
+                frozen,
+                &hidden,
+                filter_area,
+                gw,
+                gh,
+                x,
+                y,
+            );
             let next_cursor = match hit {
                 HitTarget::ColResize(_) => CursorStyle::ResizeLeftRight,
                 HitTarget::RowResize(_) => CursorStyle::ResizeUpDown,
                 HitTarget::FillHandle => CursorStyle::Crosshair,
+                HitTarget::FilterButton(_) => CursorStyle::PointingHand,
                 _ => CursorStyle::Arrow,
             };
             if next_cursor != self.cursor {
@@ -376,29 +458,38 @@ impl GridInteraction {
         match self.drag.clone() {
             DragMode::None => false,
             DragMode::SelectCells => {
-                let view = ws.doc_mut().sheet_view_mut();
-                let col = view
-                    .sizes
-                    .col_at_offset(view.scroll.x + f64::from((x - ROW_HEADER_WIDTH).max(0.)));
-                let row = view
-                    .sizes
-                    .row_at_offset(view.scroll.y + f64::from((y - COL_HEADER_HEIGHT).max(0.)));
-                view.selection.extend_to(Pos::new(row, col));
+                let (col, row) = {
+                    let view = ws.doc().sheet_view();
+                    let col =
+                        view.sizes.col_at_local_x(x - ROW_HEADER_WIDTH, view.scroll.x, frozen, cw);
+                    let row = view.sizes.row_at_local_y(
+                        y - COL_HEADER_HEIGHT,
+                        view.scroll.y,
+                        frozen,
+                        &hidden,
+                        ch,
+                    );
+                    (col, row)
+                };
+                ws.select_cell(Pos::new(row, col), true);
                 true
             }
             DragMode::SelectRows => {
                 let view = ws.doc_mut().sheet_view_mut();
-                let row = view
-                    .sizes
-                    .row_at_offset(view.scroll.y + f64::from((y - COL_HEADER_HEIGHT).max(0.)));
+                let row = view.sizes.row_at_local_y(
+                    y - COL_HEADER_HEIGHT,
+                    view.scroll.y,
+                    frozen,
+                    &hidden,
+                    ch,
+                );
                 view.selection.select_row(row, true, first_visible.column);
                 true
             }
             DragMode::SelectCols => {
                 let view = ws.doc_mut().sheet_view_mut();
-                let col = view
-                    .sizes
-                    .col_at_offset(view.scroll.x + f64::from((x - ROW_HEADER_WIDTH).max(0.)));
+                let col =
+                    view.sizes.col_at_local_x(x - ROW_HEADER_WIDTH, view.scroll.x, frozen, cw);
                 view.selection.select_col(col, true, first_visible.row);
                 true
             }
@@ -415,12 +506,15 @@ impl GridInteraction {
             }
             DragMode::FillHandle { source, .. } => {
                 let view = ws.doc().sheet_view();
-                let col = view
-                    .sizes
-                    .col_at_offset(view.scroll.x + f64::from((x - ROW_HEADER_WIDTH).max(0.)));
-                let row = view
-                    .sizes
-                    .row_at_offset(view.scroll.y + f64::from((y - COL_HEADER_HEIGHT).max(0.)));
+                let col =
+                    view.sizes.col_at_local_x(x - ROW_HEADER_WIDTH, view.scroll.x, frozen, cw);
+                let row = view.sizes.row_at_local_y(
+                    y - COL_HEADER_HEIGHT,
+                    view.scroll.y,
+                    frozen,
+                    &hidden,
+                    ch,
+                );
                 let target = autofill_target(source, Pos::new(row, col));
                 self.drag = DragMode::FillHandle { source, target };
                 true
@@ -429,8 +523,17 @@ impl GridInteraction {
                 let doc = ws.doc();
                 let (ur, uc) = doc.read_book(|b| b.size(doc.active_sheet)).unwrap_or((1, 1));
                 let view = doc.sheet_view();
-                let (_, max_y) =
-                    scroll_extent(&view.sizes, ur, uc, view.selection.active, view.scroll, cw, ch);
+                let (_, max_y) = scroll_extent_view(
+                    &view.sizes,
+                    ur,
+                    uc,
+                    view.selection.active,
+                    view.scroll,
+                    frozen,
+                    &hidden,
+                    cw,
+                    ch,
+                );
                 let (_, th) = scrollbar_thumb(ch, ch, max_y, start_scroll);
                 let travel = (ch - th).max(1.);
                 let delta = f64::from(y - start_y) / f64::from(travel) * max_y;
@@ -441,8 +544,17 @@ impl GridInteraction {
                 let doc = ws.doc();
                 let (ur, uc) = doc.read_book(|b| b.size(doc.active_sheet)).unwrap_or((1, 1));
                 let view = doc.sheet_view();
-                let (max_x, _) =
-                    scroll_extent(&view.sizes, ur, uc, view.selection.active, view.scroll, cw, ch);
+                let (max_x, _) = scroll_extent_view(
+                    &view.sizes,
+                    ur,
+                    uc,
+                    view.selection.active,
+                    view.scroll,
+                    frozen,
+                    &hidden,
+                    cw,
+                    ch,
+                );
                 let (_, tw) = scrollbar_thumb(cw, cw, max_x, start_scroll);
                 let travel = (cw - tw).max(1.);
                 let delta = f64::from(x - start_x) / f64::from(travel) * max_x;
@@ -470,11 +582,22 @@ impl GridInteraction {
         };
         let (sx, sy) = if event.modifiers.shift && dx.abs() < 0.01 { (dy, 0.) } else { (dx, dy) };
         let (cw, ch) = self.content_size();
+        let frozen = ws.current_frozen();
+        let hidden = ws.hidden_index().clone();
         let doc = ws.doc();
         let (ur, uc) = doc.read_book(|b| b.size(doc.active_sheet)).unwrap_or((1, 1));
         let view = doc.sheet_view();
-        let (max_x, max_y) =
-            scroll_extent(&view.sizes, ur, uc, view.selection.active, view.scroll, cw, ch);
+        let (max_x, max_y) = scroll_extent_view(
+            &view.sizes,
+            ur,
+            uc,
+            view.selection.active,
+            view.scroll,
+            frozen,
+            &hidden,
+            cw,
+            ch,
+        );
         let scroll = &mut ws.doc_mut().sheet_view_mut().scroll;
         scroll.x = (scroll.x - f64::from(sx)).clamp(0., max_x.max(scroll.x));
         scroll.y = (scroll.y - f64::from(sy)).clamp(0., max_y.max(scroll.y));
@@ -495,6 +618,8 @@ pub fn render_grid_canvas(
     let sheet = doc.active_sheet;
     let shared_book = doc.shared_book();
     let view = doc.sheet_view().clone();
+    let hidden = ws.hidden_index().clone();
+    let frozen = ws.current_frozen();
     let fill_preview = match &interaction.drag {
         DragMode::FillHandle { target, .. } => Some(*target),
         _ => None,
@@ -504,6 +629,11 @@ pub fn render_grid_canvas(
         .as_ref()
         .filter(|c| c.source_doc_id == doc_id && c.source_sheet == sheet)
         .map(|c| c.source_area);
+    let find_matches: Vec<Pos> = if ws.side_panel == Some(crate::grid::m4::SidePanel::FindReplace) {
+        ws.find_replace.matches.iter().filter(|m| m.sheet == sheet).map(|m| m.at).collect()
+    } else {
+        Vec::new()
+    };
     let dragging_vbar = matches!(interaction.drag, DragMode::VScrollbar { .. });
     let dragging_hbar = matches!(interaction.drag, DragMode::HScrollbar { .. });
     let editing_in_cell = ws.editing.as_ref().filter(|e| {
@@ -524,6 +654,7 @@ pub fn render_grid_canvas(
     let cache_cell = interaction.visible_cache.clone();
     let focus_clone = grid_focus.clone();
     let input_clone = cell_input.clone();
+    let hidden_for_paint = hidden.clone();
 
     let grid_canvas = canvas(
         move |bounds, _, _| {
@@ -540,9 +671,11 @@ pub fn render_grid_canvas(
                 selection: view.selection,
                 scroll: view.scroll,
                 sizes: &view.sizes,
+                hidden: &hidden_for_paint,
                 theme,
                 fill_preview,
                 marquee,
+                find_matches: &find_matches,
                 dragging_vbar,
                 dragging_hbar,
                 is_editing_in_cell,
@@ -555,9 +688,16 @@ pub fn render_grid_canvas(
     )
     .size_full();
 
-    // セル内編集欄を、選択セルの場所に重ねる。変換中の文字もここに出る（P11）。
+    // セル内編集欄を、選択セル（結合セルなら左上）の場所に重ねる。変換中の文字もここに出る（P11）。
+    let (cw, ch) = interaction.content_size();
     let editor_overlay = editing_in_cell.map(|edit| {
-        let rect = doc.sheet_view().sizes.cell_rect(edit.cell, doc.sheet_view().scroll);
+        let rect = doc
+            .sheet_view()
+            .sizes
+            .cell_rect_view(edit.cell, doc.sheet_view().scroll, frozen, &hidden, cw, ch)
+            .unwrap_or_else(|| {
+                doc.sheet_view().sizes.cell_rect(edit.cell, doc.sheet_view().scroll)
+            });
         cell_input.update(cx, |input, _| input.set_colors(theme.sub, theme.accent));
         let border_color = if edit.error.is_some() { theme.danger } else { theme.accent };
         let error_tip = edit.error.clone();

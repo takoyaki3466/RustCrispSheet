@@ -1,9 +1,10 @@
 //! 表の寸法・見える範囲の計算・当たり判定。GPUI に依存せず、100万行でも全行を舐めない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use table_editor_core::Area;
 use table_editor_core::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
+use table_editor_core::{Area, Frozen};
 
 pub const DEFAULT_COL_WIDTH: f32 = 96.;
 pub const DEFAULT_ROW_HEIGHT: f32 = 26.;
@@ -15,7 +16,92 @@ pub const ROW_HEADER_WIDTH: f32 = 52.;
 pub const COL_HEADER_HEIGHT: f32 = 26.;
 pub const SCROLLBAR_SIZE: f32 = 12.;
 pub const FILL_HANDLE_SIZE: f32 = 7.;
+pub const FILTER_BUTTON_SIZE: f32 = 18.;
 const RESIZE_HIT_MARGIN: f32 = 4.;
+
+/// 隠れた行を対数時間で飛ばすための索引。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HiddenIndex {
+    set: Arc<BTreeSet<u32>>,
+    sorted: Arc<Vec<u32>>,
+}
+
+impl HiddenIndex {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn from_set(set: BTreeSet<u32>) -> Self {
+        let sorted: Vec<u32> = set.iter().copied().collect();
+        Self { set: Arc::new(set), sorted: Arc::new(sorted) }
+    }
+
+    pub fn from_arc(set: Arc<BTreeSet<u32>>) -> Self {
+        let sorted: Vec<u32> = set.iter().copied().collect();
+        Self { set, sorted: Arc::new(sorted) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    pub fn contains(&self, row: u32) -> bool {
+        self.set.contains(&row)
+    }
+
+    pub fn set(&self) -> &BTreeSet<u32> {
+        &self.set
+    }
+
+    pub fn arc(&self) -> Arc<BTreeSet<u32>> {
+        Arc::clone(&self.set)
+    }
+
+    /// `row` より手前（`1..row`）にある隠れた行の本数。O(log H)。
+    pub fn count_before(&self, row: u32) -> u32 {
+        self.sorted.partition_point(|&r| r < row) as u32
+    }
+
+    /// `row` 以降で最初に見えている行。すべて隠れていれば `None`。
+    pub fn next_visible_at_or_after(&self, mut row: u32) -> Option<u32> {
+        row = row.max(1);
+        while row <= MAX_ROWS && self.set.contains(&row) {
+            row += 1;
+        }
+        (row <= MAX_ROWS).then_some(row)
+    }
+
+    /// `row` 以前で最後に見えている行。すべて隠れていれば `None`。
+    pub fn prev_visible_at_or_before(&self, mut row: u32) -> Option<u32> {
+        row = row.min(MAX_ROWS);
+        while row >= 1 && self.set.contains(&row) {
+            row -= 1;
+        }
+        (row >= 1).then_some(row)
+    }
+}
+
+/// 画面に並ぶ1行の描画位置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowLayoutItem {
+    pub row: u32,
+    /// ペイン上端からの相対 Y 座標。
+    pub y: f32,
+    pub height: f32,
+}
+
+/// 画面に並ぶ1列の描画位置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColLayoutItem {
+    pub col: u32,
+    /// ペイン左端からの相対 X 座標。
+    pub x: f32,
+    pub width: f32,
+}
 
 /// 表の中の矩形（表の左上からの相対座標）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -154,12 +240,34 @@ impl SheetSizes {
         base + delta
     }
 
+    /// 隠れた行の高さを 0 として数えた、`row` の上端の座標。O(log H + 変更行数)。
+    pub fn row_offset_visible(&self, row: u32, hidden: &HiddenIndex) -> f64 {
+        if hidden.is_empty() {
+            return self.row_offset(row);
+        }
+        let row = row.clamp(1, MAX_ROWS + 1);
+        let hidden_count = hidden.count_before(row);
+        let hidden_custom_delta: f64 = self
+            .row_heights
+            .range(..row)
+            .filter(|(r, _)| hidden.contains(**r))
+            .map(|(_, &h)| f64::from(h) - f64::from(DEFAULT_ROW_HEIGHT))
+            .sum();
+        let hidden_total =
+            f64::from(hidden_count) * f64::from(DEFAULT_ROW_HEIGHT) + hidden_custom_delta;
+        (self.row_offset(row) - hidden_total).max(0.)
+    }
+
     pub fn total_width(&self, max_col: u32) -> f64 {
         self.col_offset(max_col.clamp(1, MAX_COLUMNS) + 1)
     }
 
     pub fn total_height(&self, max_row: u32) -> f64 {
         self.row_offset(max_row.clamp(1, MAX_ROWS) + 1)
+    }
+
+    pub fn total_height_visible(&self, max_row: u32, hidden: &HiddenIndex) -> f64 {
+        self.row_offset_visible(max_row.clamp(1, MAX_ROWS) + 1, hidden)
     }
 
     /// 座標 `x` を含む列（1始まり）。二分探索で最大14回。
@@ -198,6 +306,32 @@ impl SheetSizes {
         lo
     }
 
+    /// 隠れた行を除いた座標 `y`（1行目先頭基準）を含む、見えている行を返す。
+    pub fn row_at_offset_visible(&self, y: f64, min_row: u32, hidden: &HiddenIndex) -> u32 {
+        let min_row = min_row.clamp(1, MAX_ROWS);
+        if hidden.is_empty() {
+            return self.row_at_offset(y).max(min_row);
+        }
+        if !y.is_finite() || y <= 0. {
+            return hidden.next_visible_at_or_after(min_row).unwrap_or(min_row);
+        }
+        let (mut lo, mut hi) = (min_row, MAX_ROWS);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let vis_h = if hidden.contains(mid) { 0.0 } else { f64::from(self.row_height(mid)) };
+            let end = self.row_offset_visible(mid, hidden) + vis_h;
+            if y < end {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        hidden
+            .next_visible_at_or_after(lo)
+            .or_else(|| hidden.prev_visible_at_or_before(lo))
+            .unwrap_or(min_row)
+    }
+
     /// 見える列の範囲を計算する。
     pub fn visible_cols(&self, scroll_x: f64, viewport_width: f32) -> VisibleSpan {
         let scroll_x = if scroll_x.is_finite() { scroll_x.max(0.) } else { 0. };
@@ -213,7 +347,7 @@ impl SheetSizes {
         VisibleSpan { first, last, start_offset }
     }
 
-    /// 見える行の範囲を計算する。
+    /// 見える行の範囲を計算する（隠れた行がないとき用）。
     pub fn visible_rows(&self, scroll_y: f64, viewport_height: f32) -> VisibleSpan {
         let scroll_y = if scroll_y.is_finite() { scroll_y.max(0.) } else { 0. };
         let viewport_height =
@@ -229,11 +363,149 @@ impl SheetSizes {
         VisibleSpan { first, last, start_offset }
     }
 
+    /// 固定列の描画リストと合計幅（`content_w` に収まる範囲）。
+    pub fn frozen_cols_layout(&self, frozen: Frozen, content_w: f32) -> (Vec<ColLayoutItem>, f32) {
+        if frozen.columns == 0 || content_w <= 0. {
+            return (Vec::new(), 0.);
+        }
+        let max_w = (content_w - 24.).max(0.);
+        let mut items = Vec::new();
+        let mut x = 0.0f32;
+        for col in 1..=frozen.columns.min(MAX_COLUMNS) {
+            let w = self.col_width(col);
+            items.push(ColLayoutItem { col, x, width: w });
+            x += w;
+            if x >= max_w {
+                x = max_w;
+                break;
+            }
+        }
+        (items, x)
+    }
+
+    /// 固定行（隠れた行は除く）の描画リストと合計高さ（`content_h` に収まる範囲）。
+    pub fn frozen_rows_layout(
+        &self,
+        frozen: Frozen,
+        hidden: &HiddenIndex,
+        content_h: f32,
+    ) -> (Vec<RowLayoutItem>, f32) {
+        if frozen.rows == 0 || content_h <= 0. {
+            return (Vec::new(), 0.);
+        }
+        let max_h = (content_h - 24.).max(0.);
+        let mut items = Vec::new();
+        let mut y = 0.0f32;
+        for row in 1..=frozen.rows.min(MAX_ROWS) {
+            if hidden.contains(row) {
+                continue;
+            }
+            let h = self.row_height(row);
+            items.push(RowLayoutItem { row, y, height: h });
+            y += h;
+            if y >= max_h {
+                y = max_h;
+                break;
+            }
+        }
+        (items, y)
+    }
+
+    /// スクロール領域（`frozen.columns + 1` 以降）に見える列のリスト。
+    pub fn scroll_cols_layout(
+        &self,
+        frozen: Frozen,
+        scroll_x: f64,
+        scroll_viewport_w: f32,
+    ) -> Vec<ColLayoutItem> {
+        let start_col = frozen.columns.saturating_add(1);
+        if start_col > MAX_COLUMNS || scroll_viewport_w <= 0. {
+            return Vec::new();
+        }
+        let scroll_x = if scroll_x.is_finite() { scroll_x.max(0.) } else { 0. };
+        let base_x = self.col_offset(start_col);
+        let first = self.col_at_offset(base_x + scroll_x).max(start_col);
+        let mut x = (self.col_offset(first) - (base_x + scroll_x)) as f32;
+        let mut items = Vec::new();
+        let mut col = first;
+        while col <= MAX_COLUMNS && x < scroll_viewport_w {
+            let w = self.col_width(col);
+            items.push(ColLayoutItem { col, x, width: w });
+            x += w;
+            col += 1;
+        }
+        items
+    }
+
+    /// スクロール領域（`frozen.rows + 1` 以降）に見える行のリスト（隠れた行は飛ばす）。
+    pub fn scroll_rows_layout(
+        &self,
+        frozen: Frozen,
+        scroll_y: f64,
+        scroll_viewport_h: f32,
+        hidden: &HiddenIndex,
+    ) -> Vec<RowLayoutItem> {
+        let start_row = frozen.rows.saturating_add(1);
+        if start_row > MAX_ROWS || scroll_viewport_h <= 0. {
+            return Vec::new();
+        }
+        let scroll_y = if scroll_y.is_finite() { scroll_y.max(0.) } else { 0. };
+        let base_y = self.row_offset_visible(start_row, hidden);
+        let first = self.row_at_offset_visible(base_y + scroll_y, start_row, hidden);
+        let mut y = (self.row_offset_visible(first, hidden) - (base_y + scroll_y)) as f32;
+        let mut items = Vec::new();
+        let mut row = first;
+        while row <= MAX_ROWS && y < scroll_viewport_h {
+            if !hidden.contains(row) {
+                let h = self.row_height(row);
+                items.push(RowLayoutItem { row, y, height: h });
+                y += h;
+            }
+            if row == MAX_ROWS {
+                break;
+            }
+            row += 1;
+        }
+        items
+    }
+
     /// セルの矩形（表全体の左上を原点とする。見出しのぶんを含む）。
     pub fn cell_rect(&self, pos: Pos, scroll: ScrollState) -> GridRect {
         let x = ROW_HEADER_WIDTH + (self.col_offset(pos.column) - scroll.x) as f32;
         let y = COL_HEADER_HEIGHT + (self.row_offset(pos.row) - scroll.y) as f32;
         GridRect { x, y, width: self.col_width(pos.column), height: self.row_height(pos.row) }
+    }
+
+    /// 枠の固定と隠れた行を考慮した、1セルの矩形（表全体の左上基準）。隠れた行なら `None`。
+    pub fn cell_rect_view(
+        &self,
+        pos: Pos,
+        scroll: ScrollState,
+        frozen: Frozen,
+        hidden: &HiddenIndex,
+        content_w: f32,
+        content_h: f32,
+    ) -> Option<GridRect> {
+        if hidden.contains(pos.row) {
+            return None;
+        }
+        let (_, fw) = self.frozen_cols_layout(frozen, content_w);
+        let (_, fh) = self.frozen_rows_layout(frozen, hidden, content_h);
+        let x = if pos.column <= frozen.columns {
+            ROW_HEADER_WIDTH + self.col_offset(pos.column) as f32
+        } else {
+            let base = self.col_offset(frozen.columns + 1);
+            ROW_HEADER_WIDTH + fw + (self.col_offset(pos.column) - base - scroll.x) as f32
+        };
+        let y = if pos.row <= frozen.rows {
+            COL_HEADER_HEIGHT + self.row_offset_visible(pos.row, hidden) as f32
+        } else {
+            let base = self.row_offset_visible(frozen.rows + 1, hidden);
+            COL_HEADER_HEIGHT
+                + fh
+                + (self.row_offset_visible(pos.row, hidden) - base - scroll.y) as f32
+        };
+        Some(GridRect { x, y, width: self.col_width(pos.column), height: self.row_height(pos.row) })
     }
 
     /// 範囲の矩形（表全体の左上を原点とする）。
@@ -258,23 +530,94 @@ impl SheetSizes {
         content_width: f32,
         content_height: f32,
     ) {
-        if content_width > 0. {
-            let left = self.col_offset(pos.column);
+        self.ensure_visible_view(
+            pos,
+            scroll,
+            Frozen::default(),
+            &HiddenIndex::empty(),
+            content_width,
+            content_height,
+        );
+    }
+
+    /// 枠の固定と隠れた行を考慮して、指定セルが見えるようにスクロール位置を動かす。
+    pub fn ensure_visible_view(
+        &self,
+        pos: Pos,
+        scroll: &mut ScrollState,
+        frozen: Frozen,
+        hidden: &HiddenIndex,
+        content_width: f32,
+        content_height: f32,
+    ) {
+        let (_, fw) = self.frozen_cols_layout(frozen, content_width);
+        let (_, fh) = self.frozen_rows_layout(frozen, hidden, content_height);
+        let scroll_w = (content_width - fw).max(0.);
+        let scroll_h = (content_height - fh).max(0.);
+
+        if scroll_w > 0. && pos.column > frozen.columns {
+            let base = self.col_offset(frozen.columns + 1);
+            let left = (self.col_offset(pos.column) - base).max(0.);
             let right = left + f64::from(self.col_width(pos.column));
             if left < scroll.x {
                 scroll.x = left;
-            } else if right > scroll.x + f64::from(content_width) {
-                scroll.x = (right - f64::from(content_width)).max(0.);
+            } else if right > scroll.x + f64::from(scroll_w) {
+                scroll.x = (right - f64::from(scroll_w)).max(0.);
             }
         }
-        if content_height > 0. {
-            let top = self.row_offset(pos.row);
-            let bottom = top + f64::from(self.row_height(pos.row));
+        if scroll_h > 0. && pos.row > frozen.rows {
+            let base = self.row_offset_visible(frozen.rows + 1, hidden);
+            let top = (self.row_offset_visible(pos.row, hidden) - base).max(0.);
+            let bottom = top
+                + if hidden.contains(pos.row) { 0. } else { f64::from(self.row_height(pos.row)) };
             if top < scroll.y {
                 scroll.y = top;
-            } else if bottom > scroll.y + f64::from(content_height) {
-                scroll.y = (bottom - f64::from(content_height)).max(0.);
+            } else if bottom > scroll.y + f64::from(scroll_h) {
+                scroll.y = (bottom - f64::from(scroll_h)).max(0.);
             }
+        }
+    }
+
+    /// 表のローカル座標 `x`（`ROW_HEADER_WIDTH` 基準）に対応する列番号を返す（枠の固定対応）。
+    pub fn col_at_local_x(
+        &self,
+        local_x: f32,
+        scroll_x: f64,
+        frozen: Frozen,
+        content_w: f32,
+    ) -> u32 {
+        let (_, fw) = self.frozen_cols_layout(frozen, content_w);
+        let lx = local_x.max(0.);
+        if frozen.columns > 0 && lx < fw {
+            self.col_at_offset(f64::from(lx)).min(frozen.columns)
+        } else {
+            let start = frozen.columns.saturating_add(1).min(MAX_COLUMNS);
+            let base = self.col_offset(start);
+            self.col_at_offset(base + scroll_x + f64::from((lx - fw).max(0.))).max(start)
+        }
+    }
+
+    /// 表のローカル座標 `y`（`COL_HEADER_HEIGHT` 基準）に対応する可視行番号を返す（枠の固定・隠れ行対応）。
+    pub fn row_at_local_y(
+        &self,
+        local_y: f32,
+        scroll_y: f64,
+        frozen: Frozen,
+        hidden: &HiddenIndex,
+        content_h: f32,
+    ) -> u32 {
+        let (_, fh) = self.frozen_rows_layout(frozen, hidden, content_h);
+        let ly = local_y.max(0.);
+        if frozen.rows > 0 && ly < fh {
+            self.row_at_offset_visible(f64::from(ly), 1, hidden).min(frozen.rows)
+        } else {
+            let start = frozen.rows.saturating_add(1).min(MAX_ROWS);
+            let base = self.row_offset_visible(start, hidden);
+            self.row_at_offset_visible(
+                base + scroll_y + f64::from((ly - fh).max(0.)),
+                start,
+                hidden,
+            )
         }
     }
 }
@@ -289,15 +632,53 @@ pub fn scroll_extent(
     content_width: f32,
     content_height: f32,
 ) -> (f64, f64) {
-    let visible_last_col = sizes.visible_cols(scroll.x, content_width).last;
-    let visible_last_row = sizes.visible_rows(scroll.y, content_height).last;
+    scroll_extent_view(
+        sizes,
+        used_rows,
+        used_cols,
+        active,
+        scroll,
+        Frozen::default(),
+        &HiddenIndex::empty(),
+        content_width,
+        content_height,
+    )
+}
+
+/// 枠の固定と隠れた行を考慮したスクロールバーの可動範囲。
+#[allow(clippy::too_many_arguments)]
+pub fn scroll_extent_view(
+    sizes: &SheetSizes,
+    used_rows: u32,
+    used_cols: u32,
+    active: Pos,
+    scroll: ScrollState,
+    frozen: Frozen,
+    hidden: &HiddenIndex,
+    content_width: f32,
+    content_height: f32,
+) -> (f64, f64) {
+    let (_, fw) = sizes.frozen_cols_layout(frozen, content_width);
+    let (_, fh) = sizes.frozen_rows_layout(frozen, hidden, content_height);
+    let scroll_w = (content_width - fw).max(0.);
+    let scroll_h = (content_height - fh).max(0.);
+
+    let visible_cols = sizes.scroll_cols_layout(frozen, scroll.x, scroll_w);
+    let visible_rows = sizes.scroll_rows_layout(frozen, scroll.y, scroll_h, hidden);
+    let visible_last_col = visible_cols.last().map_or(frozen.columns + 1, |c| c.col);
+    let visible_last_row = visible_rows.last().map_or(frozen.rows + 1, |r| r.row);
+
     let max_col =
         used_cols.max(active.column).max(visible_last_col).saturating_add(16).min(MAX_COLUMNS);
     let max_row = used_rows.max(active.row).max(visible_last_row).saturating_add(64).min(MAX_ROWS);
-    let total_w = sizes.total_width(max_col);
-    let total_h = sizes.total_height(max_row);
-    let max_x = (total_w - f64::from(content_width.max(0.))).max(0.);
-    let max_y = (total_h - f64::from(content_height.max(0.))).max(0.);
+
+    let base_x = sizes.col_offset(frozen.columns.saturating_add(1).min(MAX_COLUMNS));
+    let base_y = sizes.row_offset_visible(frozen.rows.saturating_add(1).min(MAX_ROWS), hidden);
+
+    let total_w = (sizes.total_width(max_col) - base_x).max(0.);
+    let total_h = (sizes.total_height_visible(max_row, hidden) - base_y).max(0.);
+    let max_x = (total_w - f64::from(scroll_w)).max(0.);
+    let max_y = (total_h - f64::from(scroll_h)).max(0.);
     (max_x, max_y)
 }
 
@@ -322,6 +703,7 @@ pub enum HitTarget {
     RowResize(u32),
     ColHeader(u32),
     RowHeader(u32),
+    FilterButton(u32),
     FillHandle,
     Cell(Pos),
     VScrollbar,
@@ -329,11 +711,39 @@ pub enum HitTarget {
     Outside,
 }
 
-/// 表全体の左上を原点とした座標 `(x, y)` の当たり先を判定する。
+/// 表全体の左上を原点とした座標 `(x, y)` の当たり先を判定する（枠の固定・隠れ行なし）。
 pub fn hit_test(
     sizes: &SheetSizes,
     scroll: ScrollState,
     selection: Area,
+    grid_width: f32,
+    grid_height: f32,
+    x: f32,
+    y: f32,
+) -> HitTarget {
+    hit_test_view(
+        sizes,
+        scroll,
+        selection,
+        Frozen::default(),
+        &HiddenIndex::empty(),
+        None,
+        grid_width,
+        grid_height,
+        x,
+        y,
+    )
+}
+
+/// 枠の固定・隠れた行・フィルターボタンを含めて当たり先を判定する。
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_view(
+    sizes: &SheetSizes,
+    scroll: ScrollState,
+    selection: Area,
+    frozen: Frozen,
+    hidden: &HiddenIndex,
+    filter_area: Option<Area>,
     grid_width: f32,
     grid_height: f32,
     x: f32,
@@ -356,47 +766,100 @@ pub fn hit_test(
     if x < ROW_HEADER_WIDTH && y < COL_HEADER_HEIGHT {
         return HitTarget::SelectAll;
     }
+
+    let (fcols, fw) = sizes.frozen_cols_layout(frozen, content_w);
+    let (frows, fh) = sizes.frozen_rows_layout(frozen, hidden, content_h);
+    let scols = sizes.scroll_cols_layout(frozen, scroll.x, (content_w - fw).max(0.));
+    let srows = sizes.scroll_rows_layout(frozen, scroll.y, (content_h - fh).max(0.), hidden);
+
     if y < COL_HEADER_HEIGHT && x < vbar_x {
-        let span = sizes.visible_cols(scroll.x, content_w);
-        let mut right = ROW_HEADER_WIDTH + span.start_offset;
-        for col in span.first..=span.last {
-            right += sizes.col_width(col);
-            if (x - right).abs() <= RESIZE_HIT_MARGIN {
-                return HitTarget::ColResize(col);
+        for item in &fcols {
+            let right = ROW_HEADER_WIDTH + item.x + item.width;
+            if right <= ROW_HEADER_WIDTH + fw + 0.5 && (x - right).abs() <= RESIZE_HIT_MARGIN {
+                return HitTarget::ColResize(item.col);
             }
         }
-        let col = sizes.col_at_offset(scroll.x + f64::from(x - ROW_HEADER_WIDTH));
+        if x >= ROW_HEADER_WIDTH + fw - RESIZE_HIT_MARGIN {
+            for item in &scols {
+                let right = ROW_HEADER_WIDTH + fw + item.x + item.width;
+                if (x - right).abs() <= RESIZE_HIT_MARGIN {
+                    return HitTarget::ColResize(item.col);
+                }
+            }
+        }
+        let col = sizes.col_at_local_x(x - ROW_HEADER_WIDTH, scroll.x, frozen, content_w);
         return HitTarget::ColHeader(col);
     }
+
     if x < ROW_HEADER_WIDTH && y < hbar_y {
-        let span = sizes.visible_rows(scroll.y, content_h);
-        let mut bottom = COL_HEADER_HEIGHT + span.start_offset;
-        for row in span.first..=span.last {
-            bottom += sizes.row_height(row);
-            if (y - bottom).abs() <= RESIZE_HIT_MARGIN {
-                return HitTarget::RowResize(row);
+        for item in &frows {
+            let bottom = COL_HEADER_HEIGHT + item.y + item.height;
+            if bottom <= COL_HEADER_HEIGHT + fh + 0.5 && (y - bottom).abs() <= RESIZE_HIT_MARGIN {
+                return HitTarget::RowResize(item.row);
             }
         }
-        let row = sizes.row_at_offset(scroll.y + f64::from(y - COL_HEADER_HEIGHT));
+        if y >= COL_HEADER_HEIGHT + fh - RESIZE_HIT_MARGIN {
+            for item in &srows {
+                let bottom = COL_HEADER_HEIGHT + fh + item.y + item.height;
+                if (y - bottom).abs() <= RESIZE_HIT_MARGIN {
+                    return HitTarget::RowResize(item.row);
+                }
+            }
+        }
+        let row = sizes.row_at_local_y(y - COL_HEADER_HEIGHT, scroll.y, frozen, hidden, content_h);
         return HitTarget::RowHeader(row);
     }
+
     if x >= ROW_HEADER_WIDTH && y >= COL_HEADER_HEIGHT && x < vbar_x && y < hbar_y {
-        // 選択範囲の右下のフィルつまみ。
-        let sel_rect = sizes.area_rect(selection, scroll);
-        let hx = sel_rect.right();
-        let hy = sel_rect.bottom();
-        let half = FILL_HANDLE_SIZE * 0.75;
-        if hx >= ROW_HEADER_WIDTH
-            && hx <= vbar_x
-            && hy >= COL_HEADER_HEIGHT
-            && hy <= hbar_y
-            && (x - hx).abs() <= half
-            && (y - hy).abs() <= half
+        // 選択範囲の右下のフィルつまみ（右下セルが見えているとき）。
+        if let Some(last_vis_row) = hidden.prev_visible_at_or_before(selection.last.row)
+            && last_vis_row >= selection.first.row
+            && let Some(br_rect) = sizes.cell_rect_view(
+                Pos::new(last_vis_row, selection.last.column),
+                scroll,
+                frozen,
+                hidden,
+                content_w,
+                content_h,
+            )
         {
-            return HitTarget::FillHandle;
+            let hx = br_rect.right();
+            let hy = br_rect.bottom();
+            let half = FILL_HANDLE_SIZE * 0.75;
+            if hx >= ROW_HEADER_WIDTH
+                && hx <= vbar_x
+                && hy >= COL_HEADER_HEIGHT
+                && hy <= hbar_y
+                && (x - hx).abs() <= half
+                && (y - hy).abs() <= half
+            {
+                return HitTarget::FillHandle;
+            }
         }
-        let col = sizes.col_at_offset(scroll.x + f64::from(x - ROW_HEADER_WIDTH));
-        let row = sizes.row_at_offset(scroll.y + f64::from(y - COL_HEADER_HEIGHT));
+
+        let col = sizes.col_at_local_x(x - ROW_HEADER_WIDTH, scroll.x, frozen, content_w);
+        let row = sizes.row_at_local_y(y - COL_HEADER_HEIGHT, scroll.y, frozen, hidden, content_h);
+
+        // フィルター見出し行のドロップダウンボタン。
+        if let Some(farea) = filter_area
+            && row == farea.first.row
+            && (farea.first.column..=farea.last.column).contains(&col)
+            && let Some(rect) = sizes.cell_rect_view(
+                Pos::new(row, col),
+                scroll,
+                frozen,
+                hidden,
+                content_w,
+                content_h,
+            )
+            && x >= rect.right() - FILTER_BUTTON_SIZE - 2.
+            && x <= rect.right()
+            && y >= rect.y
+            && y <= rect.bottom()
+        {
+            return HitTarget::FilterButton(col);
+        }
+
         return HitTarget::Cell(Pos::new(row, col));
     }
     HitTarget::Outside
@@ -501,6 +964,72 @@ mod tests {
                 COL_HEADER_HEIGHT + 10.,
             ),
             HitTarget::Cell(Pos::new(1, 1))
+        );
+    }
+
+    #[test]
+    fn frozen_panes_hidden_rows_and_filter_button_hit_test() {
+        let sizes = SheetSizes::default();
+        let frozen = Frozen::new(1, 1);
+        let hidden = HiddenIndex::from_set(BTreeSet::from([2, 3]));
+        // 10行・5列ほどスクロールした状態。
+        let scroll = ScrollState {
+            x: f64::from(DEFAULT_COL_WIDTH) * 3.0,
+            y: f64::from(DEFAULT_ROW_HEIGHT) * 2.0,
+        };
+        let filter_area = Some(Area { first: Pos::new(1, 1), last: Pos::new(10, 3) });
+        let sel = Area::cell(Pos::new(1, 1));
+
+        // 固定セル (1, 1) はスクロールしても左上に固定されている。
+        assert_eq!(
+            hit_test_view(
+                &sizes,
+                scroll,
+                sel,
+                frozen,
+                &hidden,
+                filter_area,
+                800.,
+                600.,
+                ROW_HEADER_WIDTH + 10.,
+                COL_HEADER_HEIGHT + 10.,
+            ),
+            HitTarget::Cell(Pos::new(1, 1))
+        );
+
+        // 固定セル (1, 1) の右端にあるフィルターボタン。
+        assert_eq!(
+            hit_test_view(
+                &sizes,
+                scroll,
+                sel,
+                frozen,
+                &hidden,
+                filter_area,
+                800.,
+                600.,
+                ROW_HEADER_WIDTH + DEFAULT_COL_WIDTH - 6.,
+                COL_HEADER_HEIGHT + 10.,
+            ),
+            HitTarget::FilterButton(1)
+        );
+
+        // 固定行のすぐ下（スクロール領域先頭）は、2・3行目が隠れており、さらに2行分スクロールしているので6行目！
+        // 固定列のすぐ右（スクロール領域先頭）は、3列分スクロールしているので5列目（2+3=5）！
+        assert_eq!(
+            hit_test_view(
+                &sizes,
+                scroll,
+                sel,
+                frozen,
+                &hidden,
+                filter_area,
+                800.,
+                600.,
+                ROW_HEADER_WIDTH + DEFAULT_COL_WIDTH + 10.,
+                COL_HEADER_HEIGHT + DEFAULT_ROW_HEIGHT + 10.,
+            ),
+            HitTarget::Cell(Pos::new(6, 5))
         );
     }
 

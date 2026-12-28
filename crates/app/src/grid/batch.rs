@@ -1,7 +1,7 @@
 //! 選択範囲の集計、Ctrl+矢印の移動先、大きい貼り付けの分割準備。
 //! 1,048,576 行の全選択や広い範囲でも、使っているセルだけを見る。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -47,11 +47,33 @@ pub fn selection_summary(book: &Book, sheet: usize, area: Area) -> SelectionSumm
     selection_summary_cancelable(book, sheet, area, &never).unwrap_or_default()
 }
 
+/// フィルターで隠れた行を除いて全件集計する。
+pub fn selection_summary_visible(
+    book: &Book,
+    sheet: usize,
+    area: Area,
+    hidden: &BTreeSet<u32>,
+) -> SelectionSummary {
+    let never = AtomicBool::new(false);
+    selection_summary_cancelable_visible(book, sheet, area, hidden, &never).unwrap_or_default()
+}
+
 /// 裏スレッド向けの全件集計。`cancel` が真になったら途中でやめ `None` を返す。
 pub fn selection_summary_cancelable(
     book: &Book,
     sheet: usize,
     area: Area,
+    cancel: &AtomicBool,
+) -> Option<SelectionSummary> {
+    selection_summary_cancelable_visible(book, sheet, area, &BTreeSet::new(), cancel)
+}
+
+/// フィルターで隠れた行を除いた裏スレッド向けの全件集計。
+pub fn selection_summary_cancelable_visible(
+    book: &Book,
+    sheet: usize,
+    area: Area,
+    hidden: &BTreeSet<u32>,
     cancel: &AtomicBool,
 ) -> Option<SelectionSummary> {
     let (used_rows, used_cols) = book.size(sheet);
@@ -90,6 +112,9 @@ pub fn selection_summary_cancelable(
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
+            if hidden.contains(&row) {
+                continue;
+            }
             for col in c0..=c1 {
                 let value = book.value(sheet, Pos::new(row, col));
                 record(&value);
@@ -106,6 +131,9 @@ pub fn selection_summary_cancelable(
             }
             if row > r1 {
                 return false;
+            }
+            if hidden.contains(&row) {
+                return true;
             }
             for entry in used {
                 if entry.column < c0 || entry.column > c1 {
@@ -133,6 +161,16 @@ pub fn selection_summary_cancelable(
 
 /// 選択範囲の空でないセルだけを消去用に集める（全選択でも空セルを舐めない）。
 pub fn collect_clear_cells(book: &Book, sheet: usize, area: Area) -> Vec<(Pos, Cell)> {
+    collect_clear_cells_visible(book, sheet, area, &BTreeSet::new())
+}
+
+/// フィルターで隠れた行を除き、見えている行の空でないセルだけを消去用に集める。
+pub fn collect_clear_cells_visible(
+    book: &Book,
+    sheet: usize,
+    area: Area,
+    hidden: &BTreeSet<u32>,
+) -> Vec<(Pos, Cell)> {
     let (used_rows, used_cols) = book.size(sheet);
     let r0 = area.first.row;
     let r1 = area.last.row.min(used_rows);
@@ -148,6 +186,9 @@ pub fn collect_clear_cells(book: &Book, sheet: usize, area: Area) -> Vec<(Pos, C
         }
         if row > r1 {
             return false;
+        }
+        if hidden.contains(&row) {
+            return true;
         }
         for entry in used {
             if entry.column < c0 || entry.column > c1 {
@@ -177,39 +218,59 @@ fn is_non_empty(book: &Book, sheet: usize, pos: Pos) -> bool {
 
 /// Ctrl+矢印の移動先。Excel と同じ規則でデータの端へ飛び、空の100万行を舐めない。
 pub fn ctrl_jump(book: &Book, sheet: usize, from: Pos, dir: MoveDir) -> Pos {
+    ctrl_jump_visible(book, sheet, from, dir, &BTreeSet::new())
+}
+
+/// 隠れた行を飛ばす Ctrl+矢印の移動先。
+pub fn ctrl_jump_visible(
+    book: &Book,
+    sheet: usize,
+    from: Pos,
+    dir: MoveDir,
+    hidden: &BTreeSet<u32>,
+) -> Pos {
     let (used_rows, used_cols) = book.size(sheet);
+    let next_vis = |row: u32, down: bool| -> Option<u32> {
+        let mut r = if down { row.checked_add(1)? } else { row.checked_sub(1)? };
+        while (1..=MAX_ROWS).contains(&r) && hidden.contains(&r) {
+            r = if down { r.checked_add(1)? } else { r.checked_sub(1)? };
+        }
+        (1..=MAX_ROWS).contains(&r).then_some(r)
+    };
+    let edge_vis = |down: bool| -> u32 {
+        let mut r = if down { MAX_ROWS } else { 1 };
+        while (1..=MAX_ROWS).contains(&r) && hidden.contains(&r) {
+            r = if down { r.saturating_sub(1) } else { r.saturating_add(1) };
+            if r == 0 || r > MAX_ROWS {
+                return from.row;
+            }
+        }
+        r
+    };
+
     match dir {
         MoveDir::Up | MoveDir::Down => {
             let down = dir == MoveDir::Down;
-            if down && from.row >= MAX_ROWS {
+            let Some(next_row) = next_vis(from.row, down) else {
                 return from;
-            }
-            if !down && from.row <= 1 {
-                return from;
-            }
+            };
             if down && from.row >= used_rows {
-                return Pos::new(MAX_ROWS, from.column);
+                return Pos::new(edge_vis(true), from.column);
             }
             if !down && used_rows == 0 {
-                return Pos::new(1, from.column);
+                return Pos::new(edge_vis(false), from.column);
             }
-            let next_row = if down { from.row + 1 } else { from.row - 1 };
             let here_filled = is_non_empty(book, sheet, from);
             let next_filled = is_non_empty(book, sheet, Pos::new(next_row, from.column));
             if here_filled && next_filled {
                 let mut cur = next_row;
                 loop {
-                    let candidate = if down {
-                        if cur >= used_rows.min(MAX_ROWS) {
-                            return Pos::new(cur, from.column);
-                        }
-                        cur + 1
-                    } else {
-                        if cur <= 1 {
-                            return Pos::new(1, from.column);
-                        }
-                        cur - 1
+                    let Some(candidate) = next_vis(cur, down) else {
+                        return Pos::new(cur, from.column);
                     };
+                    if down && candidate > used_rows.min(MAX_ROWS) {
+                        return Pos::new(cur, from.column);
+                    }
                     if !is_non_empty(book, sheet, Pos::new(candidate, from.column)) {
                         return Pos::new(cur, from.column);
                     }
@@ -223,6 +284,9 @@ pub fn ctrl_jump(book: &Book, sheet: usize, from: Pos, dir: MoveDir) -> Pos {
                 }
                 if !down && row >= from.row {
                     return false;
+                }
+                if hidden.contains(&row) {
+                    return true;
                 }
                 if used.iter().any(|u| {
                     u.column == from.column
@@ -238,7 +302,7 @@ pub fn ctrl_jump(book: &Book, sheet: usize, from: Pos, dir: MoveDir) -> Pos {
             });
             match found {
                 Some(row) => Pos::new(row, from.column),
-                None => Pos::new(if down { MAX_ROWS } else { 1 }, from.column),
+                None => Pos::new(edge_vis(down), from.column),
             }
         }
         MoveDir::Left | MoveDir::Right => {
@@ -345,6 +409,7 @@ pub fn snapshot_column_kinds(
 /// 分割実行できる TSV 貼り付け準備器。裏スレッドでも単体テストでも使える。
 pub struct PasteBuilder {
     rows: Vec<Vec<String>>,
+    target_rows: Vec<u32>,
     anchor: Pos,
     kinds: BTreeMap<u32, ColumnKind>,
     next_row: usize,
@@ -360,17 +425,47 @@ impl PasteBuilder {
         kinds: BTreeMap<u32, ColumnKind>,
         control: Arc<PasteControl>,
     ) -> Result<Self, EditError> {
+        Self::with_hidden(tsv_text, anchor, kinds, control, &BTreeSet::new())
+    }
+
+    /// フィルターで隠れた行を飛ばしながら貼り付ける準備器を作る。
+    pub fn with_hidden(
+        tsv_text: &str,
+        anchor: Pos,
+        kinds: BTreeMap<u32, ColumnKind>,
+        control: Arc<PasteControl>,
+        hidden: &BTreeSet<u32>,
+    ) -> Result<Self, EditError> {
         let rows = parse_tsv(tsv_text);
-        let row_count = rows.len() as u32;
         let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0) as u32;
-        if row_count > 0 && max_cols > 0 {
-            let last_row = anchor.row.checked_add(row_count - 1).ok_or(EditError::OutOfRange)?;
+        let mut target_rows = Vec::with_capacity(rows.len());
+        if !rows.is_empty() && max_cols > 0 {
             let last_col = anchor.column.checked_add(max_cols - 1).ok_or(EditError::OutOfRange)?;
-            if last_row > MAX_ROWS || last_col > MAX_COLUMNS {
+            if last_col > MAX_COLUMNS {
                 return Err(EditError::OutOfRange);
             }
+            let mut cur = anchor.row;
+            for _ in 0..rows.len() {
+                while cur <= MAX_ROWS && hidden.contains(&cur) {
+                    cur += 1;
+                }
+                if cur > MAX_ROWS {
+                    return Err(EditError::OutOfRange);
+                }
+                target_rows.push(cur);
+                cur = cur.saturating_add(1);
+            }
         }
-        Ok(Self { rows, anchor, kinds, next_row: 0, max_cols, writes: Vec::new(), control })
+        Ok(Self {
+            rows,
+            target_rows,
+            anchor,
+            kinds,
+            next_row: 0,
+            max_cols,
+            writes: Vec::new(),
+            control,
+        })
     }
 
     /// 最大 `budget` セルぶんだけ解釈を進める。完了したら `Ok(Some(batch))` を返す。
@@ -384,7 +479,7 @@ impl PasteBuilder {
 
         while self.next_row < self.rows.len() && done_now < budget {
             let r = self.next_row;
-            let row_pos = self.anchor.row + r as u32;
+            let row_pos = self.target_rows.get(r).copied().unwrap_or(self.anchor.row + r as u32);
             let line = &self.rows[r];
             for dc in 0..self.max_cols as usize {
                 let col_pos = self.anchor.column + dc as u32;
@@ -402,13 +497,14 @@ impl PasteBuilder {
         self.control.set_progress(self.next_row as f32 / total as f32);
 
         if self.next_row >= self.rows.len() {
-            let area = if self.rows.is_empty() || self.max_cols == 0 {
+            let area = if self.rows.is_empty() || self.max_cols == 0 || self.target_rows.is_empty()
+            {
                 Area::cell(self.anchor)
             } else {
                 Area {
-                    first: self.anchor,
+                    first: Pos::new(self.target_rows[0], self.anchor.column),
                     last: Pos::new(
-                        self.anchor.row + self.rows.len() as u32 - 1,
+                        *self.target_rows.last().unwrap_or(&self.anchor.row),
                         self.anchor.column + self.max_cols - 1,
                     ),
                 }

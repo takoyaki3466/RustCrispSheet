@@ -1,4 +1,4 @@
-//! 下端の帯（進み具合・中止・エラー説明・選択範囲の集計）。
+//! 下端の帯（進み具合・中止・エラー説明・フィルター状態・選択範囲の集計）。
 
 use gpui::{AnyElement, Context, Div, div, prelude::*, px};
 use table_editor_core::{Value, format};
@@ -10,6 +10,7 @@ use crate::widgets::{glyph, icon, link, progress_bar};
 impl Root {
     pub(crate) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
+        let filter_status = self.workspace.filter_status();
 
         let left: AnyElement = if let Some(job) = &self.file_job {
             let pct = (job.progress() * 100.).round() as u32;
@@ -122,6 +123,41 @@ impl Root {
             div().into_any_element()
         };
 
+        // フィルターで隠れた行があることが分かる表示と、解除の方法をいつも出す。
+        let filter_indicator = filter_status.has_filter.then(|| {
+            let label = if self.workspace.hidden_cache.computing {
+                "フィルター計算中…".to_owned()
+            } else if filter_status.hidden_count > 0 {
+                let shown =
+                    filter_status.total_data_rows.saturating_sub(filter_status.hidden_count);
+                format!(
+                    "フィルター中  {}行中 {}行を表示（{}行を非表示）",
+                    filter_status.total_data_rows, shown, filter_status.hidden_count
+                )
+            } else if filter_status.has_conditions {
+                "フィルター適用中（非表示なし）".to_owned()
+            } else {
+                "フィルター有効".to_owned()
+            };
+            let color = if filter_status.hidden_count > 0 { theme.accent } else { theme.sub };
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .child(div().text_size(px(12.)).text_color(color).child(label))
+                .child(
+                    link("status-clear-filter", "フィルターを解除", &theme)
+                        .text_size(px(12.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Err(err) = this.workspace.clear_filter() {
+                                this.workspace.set_error(err.to_string());
+                            }
+                            cx.notify();
+                        })),
+                )
+        });
+
         // 描画のたびに集計せず、キャッシュ済みの結果だけを表示する。計算中は前の値を出さない。
         let mut stats = Vec::new();
         match &self.workspace.summary_state {
@@ -153,6 +189,7 @@ impl Root {
             .justify_between()
             .gap(px(16.))
             .child(div().flex_1().min_w_0().child(left))
+            .children(filter_indicator)
             .child(
                 div()
                     .flex()

@@ -1,17 +1,15 @@
 //! 選択範囲・シート表示状態・描画キャッシュ・1つのブックの状態（履歴はブックごとに独立）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::{Area, Book, Content, Value, format};
+use table_editor_core::style::CellStyle;
+use table_editor_core::{Area, Book, Content, Frozen, Value, format};
 
 use crate::files;
 use crate::grid::geometry::{ScrollState, SheetSizes};
-
-/// `crates/core/src/history.rs` の履歴上限。これを超える変更は保存地点へ戻れないとみなす。
-const HISTORY_LIMIT: i64 = 1_000;
 
 /// 選択範囲。範囲の2端（`anchor`・`focus`）と、入力先セル（`active`）を別に持つ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,10 +183,11 @@ pub enum CellKind {
 }
 
 /// 直前に見えていた1セルの描画内容。裏で保存中でも表を空白にしないために持つ。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CachedCell {
     pub text: String,
     pub kind: CellKind,
+    pub is_date: bool,
 }
 
 impl CachedCell {
@@ -200,22 +199,61 @@ impl CachedCell {
             Value::Bool(_) => CellKind::Bool,
             Value::Error(_) => CellKind::Error,
         };
+        let is_date = kind == CellKind::Number && format_str.is_some_and(format::is_date);
         let text = format::display(value, format_str);
         if text.is_empty() {
             return None;
         }
-        Some(Self { text, kind })
+        Some(Self { text, kind, is_date })
     }
 }
 
-/// 直前のフレームで見えていた表の控え。保存中（Mutex 占有中）の描画に使う。
-#[derive(Clone, Debug, Default)]
+/// 見える範囲キャッシュの一致判定鍵。版と見える行・列が同じなら再構築を省く。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisibleCacheKey {
+    pub doc_id: u64,
+    pub sheet: usize,
+    pub revision: u64,
+    pub rows: Vec<u32>,
+    pub cols: Vec<u32>,
+}
+
+/// 直前のフレームで見えていた表の控え。保存中（Mutex 占有中）や再描画の高速化に使う。
+#[derive(Clone, Debug)]
 pub struct VisibleCache {
     pub doc_id: u64,
     pub sheet: usize,
+    pub revision: u64,
+    pub key: VisibleCacheKey,
     pub used_rows: u32,
     pub used_cols: u32,
+    pub frozen: Frozen,
+    pub default_style: Arc<CellStyle>,
     pub cells: BTreeMap<Pos, CachedCell>,
+    pub styles: BTreeMap<Pos, Arc<CellStyle>>,
+    pub merges: Vec<Area>,
+    pub filter_area: Option<Area>,
+    pub filter_active_cols: BTreeSet<u32>,
+}
+
+impl Default for VisibleCache {
+    fn default() -> Self {
+        Self {
+            doc_id: 0,
+            sheet: 0,
+            revision: u64::MAX,
+            key: VisibleCacheKey::default(),
+            used_rows: 0,
+            used_cols: 0,
+            frozen: Frozen::default(),
+            default_style: Arc::new(CellStyle::default()),
+            cells: BTreeMap::new(),
+            styles: BTreeMap::new(),
+            merges: Vec::new(),
+            filter_area: None,
+            filter_active_cols: BTreeSet::new(),
+        }
+    }
 }
 
 impl VisibleCache {
@@ -223,6 +261,11 @@ impl VisibleCache {
         self.doc_id == doc_id && self.sheet == sheet
     }
 
+    pub fn style_at(&self, pos: Pos) -> &Arc<CellStyle> {
+        self.styles.get(&pos).unwrap_or(&self.default_style)
+    }
+
+    /// 既存テスト・単純な範囲向けの更新。
     pub fn update_from_book(
         &mut self,
         doc_id: u64,
@@ -231,20 +274,93 @@ impl VisibleCache {
         rows: std::ops::RangeInclusive<u32>,
         cols: std::ops::RangeInclusive<u32>,
     ) {
+        let row_list: Vec<u32> = rows.collect();
+        let col_list: Vec<u32> = cols.collect();
+        self.update_for_lists(doc_id, sheet, book, &row_list, &col_list);
+    }
+
+    /// 固定枠と隠れ行を反映した行・列リストからキャッシュを更新する。
+    /// ブック・シート・版・表示行列が同じなら何もしない。
+    pub fn update_for_lists(
+        &mut self,
+        doc_id: u64,
+        sheet: usize,
+        book: &Book,
+        rows: &[u32],
+        cols: &[u32],
+    ) {
+        let rev = book.revision();
+        if self.key.doc_id == doc_id
+            && self.key.sheet == sheet
+            && self.key.revision == rev
+            && self.key.rows == rows
+            && self.key.cols == cols
+        {
+            return;
+        }
         let (used_rows, used_cols) = book.size(sheet);
         self.doc_id = doc_id;
         self.sheet = sheet;
+        self.revision = rev;
+        self.key = VisibleCacheKey {
+            doc_id,
+            sheet,
+            revision: rev,
+            rows: rows.to_vec(),
+            cols: cols.to_vec(),
+        };
         self.used_rows = used_rows;
         self.used_cols = used_cols;
+        self.frozen = book.frozen(sheet);
+        let style_sheet = book.style(sheet);
+        self.default_style = style_sheet.default_style();
         self.cells.clear();
-        let max_r = (*rows.end()).min(used_rows);
-        let max_c = (*cols.end()).min(used_cols);
-        if *rows.start() > max_r || *cols.start() > max_c {
+        self.styles.clear();
+        self.merges.clear();
+
+        if let Some(filter) = book.filter(sheet) {
+            let area = filter.area();
+            self.filter_area = Some(area);
+            self.filter_active_cols = (area.first.column..=area.last.column)
+                .filter(|&c| filter.condition(c).is_some())
+                .collect();
+        } else {
+            self.filter_area = None;
+            self.filter_active_cols.clear();
+        }
+
+        if rows.is_empty() || cols.is_empty() {
             return;
         }
-        for row in *rows.start()..=max_r {
-            for col in *cols.start()..=max_c {
-                let pos = Pos::new(row, col);
+
+        let min_r = *rows.iter().min().unwrap_or(&1);
+        let max_r = *rows.iter().max().unwrap_or(&1);
+        let min_c = *cols.iter().min().unwrap_or(&1);
+        let max_c = *cols.iter().max().unwrap_or(&1);
+
+        // 見える範囲に交わる結合を集め、結合の左上セルも確実にキャッシュへ入れる。
+        let vis_area = Area { first: Pos::new(min_r, min_c), last: Pos::new(max_r, max_c) };
+        self.merges = book.merges(sheet).intersecting(vis_area);
+
+        // 左隣・右隣のはみ出しや選択範囲内で中央の判定に使うため、少し左側の列も拾う。
+        let mut extra_cols: Vec<u32> = Vec::new();
+        for &c in cols {
+            if c > 1 && !cols.contains(&(c - 1)) {
+                extra_cols.push(c - 1);
+            }
+            if c < MAX_COLUMNS && !cols.contains(&(c + 1)) {
+                extra_cols.push(c + 1);
+            }
+        }
+        extra_cols.sort_unstable();
+        extra_cols.dedup();
+
+        let mut fetch_cell = |pos: Pos| {
+            let st = style_sheet.get(pos);
+            if !Arc::ptr_eq(&st, &self.default_style) && st != self.default_style {
+                self.styles.insert(pos, st);
+            }
+            if pos.row <= used_rows && pos.column <= used_cols {
                 let value = book.value(sheet, pos);
                 if value != Value::Empty {
                     let fmt = book.cell(sheet, pos).format;
@@ -253,6 +369,22 @@ impl VisibleCache {
                     }
                 }
             }
+        };
+
+        for &row in rows {
+            for &col in cols {
+                fetch_cell(Pos::new(row, col));
+            }
+            for &col in &extra_cols {
+                fetch_cell(Pos::new(row, col));
+            }
+        }
+        for &merge in &self.merges {
+            fetch_cell(merge.first);
+            // 外周の罫線を取るため四隅もキャッシュする。
+            fetch_cell(merge.last);
+            fetch_cell(Pos::new(merge.first.row, merge.last.column));
+            fetch_cell(Pos::new(merge.last.row, merge.first.column));
         }
     }
 }
@@ -273,16 +405,17 @@ pub struct Document {
     pub title: String,
     pub active_sheet: usize,
     pub sheets: Vec<SheetView>,
-    /// 集計キャッシュ無効化用の単調増加番号。
+    /// 最後に確認した `Book::revision()`。ロック中でも版を参照できるように持つ。
     pub revision: u64,
-    /// 保存地点から進んだ履歴の段数（0 なら保存済み。`None` は到達不能・安全側で変更あり）。
-    saved_undo_distance: Option<i64>,
+    /// 保存した時点の `Book::revision()`。現在の版と異なれば「変更あり」。
+    saved_revision: u64,
 }
 
 impl Document {
     pub fn new(id: u64, book: Book, path: Option<PathBuf>, untitled_number: usize) -> Self {
         let count = book.sheet_names().count().max(1);
         let title = files::display_name(path.as_deref(), untitled_number);
+        let rev = book.revision();
         Self {
             id,
             book: Arc::new(Mutex::new(book)),
@@ -290,8 +423,8 @@ impl Document {
             title,
             active_sheet: 0,
             sheets: vec![SheetView::default(); count],
-            revision: 0,
-            saved_undo_distance: Some(0),
+            revision: rev,
+            saved_revision: rev,
         }
     }
 
@@ -299,50 +432,43 @@ impl Document {
         self.book.clone()
     }
 
-    /// 変更があるか。履歴の上限で保存地点をたどれなくなったときは安全側で変更ありとする。
-    pub fn is_dirty(&self) -> bool {
-        self.saved_undo_distance != Some(0)
+    /// 現在の `Book::revision()`。保存中（ロック中）は直前の版を返す。
+    pub fn current_revision(&self) -> u64 {
+        self.read_book(Book::revision).unwrap_or(self.revision)
     }
 
+    /// 変更があるか。保存した時点の `Book::revision()` と今の版を比べる。
+    pub fn is_dirty(&self) -> bool {
+        self.current_revision() != self.saved_revision
+    }
+
+    /// 現在の版を保存済みとして記録する。
     pub fn mark_saved(&mut self, path: Option<PathBuf>, untitled_number: usize) {
+        let rev = self.current_revision();
+        self.mark_saved_revision(rev, path, untitled_number);
+    }
+
+    /// 保存を始めた時点の版 `saved_revision` を保存済みとして記録する。
+    /// 保存中に編集が進んでいた場合は、今の版と異なるため変更ありのまま残る。
+    pub fn mark_saved_revision(
+        &mut self,
+        saved_revision: u64,
+        path: Option<PathBuf>,
+        untitled_number: usize,
+    ) {
         if let Some(path) = path {
             self.title = files::display_name(Some(&path), untitled_number);
             self.path = Some(path);
         }
-        self.saved_undo_distance = Some(0);
+        self.saved_revision = saved_revision;
+        self.sync_revision();
     }
 
-    /// 履歴に実際に1段積まれたときだけ進める。
-    pub(crate) fn record_edit(&mut self, changed: bool) {
-        if !changed {
-            return;
+    /// `Book::revision()` を `self.revision` へ同期する。
+    pub fn sync_revision(&mut self) {
+        if let Some(rev) = self.read_book(Book::revision) {
+            self.revision = rev;
         }
-        self.revision = self.revision.wrapping_add(1);
-        self.saved_undo_distance = match self.saved_undo_distance {
-            // 保存地点より戻したあとの新規編集はやり直し履歴を消すため、もう保存地点へ戻らない。
-            Some(d) if d < 0 => None,
-            // 履歴上限を超えると古い段が捨てられ、保存地点へ戻れなくなる。
-            Some(d) if d + 1 > HISTORY_LIMIT => None,
-            Some(d) => Some(d + 1),
-            None => None,
-        };
-    }
-
-    /// 元に戻すで1段戻った。履歴が空になったのに保存地点より前なら安全側で変更ありにする。
-    pub(crate) fn record_undo(&mut self, undo_stack_empty: bool) {
-        self.revision = self.revision.wrapping_add(1);
-        self.saved_undo_distance = match self.saved_undo_distance {
-            Some(d) => {
-                let next = d - 1;
-                if undo_stack_empty && next > 0 { None } else { Some(next) }
-            }
-            None => None,
-        };
-    }
-
-    pub(crate) fn record_redo(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
-        self.saved_undo_distance = self.saved_undo_distance.map(|d| d + 1);
     }
 
     pub fn read_book<R>(&self, f: impl FnOnce(&Book) -> R) -> Option<R> {
@@ -350,7 +476,12 @@ impl Document {
     }
 
     pub fn write_book<R>(&mut self, f: impl FnOnce(&mut Book) -> R) -> Option<R> {
-        self.book.try_lock().ok().map(|mut guard| f(&mut guard))
+        let mut guard = self.book.try_lock().ok()?;
+        let out = f(&mut guard);
+        let rev = guard.revision();
+        drop(guard);
+        self.revision = rev;
+        Some(out)
     }
 
     pub fn sheet_view(&self) -> &SheetView {

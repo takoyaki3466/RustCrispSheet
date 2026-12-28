@@ -1,4 +1,4 @@
-//! 裏でのファイル開閉・複数ブックの順次保存・大きい貼り付け・集計の裏計算。
+//! 裏でのファイル開閉・複数ブックの順次保存・大きい貼り付け・集計と隠れ行の裏計算。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,8 +10,9 @@ use gpui::{ClipboardItem, Context, PathPromptOptions, Window};
 use crate::files::{self, FileJob, JobKind};
 use crate::grid::batch::{
     LARGE_PASTE_CELLS, PasteBuilder, PasteControl, SYNC_SUMMARY_CELLS,
-    selection_summary_cancelable, snapshot_column_kinds, summary_rect_cells,
+    selection_summary_cancelable_visible, snapshot_column_kinds, summary_rect_cells,
 };
+use crate::grid::m4::SYNC_FILTER_ROWS;
 use crate::grid::state::{CloseAction, ClosePlan, CloseTarget};
 use crate::views::Root;
 
@@ -241,7 +242,10 @@ impl Root {
             let guard = shared.lock().map_err(|_| {
                 table_editor_io::Error::Damaged("ブックの状態が壊れています".to_owned())
             })?;
-            storage.save(&guard, &save_path, &watch)
+            // 保存を始めた時点の版を控え、保存完了時にこの版と比べて変更の有無を決める。
+            let saved_revision = guard.revision();
+            storage.save(&guard, &save_path, &watch)?;
+            Ok::<u64, table_editor_io::Error>(saved_revision)
         });
         self.poll_progress(window, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -249,13 +253,16 @@ impl Root {
             let _ = this.update_in(cx, |root, window, cx| {
                 root.file_job = None;
                 match result {
-                    Ok(()) => {
+                    Ok(saved_revision) => {
                         if let Some(pos) = root.workspace.doc_index_by_id(doc_id) {
-                            root.workspace.docs[pos].mark_saved(Some(path), 1);
+                            root.workspace.docs[pos].mark_saved_revision(
+                                saved_revision,
+                                Some(path),
+                                1,
+                            );
                         }
                         // 保存中に打たれて保留していた入力を反映する（反映されれば再び変更あり）。
-                        let flush = root.workspace.flush_pending_commits();
-                        root.sync_inputs(window, cx);
+                        let flush = root.flush_pending_inputs(window, cx);
                         if flush.is_err() {
                             root.close_plan = None;
                         } else if let Some(plan) = &mut root.close_plan {
@@ -268,7 +275,7 @@ impl Root {
                     Err(err) => {
                         // 1冊でも失敗したら閉じない。
                         root.close_plan = None;
-                        let _ = root.workspace.flush_pending_commits();
+                        let _ = root.flush_pending_inputs(window, cx);
                         root.workspace.set_error(err.to_string());
                     }
                 }
@@ -328,6 +335,13 @@ impl Root {
             return;
         }
 
+        if let Err(err) = self.workspace.commit_before_action() {
+            self.workspace.set_error(err.to_string());
+            cx.notify();
+            return;
+        }
+        self.workspace.ensure_hidden_rows_sync();
+        let hidden = self.workspace.hidden_index().arc();
         let doc = self.workspace.doc();
         let doc_id = doc.id;
         let sheet = doc.active_sheet;
@@ -337,14 +351,15 @@ impl Root {
             .read_book(|b| snapshot_column_kinds(b, sheet, anchor.column, cols))
             .unwrap_or_default();
         let control = Arc::new(PasteControl::default());
-        let builder = match PasteBuilder::new(&text, anchor, kinds, control.clone()) {
-            Ok(b) => b,
-            Err(err) => {
-                self.workspace.set_error(err.to_string());
-                cx.notify();
-                return;
-            }
-        };
+        let builder =
+            match PasteBuilder::with_hidden(&text, anchor, kinds, control.clone(), &hidden) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.workspace.set_error(err.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
         self.paste_control = Some(control);
         cx.notify();
         let task = cx.background_executor().spawn(async move { builder.finish_all() });
@@ -361,7 +376,10 @@ impl Root {
                             root.workspace.set_error(err.to_string());
                         } else {
                             root.grid.ensure_active_visible(&mut root.workspace);
-                            root.sync_inputs(window, cx);
+                            // 待つ間に別のセルへ打ち始めていたら、入力欄に触れない。
+                            if !root.workspace.is_editing() {
+                                root.sync_inputs(window, cx);
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -373,7 +391,52 @@ impl Root {
         .detach();
     }
 
-    // ---- 集計キャッシュの更新（変更・選択が変わったときだけ実行） ----
+    // ---- フィルターの隠れた行キャッシュ（版が同じ間は使い回し、大きい表は裏で計算） ----
+
+    pub(crate) fn refresh_hidden_rows_if_needed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.hidden_rows_needs_update() {
+            return;
+        }
+        let doc = self.workspace.doc();
+        let sheet = doc.active_sheet;
+        let info = doc.read_book(|b| {
+            let has_cond = b.filter(sheet).is_some_and(|f| f.has_conditions());
+            let (used_rows, _) = b.size(sheet);
+            (has_cond, used_rows)
+        });
+        let Some((has_cond, used_rows)) = info else {
+            return;
+        };
+        if !has_cond || used_rows <= SYNC_FILTER_ROWS {
+            self.workspace.ensure_hidden_rows_sync();
+            return;
+        }
+
+        let shared = doc.shared_book();
+        let key = self.workspace.begin_async_hidden_rows();
+        let task = cx.background_executor().spawn(async move {
+            let guard = shared.lock().ok()?;
+            Some(guard.hidden_rows(key.sheet))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(hidden) = task.await {
+                let _ = this.update(cx, |root, cx| {
+                    if root.workspace.apply_async_hidden_rows(key, hidden)
+                        || !root.workspace.pending_commits.is_empty()
+                    {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- 集計キャッシュの更新（版・選択が変わったときだけ実行） ----
 
     pub(crate) fn refresh_summary_if_needed(
         &mut self,
@@ -399,21 +462,24 @@ impl Root {
 
         // 大きい範囲（または保存中）は前の集計値を消して裏で全件計算する。
         let shared = doc.shared_book();
+        let hidden = self.workspace.hidden_index().arc();
         let key = self.workspace.begin_async_summary();
         let cancel = Arc::new(AtomicBool::new(false));
         self.summary_cancel = Some(cancel.clone());
         let task = cx.background_executor().spawn(async move {
             let guard = shared.lock().ok()?;
-            selection_summary_cancelable(&guard, key.sheet, key.area, &cancel)
+            selection_summary_cancelable_visible(&guard, key.sheet, key.area, &hidden, &cancel)
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(summary) = task.await {
-                let _ = this.update(cx, |root, cx| {
-                    if root.workspace.apply_async_summary(key, summary) {
-                        cx.notify();
-                    }
-                });
-            }
+            // 取りやめた計算でも、保留した入力があれば描き直して反映する。
+            let summary = task.await;
+            let _ = this.update(cx, |root, cx| {
+                let applied =
+                    summary.is_some_and(|summary| root.workspace.apply_async_summary(key, summary));
+                if applied || !root.workspace.pending_commits.is_empty() {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }

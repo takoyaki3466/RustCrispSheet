@@ -1,5 +1,7 @@
 //! TSV の読み書きと、コピー・切り取り・貼り付けの計画。Excel と同じ引用符の規則に従う。
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
 use table_editor_core::{Area, Book, Cell, Content, EditError, format, refs};
 
@@ -117,8 +119,17 @@ pub struct InternalClipboard {
     pub cols: u32,
     /// `(行のずれ, 列のずれ, セル)`。空でないセルだけを疎に持つ。
     pub cells: Vec<(u32, u32, Cell)>,
+    /// フィルター中のコピーで詰めたときの、元のシート行番号（空なら `source_area.first.row + dr`）。
+    pub source_rows: Vec<u32>,
     pub tsv: String,
     pub is_cut: bool,
+}
+
+impl InternalClipboard {
+    /// コピー内の相対行 `dr` が元のシートの何行目だったかを返す。
+    pub fn original_row(&self, dr: u32) -> u32 {
+        self.source_rows.get(dr as usize).copied().unwrap_or(self.source_area.first.row + dr)
+    }
 }
 
 /// 選択範囲をコピー・切り取り用に読み出す。
@@ -130,29 +141,109 @@ pub fn copy_area(
     area: Area,
     is_cut: bool,
 ) -> InternalClipboard {
+    copy_area_visible(book, doc_id, sheet, area, is_cut, &BTreeSet::new())
+}
+
+/// フィルターで隠れた行を除き、見えている行だけをコピー・切り取りする。
+pub fn copy_area_visible(
+    book: &Book,
+    doc_id: u64,
+    sheet: usize,
+    area: Area,
+    is_cut: bool,
+    hidden: &BTreeSet<u32>,
+) -> InternalClipboard {
     let (used_rows, used_cols) = book.size(sheet);
     let end_row = area.last.row.min(used_rows.max(area.first.row));
     let end_col = area.last.column.min(used_cols.max(area.first.column));
-    // 選んだ範囲が使っている範囲の外なら、1セル分だけ空のまま扱う。
-    let effective_rows = if end_row >= area.first.row { end_row - area.first.row + 1 } else { 1 };
     let effective_cols =
         if end_col >= area.first.column { end_col - area.first.column + 1 } else { 1 };
-    let last_row = area.first.row + effective_rows - 1;
-
-    let mut cells = Vec::new();
-    let mut tsv = String::new();
     let empty_row_tabs = "\t".repeat((effective_cols - 1) as usize);
-    let mut next_row = area.first.row;
 
-    let push_empty_rows = |out: &mut String, from: u32, to_exclusive: u32, first_row: u32| {
-        for r in from..to_exclusive {
-            if r > first_row {
-                out.push_str("\r\n");
+    // 隠れた行がなければ高速な既存経路を使う。
+    if hidden.is_empty() {
+        let effective_rows =
+            if end_row >= area.first.row { end_row - area.first.row + 1 } else { 1 };
+        let last_row = area.first.row + effective_rows - 1;
+        let mut cells = Vec::new();
+        let mut tsv = String::new();
+        let mut next_row = area.first.row;
+
+        let push_empty_rows = |out: &mut String, from: u32, to_exclusive: u32, first_row: u32| {
+            for r in from..to_exclusive {
+                if r > first_row {
+                    out.push_str("\r\n");
+                }
+                out.push_str(&empty_row_tabs);
             }
-            out.push_str(&empty_row_tabs);
-        }
-    };
+        };
 
+        book.visit_rows(sheet, |row, used| {
+            if row < area.first.row {
+                return true;
+            }
+            if row > last_row {
+                return false;
+            }
+            push_empty_rows(&mut tsv, next_row, row, area.first.row);
+            if row > area.first.row {
+                tsv.push_str("\r\n");
+            }
+            let dr = row - area.first.row;
+            let mut emitted_cols = 0u32;
+            for entry in used {
+                if entry.column < area.first.column || entry.column > end_col {
+                    continue;
+                }
+                let dc = entry.column - area.first.column;
+                if entry.cell != Cell::default() {
+                    cells.push((dr, dc, entry.cell.clone()));
+                }
+                let value = entry
+                    .result
+                    .clone()
+                    .unwrap_or_else(|| book.value(sheet, Pos::new(row, entry.column)));
+                let shown = format::display(&value, entry.cell.format.as_deref());
+                while emitted_cols < dc {
+                    if emitted_cols > 0 {
+                        tsv.push('\t');
+                    }
+                    emitted_cols += 1;
+                }
+                if emitted_cols > 0 {
+                    tsv.push('\t');
+                }
+                write_tsv_field(&mut tsv, &shown);
+                emitted_cols = dc + 1;
+            }
+            while emitted_cols < effective_cols {
+                if emitted_cols > 0 {
+                    tsv.push('\t');
+                }
+                emitted_cols += 1;
+            }
+            next_row = row + 1;
+            true
+        });
+
+        push_empty_rows(&mut tsv, next_row, last_row + 1, area.first.row);
+
+        return InternalClipboard {
+            source_doc_id: doc_id,
+            source_sheet: sheet,
+            source_area: area,
+            rows: effective_rows,
+            cols: effective_cols,
+            cells,
+            source_rows: Vec::new(),
+            tsv,
+            is_cut,
+        };
+    }
+
+    // フィルター中：見えている行だけを詰めて出力する。
+    let last_row = end_row.max(area.first.row);
+    let mut row_entries: BTreeMap<u32, Vec<(u32, Cell, String)>> = BTreeMap::new();
     book.visit_rows(sheet, |row, used| {
         if row < area.first.row {
             return true;
@@ -160,56 +251,78 @@ pub fn copy_area(
         if row > last_row {
             return false;
         }
-        push_empty_rows(&mut tsv, next_row, row, area.first.row);
-        if row > area.first.row {
-            tsv.push_str("\r\n");
+        if hidden.contains(&row) {
+            return true;
         }
-        let dr = row - area.first.row;
-        let mut emitted_cols = 0u32;
+        let mut line = Vec::new();
         for entry in used {
             if entry.column < area.first.column || entry.column > end_col {
                 continue;
             }
             let dc = entry.column - area.first.column;
-            if entry.cell != Cell::default() {
-                cells.push((dr, dc, entry.cell.clone()));
-            }
             let value = entry
                 .result
                 .clone()
                 .unwrap_or_else(|| book.value(sheet, Pos::new(row, entry.column)));
             let shown = format::display(&value, entry.cell.format.as_deref());
-            while emitted_cols < dc {
+            line.push((dc, entry.cell.clone(), shown));
+        }
+        if !line.is_empty() {
+            row_entries.insert(row, line);
+        }
+        true
+    });
+
+    let mut source_rows: Vec<u32> =
+        (area.first.row..=last_row).filter(|r| !hidden.contains(r)).collect();
+    if source_rows.is_empty() {
+        source_rows.push(area.first.row);
+    }
+
+    let mut cells = Vec::new();
+    let mut tsv = String::new();
+    for (dr_usize, &row) in source_rows.iter().enumerate() {
+        let dr = dr_usize as u32;
+        if dr > 0 {
+            tsv.push_str("\r\n");
+        }
+        if let Some(entries) = row_entries.get(&row) {
+            let mut emitted_cols = 0u32;
+            for (dc, cell, shown) in entries {
+                if *cell != Cell::default() {
+                    cells.push((dr, *dc, cell.clone()));
+                }
+                while emitted_cols < *dc {
+                    if emitted_cols > 0 {
+                        tsv.push('\t');
+                    }
+                    emitted_cols += 1;
+                }
+                if emitted_cols > 0 {
+                    tsv.push('\t');
+                }
+                write_tsv_field(&mut tsv, shown);
+                emitted_cols = *dc + 1;
+            }
+            while emitted_cols < effective_cols {
                 if emitted_cols > 0 {
                     tsv.push('\t');
                 }
                 emitted_cols += 1;
             }
-            if emitted_cols > 0 {
-                tsv.push('\t');
-            }
-            write_tsv_field(&mut tsv, &shown);
-            emitted_cols = dc + 1;
+        } else {
+            tsv.push_str(&empty_row_tabs);
         }
-        while emitted_cols < effective_cols {
-            if emitted_cols > 0 {
-                tsv.push('\t');
-            }
-            emitted_cols += 1;
-        }
-        next_row = row + 1;
-        true
-    });
-
-    push_empty_rows(&mut tsv, next_row, last_row + 1, area.first.row);
+    }
 
     InternalClipboard {
         source_doc_id: doc_id,
         source_sheet: sheet,
         source_area: area,
-        rows: effective_rows,
+        rows: source_rows.len() as u32,
         cols: effective_cols,
         cells,
+        source_rows,
         tsv,
         is_cut,
     }
@@ -224,35 +337,112 @@ pub fn plan_paste(
     clipboard_text: &str,
     internal: Option<&InternalClipboard>,
 ) -> Result<PasteBatch, EditError> {
+    plan_paste_visible(book, doc_id, sheet, target, clipboard_text, internal, &BTreeSet::new())
+}
+
+/// フィルターで隠れた行を飛ばしながら貼り付け先を計算する。
+pub fn plan_paste_visible(
+    book: &Book,
+    doc_id: u64,
+    sheet: usize,
+    target: Area,
+    clipboard_text: &str,
+    internal: Option<&InternalClipboard>,
+    hidden: &BTreeSet<u32>,
+) -> Result<PasteBatch, EditError> {
     if let Some(clip) = internal
         && clip.tsv == clipboard_text
     {
         let move_cut = clip.is_cut && clip.source_doc_id == doc_id && clip.source_sheet == sheet;
-        return plan_internal_paste(clip, target, move_cut);
+        return plan_internal_paste_visible(clip, target, move_cut, hidden);
     }
     let rows = parse_tsv(clipboard_text);
-    plan_tsv_paste(book, sheet, target, &rows)
+    plan_tsv_paste_visible(book, sheet, target, &rows, hidden)
+}
+
+/// `start_row` から始めて隠れた行を飛ばし、`count` 本の可視行番号を集める。
+fn collect_target_rows(
+    start_row: u32,
+    count: u32,
+    hidden: &BTreeSet<u32>,
+) -> Result<Vec<u32>, EditError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if hidden.is_empty() {
+        let last = start_row.checked_add(count - 1).ok_or(EditError::OutOfRange)?;
+        if last > MAX_ROWS {
+            return Err(EditError::OutOfRange);
+        }
+        return Ok((start_row..=last).collect());
+    }
+    let mut rows = Vec::with_capacity(count as usize);
+    let mut cur = start_row;
+    for _ in 0..count {
+        while cur <= MAX_ROWS && hidden.contains(&cur) {
+            cur += 1;
+        }
+        if cur > MAX_ROWS {
+            return Err(EditError::OutOfRange);
+        }
+        rows.push(cur);
+        cur = cur.saturating_add(1);
+    }
+    Ok(rows)
+}
+
+/// 選択範囲 `target` 内の見えている行数と列数から繰り返し回数を求める。
+fn tile_counts_visible(
+    src_rows: u32,
+    src_cols: u32,
+    target: Area,
+    hidden: &BTreeSet<u32>,
+) -> (u32, u32) {
+    let sel_rows = if hidden.is_empty() {
+        target.last.row - target.first.row + 1
+    } else {
+        let hidden_in = hidden.range(target.first.row..=target.last.row).count() as u32;
+        (target.last.row - target.first.row + 1).saturating_sub(hidden_in)
+    };
+    let sel_cols = target.last.column - target.first.column + 1;
+    if sel_rows > 0
+        && sel_rows.is_multiple_of(src_rows)
+        && sel_cols.is_multiple_of(src_cols)
+        && (sel_rows > 1 || sel_cols > 1)
+    {
+        (sel_rows / src_rows, sel_cols / src_cols)
+    } else {
+        (1, 1)
+    }
 }
 
 /// アプリ内コピー・切り取りの貼り付け。
-/// `move_cut`（同一シートの切り取り移動）では数式の参照をずらさず、1回だけ貼る。
-/// コピーでは数式の相対参照を `refs::translate` でずらし、倍数選択なら繰り返す。
 pub fn plan_internal_paste(
     clip: &InternalClipboard,
     target: Area,
     move_cut: bool,
 ) -> Result<PasteBatch, EditError> {
+    plan_internal_paste_visible(clip, target, move_cut, &BTreeSet::new())
+}
+
+/// 隠れた行を飛ばすアプリ内貼り付け。
+pub fn plan_internal_paste_visible(
+    clip: &InternalClipboard,
+    target: Area,
+    move_cut: bool,
+    hidden: &BTreeSet<u32>,
+) -> Result<PasteBatch, EditError> {
     let (tile_rows, tile_cols) =
-        if move_cut { (1, 1) } else { tile_counts(clip.rows, clip.cols, target) };
+        if move_cut { (1, 1) } else { tile_counts_visible(clip.rows, clip.cols, target, hidden) };
     let total_rows = clip.rows.checked_mul(tile_rows).ok_or(EditError::OutOfRange)?;
     let total_cols = clip.cols.checked_mul(tile_cols).ok_or(EditError::OutOfRange)?;
-    let last_row = target.first.row.checked_add(total_rows - 1).ok_or(EditError::OutOfRange)?;
+    let target_rows = collect_target_rows(target.first.row, total_rows, hidden)?;
     let last_col = target.first.column.checked_add(total_cols - 1).ok_or(EditError::OutOfRange)?;
-    if last_row > MAX_ROWS || last_col > MAX_COLUMNS {
+    if last_col > MAX_COLUMNS {
         return Err(EditError::OutOfRange);
     }
 
-    let mut map: std::collections::BTreeMap<(u32, u32), &Cell> = std::collections::BTreeMap::new();
+    let mut map: BTreeMap<(u32, u32), &Cell> = BTreeMap::new();
     for (dr, dc, cell) in &clip.cells {
         map.insert((*dr, *dc), cell);
     }
@@ -260,18 +450,16 @@ pub fn plan_internal_paste(
     let mut writes = Vec::new();
     for tr in 0..tile_rows {
         for tc in 0..tile_cols {
-            let base_row = target.first.row + tr * clip.rows;
             let base_col = target.first.column + tc * clip.cols;
             for dr in 0..clip.rows {
+                let dst_row = target_rows[(tr * clip.rows + dr) as usize];
                 for dc in 0..clip.cols {
-                    let dst = Pos::new(base_row + dr, base_col + dc);
+                    let dst = Pos::new(dst_row, base_col + dc);
                     let cell = match map.get(&(dr, dc)) {
                         Some(src_cell) if move_cut => (*src_cell).clone(),
                         Some(src_cell) => {
-                            let from = Pos::new(
-                                clip.source_area.first.row + dr,
-                                clip.source_area.first.column + dc,
-                            );
+                            let from =
+                                Pos::new(clip.original_row(dr), clip.source_area.first.column + dc);
                             translate_cell(src_cell, from, dst)
                         }
                         None => Cell::default(),
@@ -281,7 +469,12 @@ pub fn plan_internal_paste(
             }
         }
     }
-    let pasted_area = Area { first: target.first, last: Pos::new(last_row, last_col) };
+    let first_row = target_rows.first().copied().unwrap_or(target.first.row);
+    let last_row = target_rows.last().copied().unwrap_or(first_row);
+    let pasted_area = Area {
+        first: Pos::new(first_row, target.first.column),
+        last: Pos::new(last_row, last_col),
+    };
     Ok((writes, pasted_area))
 }
 
@@ -292,6 +485,17 @@ pub fn plan_tsv_paste(
     target: Area,
     rows: &[Vec<String>],
 ) -> Result<PasteBatch, EditError> {
+    plan_tsv_paste_visible(book, sheet, target, rows, &BTreeSet::new())
+}
+
+/// 隠れた行を飛ばす外部 TSV の貼り付け。
+pub fn plan_tsv_paste_visible(
+    book: &Book,
+    sheet: usize,
+    target: Area,
+    rows: &[Vec<String>],
+    hidden: &BTreeSet<u32>,
+) -> Result<PasteBatch, EditError> {
     if rows.is_empty() {
         return Ok((Vec::new(), target));
     }
@@ -300,44 +504,36 @@ pub fn plan_tsv_paste(
     if src_cols == 0 {
         return Ok((Vec::new(), target));
     }
-    let (tile_rows, tile_cols) = tile_counts(src_rows, src_cols, target);
+    let (tile_rows, tile_cols) = tile_counts_visible(src_rows, src_cols, target, hidden);
     let total_rows = src_rows.checked_mul(tile_rows).ok_or(EditError::OutOfRange)?;
     let total_cols = src_cols.checked_mul(tile_cols).ok_or(EditError::OutOfRange)?;
-    let last_row = target.first.row.checked_add(total_rows - 1).ok_or(EditError::OutOfRange)?;
+    let target_rows = collect_target_rows(target.first.row, total_rows, hidden)?;
     let last_col = target.first.column.checked_add(total_cols - 1).ok_or(EditError::OutOfRange)?;
-    if last_row > MAX_ROWS || last_col > MAX_COLUMNS {
+    if last_col > MAX_COLUMNS {
         return Err(EditError::OutOfRange);
     }
 
     let mut writes = Vec::with_capacity((total_rows as usize) * (total_cols as usize));
     for tr in 0..tile_rows {
         for tc in 0..tile_cols {
-            let base_row = target.first.row + tr * src_rows;
             let base_col = target.first.column + tc * src_cols;
             for (dr, line) in rows.iter().enumerate() {
+                let dst_row = target_rows[(tr * src_rows + dr as u32) as usize];
                 for dc in 0..src_cols as usize {
                     let text = line.get(dc).map_or("", String::as_str);
-                    let dst = Pos::new(base_row + dr as u32, base_col + dc as u32);
+                    let dst = Pos::new(dst_row, base_col + dc as u32);
                     writes.push((dst, book.read_input(sheet, dst, text)));
                 }
             }
         }
     }
-    let pasted_area = Area { first: target.first, last: Pos::new(last_row, last_col) };
+    let first_row = target_rows.first().copied().unwrap_or(target.first.row);
+    let last_row = target_rows.last().copied().unwrap_or(first_row);
+    let pasted_area = Area {
+        first: Pos::new(first_row, target.first.column),
+        last: Pos::new(last_row, last_col),
+    };
     Ok((writes, pasted_area))
-}
-
-fn tile_counts(src_rows: u32, src_cols: u32, target: Area) -> (u32, u32) {
-    let sel_rows = target.last.row - target.first.row + 1;
-    let sel_cols = target.last.column - target.first.column + 1;
-    if sel_rows.is_multiple_of(src_rows)
-        && sel_cols.is_multiple_of(src_cols)
-        && (sel_rows > 1 || sel_cols > 1)
-    {
-        (sel_rows / src_rows, sel_cols / src_cols)
-    } else {
-        (1, 1)
-    }
 }
 
 fn translate_cell(cell: &Cell, from: Pos, to: Pos) -> Cell {

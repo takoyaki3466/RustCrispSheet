@@ -2,7 +2,10 @@
 
 mod dialogs;
 mod files;
+mod filter_find;
 mod header;
+mod palette;
+mod panels;
 mod sidebar;
 mod status;
 
@@ -14,9 +17,12 @@ use gpui::{
     FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Stateful,
     Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
+use table_editor_core::style::BorderKind;
 
 use crate::files::{FileJob, Storage, UnavailableStorage};
 use crate::grid::batch::{MoveDir, PasteControl};
+use crate::grid::commands::search_commands;
+use crate::grid::m4::{FilterCondKind, SidePanel};
 use crate::grid::state::{
     ClosePlan, CloseTarget, EditKey, EditKeyOutcome, EditOrigin, WorkspaceState,
 };
@@ -72,6 +78,13 @@ pub struct Root {
     pub(crate) cell_input: Entity<TextInput>,
     pub(crate) formula_input: Entity<TextInput>,
     pub(crate) rename_input: Entity<TextInput>,
+    pub(crate) palette_input: Entity<TextInput>,
+    pub(crate) find_input: Entity<TextInput>,
+    pub(crate) replace_input: Entity<TextInput>,
+    pub(crate) filter_search_input: Entity<TextInput>,
+    pub(crate) filter_val1_input: Entity<TextInput>,
+    pub(crate) filter_val2_input: Entity<TextInput>,
+    pub(crate) border_kind: BorderKind,
     pub(crate) renaming_sheet: Option<usize>,
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) file_job: Option<FileJob>,
@@ -101,9 +114,22 @@ impl Root {
         let cell_input = cx.new(|cx| TextInput::new("", cx));
         let formula_input = cx.new(|cx| TextInput::new("数式または値を入力", cx));
         let rename_input = cx.new(|cx| TextInput::new("シート名", cx));
+        let palette_input = cx.new(|cx| TextInput::new("操作を名前やひらがなで探す…", cx));
+        let find_input = cx.new(|cx| TextInput::new("検索する文字", cx));
+        let replace_input = cx.new(|cx| TextInput::new("置換後の文字", cx));
+        let filter_search_input = cx.new(|cx| TextInput::new("値を絞り込む…", cx));
+        let filter_val1_input = cx.new(|cx| TextInput::new("比較する値", cx));
+        let filter_val2_input = cx.new(|cx| TextInput::new("2つ目の値", cx));
 
         let sub_cell = cx.subscribe_in(&cell_input, window, Self::on_cell_input_changed);
         let sub_formula = cx.subscribe_in(&formula_input, window, Self::on_formula_input_changed);
+        let sub_palette = cx.subscribe_in(&palette_input, window, Self::on_palette_input_changed);
+        let sub_find = cx.subscribe_in(&find_input, window, Self::on_find_input_changed);
+        let sub_replace = cx.subscribe_in(&replace_input, window, Self::on_replace_input_changed);
+        let sub_fsearch =
+            cx.subscribe_in(&filter_search_input, window, Self::on_filter_search_changed);
+        let sub_fv1 = cx.subscribe_in(&filter_val1_input, window, Self::on_filter_val1_changed);
+        let sub_fv2 = cx.subscribe_in(&filter_val2_input, window, Self::on_filter_val2_changed);
 
         window.focus(&grid_focus, cx);
 
@@ -116,6 +142,13 @@ impl Root {
             cell_input,
             formula_input,
             rename_input,
+            palette_input,
+            find_input,
+            replace_input,
+            filter_search_input,
+            filter_val1_input,
+            filter_val2_input,
+            border_kind: BorderKind::Thin,
             renaming_sheet: None,
             storage,
             file_job: None,
@@ -126,7 +159,16 @@ impl Root {
             confirm_close: None,
             close_plan: None,
             force_close: false,
-            _subscriptions: vec![sub_cell, sub_formula],
+            _subscriptions: vec![
+                sub_cell,
+                sub_formula,
+                sub_palette,
+                sub_find,
+                sub_replace,
+                sub_fsearch,
+                sub_fv1,
+                sub_fv2,
+            ],
         }
     }
 
@@ -170,10 +212,119 @@ impl Root {
         cx.notify();
     }
 
+    fn on_palette_input_changed(
+        &mut self,
+        input: &Entity<TextInput>,
+        _: &Changed,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = input.read(cx).text().to_owned();
+        self.workspace.palette.set_query(text);
+        cx.notify();
+    }
+
+    fn on_find_input_changed(
+        &mut self,
+        input: &Entity<TextInput>,
+        _: &Changed,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = input.read(cx).text().to_owned();
+        self.workspace.find_replace.query = text;
+        self.workspace.find_replace.status = None;
+        self.workspace.refresh_find();
+        cx.notify();
+    }
+
+    fn on_replace_input_changed(
+        &mut self,
+        input: &Entity<TextInput>,
+        _: &Changed,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.find_replace.replacement = input.read(cx).text().to_owned();
+        cx.notify();
+    }
+
+    fn on_filter_search_changed(
+        &mut self,
+        input: &Entity<TextInput>,
+        _: &Changed,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = input.read(cx).text().to_owned();
+        if let Some(p) = &mut self.workspace.filter_panel {
+            p.search = text;
+        }
+        cx.notify();
+    }
+
+    fn on_filter_val1_changed(
+        &mut self,
+        input: &Entity<TextInput>,
+        _: &Changed,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = input.read(cx).text().to_owned();
+        if let Some(p) = &mut self.workspace.filter_panel {
+            match p.cond_kind {
+                FilterCondKind::Number => p.num_val = text,
+                FilterCondKind::Text => p.text_val = text,
+                FilterCondKind::TopBottom => p.top_count = text,
+                _ => {}
+            }
+            p.error = None;
+        }
+        cx.notify();
+    }
+
+    fn on_filter_val2_changed(
+        &mut self,
+        input: &Entity<TextInput>,
+        _: &Changed,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = input.read(cx).text().to_owned();
+        if let Some(p) = &mut self.workspace.filter_panel {
+            p.num_val2 = text;
+            p.error = None;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn sync_inputs(&mut self, window: &Window, cx: &mut Context<Self>) {
         let text = self.workspace.active_cell_edit_text();
         self.formula_input.update(cx, |f, cx| f.set_text_silent(&text, true, window, cx));
         self.cell_input.update(cx, |c, cx| c.clear_silent(window, cx));
+    }
+
+    /// 保留した入力を反映し、入力欄を合わせる。ほかのセルを編集中なら、入力欄には触れない。
+    pub(crate) fn flush_pending_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        let was_editing = self.workspace.is_editing();
+        let result = self.workspace.flush_pending_commits();
+        if was_editing || result == Ok(0) {
+            return result;
+        }
+        // 反映できなかった入力は、直せるように編集欄へ戻す。
+        if let Some(text) = self.workspace.editing.as_ref().map(|edit| edit.text.clone()) {
+            self.cell_input.update(cx, |c, cx| c.set_text_silent(&text, true, window, cx));
+            self.formula_input.update(cx, |f, cx| f.set_text_silent(&text, true, window, cx));
+            let focus = self.cell_input.focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.sync_inputs(window, cx);
+        }
+        result
     }
 
     fn begin_in_cell_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -208,9 +359,95 @@ impl Root {
             || self.cell_input.read(cx).is_composing()
             || self.formula_input.read(cx).is_composing()
             || self.rename_input.read(cx).is_composing()
+            || self.palette_input.read(cx).is_composing()
+            || self.find_input.read(cx).is_composing()
+            || self.replace_input.read(cx).is_composing()
+            || self.filter_search_input.read(cx).is_composing()
+            || self.filter_val1_input.read(cx).is_composing()
+            || self.filter_val2_input.read(cx).is_composing()
     }
 
     fn handle_text_action(&mut self, key: EditKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.palette.open {
+            if self.palette_input.read(cx).is_composing() {
+                return;
+            }
+            match key {
+                EditKey::Escape => self.close_command_palette(window, cx),
+                EditKey::Enter { .. } => {
+                    let is_busy = self.file_job.is_some() || self.paste_control.is_some();
+                    let ctx = self.workspace.command_context(is_busy);
+                    let matches = search_commands(&self.workspace.palette.query, &ctx);
+                    let sel = self.workspace.palette.selected.min(matches.len().saturating_sub(1));
+                    if let Some(m) = matches.get(sel) {
+                        self.execute_command(m.entry.id, window, cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.workspace.side_panel == Some(SidePanel::FindReplace)
+            && (self.find_input.focus_handle(cx).is_focused(window)
+                || self.replace_input.focus_handle(cx).is_focused(window))
+        {
+            if self.find_input.read(cx).is_composing() || self.replace_input.read(cx).is_composing()
+            {
+                return;
+            }
+            match key {
+                EditKey::Escape => {
+                    self.workspace.side_panel = None;
+                    window.focus(&self.grid_focus, cx);
+                    cx.notify();
+                }
+                EditKey::Enter { shift } => {
+                    let res =
+                        if shift { self.workspace.find_prev() } else { self.workspace.find_next() };
+                    match res {
+                        Ok(true) => {
+                            self.grid.ensure_active_visible(&mut self.workspace);
+                            self.sync_inputs(window, cx);
+                        }
+                        Ok(false) => {}
+                        Err(err) => self.workspace.set_error(err.to_string()),
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.workspace.side_panel == Some(SidePanel::Filter)
+            && (self.filter_search_input.focus_handle(cx).is_focused(window)
+                || self.filter_val1_input.focus_handle(cx).is_focused(window)
+                || self.filter_val2_input.focus_handle(cx).is_focused(window))
+        {
+            if self.filter_search_input.read(cx).is_composing()
+                || self.filter_val1_input.read(cx).is_composing()
+                || self.filter_val2_input.read(cx).is_composing()
+            {
+                return;
+            }
+            match key {
+                EditKey::Escape => {
+                    self.workspace.side_panel = None;
+                    self.workspace.filter_panel = None;
+                    window.focus(&self.grid_focus, cx);
+                    cx.notify();
+                }
+                EditKey::Enter { .. } => {
+                    if let Err(msg) = self.workspace.apply_filter_panel() {
+                        self.workspace.set_error(msg);
+                    } else {
+                        window.focus(&self.grid_focus, cx);
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(sheet_index) = self.renaming_sheet {
             if self.rename_input.read(cx).is_composing() {
                 return;
@@ -250,6 +487,50 @@ impl Root {
                 self.finish_edit_and_focus_grid(window, cx);
             }
             EditKeyOutcome::InvalidFormula => cx.notify(),
+        }
+    }
+
+    fn on_workspace_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.palette.open && !self.palette_input.read(cx).is_composing() {
+            let m = event.keystroke.modifiers;
+            if !m.control && !m.alt && !m.platform {
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        let is_busy = self.file_job.is_some() || self.paste_control.is_some();
+                        let len = search_commands(
+                            &self.workspace.palette.query,
+                            &self.workspace.command_context(is_busy),
+                        )
+                        .len()
+                        .min(18);
+                        self.workspace.palette.move_selection(-1, len);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "down" => {
+                        let is_busy = self.file_job.is_some() || self.paste_control.is_some();
+                        let len = search_commands(
+                            &self.workspace.palette.query,
+                            &self.workspace.command_context(is_busy),
+                        )
+                        .len()
+                        .min(18);
+                        self.workspace.palette.move_selection(1, len);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        self.close_command_palette(window, cx);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -300,6 +581,11 @@ macro_rules! on_nav {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.theme = Theme::current(&self.settings, window.appearance());
+        // 裏の処理のために保留した入力を、使えるようになりしだい反映する。
+        if !self.workspace.pending_commits.is_empty() {
+            let _ = self.flush_pending_inputs(window, cx);
+        }
+        self.refresh_hidden_rows_if_needed(window, cx);
         self.refresh_summary_if_needed(window, cx);
         let theme = self.theme;
         let grid_canvas = render_grid_canvas(
@@ -336,6 +622,9 @@ impl Render for Root {
                     }
                     match this.grid.on_mouse_down(event, &mut this.workspace) {
                         GridMouseOutcome::DoubleClickCell => this.begin_in_cell_edit(window, cx),
+                        GridMouseOutcome::FilterButton(col) => {
+                            this.open_filter_for_column(col, window, cx);
+                        }
                         GridMouseOutcome::SelectionChanged => {
                             this.sync_inputs(window, cx);
                             window.focus(&this.grid_focus, cx);
@@ -382,10 +671,10 @@ impl Render for Root {
             grid::JumpDown => |t: &mut Self| t.workspace.move_arrow(MoveDir::Down, false, true),
             grid::JumpLeft => |t: &mut Self| t.workspace.move_arrow(MoveDir::Left, false, true),
             grid::JumpRight => |t: &mut Self| t.workspace.move_arrow(MoveDir::Right, false, true),
-            grid::TabNext => |t: &mut Self| t.workspace.doc_mut().sheet_view_mut().selection.step_tab(false),
-            grid::TabPrev => |t: &mut Self| t.workspace.doc_mut().sheet_view_mut().selection.step_tab(true),
-            grid::EnterNext => |t: &mut Self| t.workspace.doc_mut().sheet_view_mut().selection.step_enter(false),
-            grid::EnterPrev => |t: &mut Self| t.workspace.doc_mut().sheet_view_mut().selection.step_enter(true),
+            grid::TabNext => |t: &mut Self| t.workspace.step_tab(false),
+            grid::TabPrev => |t: &mut Self| t.workspace.step_tab(true),
+            grid::EnterNext => |t: &mut Self| t.workspace.step_enter(false),
+            grid::EnterPrev => |t: &mut Self| t.workspace.step_enter(true),
             grid::Home => |t: &mut Self| t.workspace.move_home(false, false),
             grid::CtrlHome => |t: &mut Self| t.workspace.move_home(false, true),
             grid::CtrlEnd => |t: &mut Self| t.workspace.move_ctrl_end(false),
@@ -418,7 +707,12 @@ impl Render for Root {
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &grid::Cancel, _, cx| {
-            this.workspace.clipboard = None;
+            if this.workspace.side_panel.is_some() {
+                this.workspace.side_panel = None;
+                this.workspace.filter_panel = None;
+            } else {
+                this.workspace.clipboard = None;
+            }
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &grid::Copy, _, cx| this.do_copy(false, cx)))
@@ -473,6 +767,7 @@ impl Render for Root {
             .text_color(theme.text)
             .text_size(px(13.5))
             .font_family("Yu Gothic UI")
+            .on_key_down(cx.listener(Self::on_workspace_key_down))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.open_path(path.clone(), window, cx);
@@ -492,6 +787,60 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &input::Escape, w, cx| {
                 this.handle_text_action(EditKey::Escape, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &grid::ToggleBold, w, cx| {
+                if let Err(err) = this.workspace.toggle_bold() {
+                    this.workspace.set_error(err.to_string());
+                } else {
+                    this.sync_inputs(w, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &grid::ToggleItalic, w, cx| {
+                if let Err(err) = this.workspace.toggle_italic() {
+                    this.workspace.set_error(err.to_string());
+                } else {
+                    this.sync_inputs(w, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &grid::ToggleUnderline, w, cx| {
+                if let Err(err) = this.workspace.toggle_underline() {
+                    this.workspace.set_error(err.to_string());
+                } else {
+                    this.sync_inputs(w, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &grid::ToggleStrikethrough, w, cx| {
+                if let Err(err) = this.workspace.toggle_strikethrough() {
+                    this.workspace.set_error(err.to_string());
+                } else {
+                    this.sync_inputs(w, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &grid::OpenFormat, _, cx| {
+                this.toggle_side_panel(SidePanel::Format, cx);
+            }))
+            .on_action(cx.listener(|this, _: &grid::OpenFind, w, cx| {
+                this.open_find_panel(false, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &grid::OpenReplace, w, cx| {
+                this.open_find_panel(true, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &grid::ToggleFilter, _, cx| {
+                if let Err(err) = this.workspace.toggle_filter() {
+                    this.workspace.set_error(err.to_string());
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &grid::OpenCommandPalette, w, cx| {
+                if this.workspace.palette.open {
+                    this.close_command_palette(w, cx);
+                } else {
+                    this.open_command_palette(w, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &grid::Save, w, cx| {
                 let id = this.workspace.doc().id;
@@ -527,6 +876,9 @@ impl Render for Root {
             )
             .child(self.header(window, cx))
             .child(self.sidebar(cx))
+            .children(self.render_side_panel(cx))
+            .when(self.workspace.palette.open, |d| d.child(self.command_palette_overlay(cx)))
+            .children(self.merge_dialog(cx))
             .when(self.options_open && self.confirm_close.is_none(), |d| d.child(self.options(cx)))
             .when_some(self.confirm_close, |d, target| d.child(self.close_dialog(target, cx)))
     }

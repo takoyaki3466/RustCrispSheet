@@ -1,9 +1,13 @@
-//! 上部の浮いた操作バーと、表の上の数式バー。
+//! 上部の浮いた操作バー（リボンなし・少数の操作と Ctrl+K コマンド検索）と、表の上の数式バー。
 
-use gpui::{Context, Div, MouseButton, Role, Window, WindowControlArea, div, prelude::*, px};
+use gpui::{
+    Context, Div, FontWeight, MouseButton, Role, Toggled, Window, WindowControlArea, div,
+    prelude::*, px,
+};
 use table_editor_core::Axis;
 
-use crate::grid::state::EditOrigin;
+use crate::grid::m4::SidePanel;
+use crate::grid::state::{EditOrigin, WorkspaceState};
 use crate::theme::alpha;
 use crate::views::{EDGE, HEADER, Root, SIDEBAR};
 use crate::widgets::{button, capsule, glyph, icon, icon_button, input_box, tip};
@@ -27,11 +31,37 @@ impl Root {
                 .hover(move |style| style.bg(hover))
                 .child(icon(glyph_ch, 10.))
         };
+        let pill_btn = |id: &'static str, label: &'static str, tip_text: &'static str, on: bool| {
+            let hover = theme.ink(0.07);
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(tip_text)
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .relative()
+                .flex_none()
+                .h(px(30.))
+                .px(px(10.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .when(on, |d| d.bg(theme.ink(0.08)).text_color(theme.accent))
+                .when(!on, |d| d.text_color(theme.text).hover(move |s| s.bg(hover)))
+                .tooltip(tip(tip_text, theme))
+                .child(label)
+        };
+
         let restore = if window.is_maximized() { glyph::RESTORE } else { glyph::MAXIMIZE };
         let can_undo =
             self.workspace.doc().read_book(|b| b.undo_label().is_some()).unwrap_or(false);
         let can_redo =
             self.workspace.doc().read_book(|b| b.redo_label().is_some()).unwrap_or(false);
+        let style = self.workspace.active_style();
+        let filter_on = self.workspace.filter_status().has_filter;
+        let panel = self.workspace.side_panel;
 
         div()
             .absolute()
@@ -43,7 +73,7 @@ impl Root {
             .pr(px(EDGE))
             .flex()
             .items_start()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(
                 capsule(&theme)
                     .px(px(4.))
@@ -108,6 +138,123 @@ impl Root {
                                 }
                                 cx.notify();
                             })),
+                    ),
+            )
+            .child(
+                // リボンなし：少数のよく使う操作だけを1つのカプセルにまとめる。
+                capsule(&theme)
+                    .px(px(6.))
+                    .gap(px(2.))
+                    .child(
+                        pill_btn("fmt-bold", "B", "太字（Ctrl+B）", style.bold)
+                            .font_weight(FontWeight::BOLD)
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if let Err(err) = this.workspace.toggle_bold() {
+                                    this.workspace.set_error(err.to_string());
+                                } else {
+                                    this.sync_inputs(w, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(pill_btn("fmt-italic", "I", "斜体（Ctrl+I）", style.italic).on_click(
+                        cx.listener(|this, _, w, cx| {
+                            if let Err(err) = this.workspace.toggle_italic() {
+                                this.workspace.set_error(err.to_string());
+                            } else {
+                                this.sync_inputs(w, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(pill_btn("fmt-under", "U", "下線（Ctrl+U）", style.underline).on_click(
+                        cx.listener(|this, _, w, cx| {
+                            if let Err(err) = this.workspace.toggle_underline() {
+                                this.workspace.set_error(err.to_string());
+                            } else {
+                                this.sync_inputs(w, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(pill_btn("fmt-grid-border", "格子", "格子の罫線", false).on_click(
+                        cx.listener(|this, _, w, cx| {
+                            if let Err(err) = this
+                                .workspace
+                                .set_grid_borders(WorkspaceState::default_thin_border())
+                            {
+                                this.workspace.set_error(err.to_string());
+                            } else {
+                                this.sync_inputs(w, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme.ink(0.10)))
+                    .child(
+                        pill_btn(
+                            "open-format",
+                            "書式",
+                            "セルの書式設定（Ctrl+1）",
+                            panel == Some(SidePanel::Format),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_side_panel(SidePanel::Format, cx);
+                        })),
+                    )
+                    .child(
+                        pill_btn(
+                            "open-sort",
+                            "並べ替え",
+                            "並べ替えの設定",
+                            panel == Some(SidePanel::Sort),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.workspace.side_panel == Some(SidePanel::Sort) {
+                                this.workspace.side_panel = None;
+                            } else if let Err(err) = this.workspace.open_sort_panel() {
+                                this.workspace.set_error(err.to_string());
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        pill_btn(
+                            "toggle-filter",
+                            "フィルター",
+                            "フィルターのオン・オフ（Ctrl+Shift+L）",
+                            filter_on,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Err(err) = this.workspace.toggle_filter() {
+                                this.workspace.set_error(err.to_string());
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme.ink(0.10)))
+                    .child(
+                        icon_button(
+                            "open-find",
+                            glyph::SEARCH,
+                            "検索（Ctrl+F）",
+                            panel == Some(SidePanel::FindReplace),
+                            &theme,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.open_find_panel(false, w, cx);
+                        })),
+                    )
+                    .child(
+                        pill_btn(
+                            "open-palette",
+                            "操作を探す",
+                            "コマンド検索（Ctrl+K）",
+                            self.workspace.palette.open,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.open_command_palette(w, cx);
+                        })),
                     ),
             )
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))

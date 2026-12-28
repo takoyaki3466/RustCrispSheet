@@ -1,19 +1,61 @@
 //! フィル（Ctrl+D・Ctrl+R・選択の右下のつまみのドラッグ）。
 //! 値の繰り返し、数式の相対参照のずらし、数値の等差を扱う。
 
+use std::collections::BTreeSet;
+
 use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
 use table_editor_core::{Area, Book, Cell, Content, refs};
 
 /// Ctrl+D（下方向へコピー）。1行だけ選んだときは1つ上の行を写す。
 pub fn plan_fill_down(book: &Book, sheet: usize, area: Area) -> Vec<(Pos, Cell)> {
-    let (src_row, dst_start, dst_end) = if area.first.row == area.last.row {
-        if area.first.row <= 1 {
+    plan_fill_down_visible(book, sheet, area, &BTreeSet::new())
+}
+
+/// フィルターで隠れた行をスキップする Ctrl+D。
+pub fn plan_fill_down_visible(
+    book: &Book,
+    sheet: usize,
+    area: Area,
+    hidden: &BTreeSet<u32>,
+) -> Vec<(Pos, Cell)> {
+    let (src_row, dst_rows): (u32, Vec<u32>) = if area.first.row == area.last.row {
+        if area.first.row <= 1 || hidden.contains(&area.first.row) {
             return Vec::new();
         }
-        (area.first.row - 1, area.first.row, area.first.row)
+        let mut above = area.first.row - 1;
+        while above >= 1 && hidden.contains(&above) {
+            if above == 1 {
+                return Vec::new();
+            }
+            above -= 1;
+        }
+        if hidden.contains(&above) {
+            return Vec::new();
+        }
+        (above, vec![area.first.row])
     } else {
-        (area.first.row, area.first.row + 1, area.last.row)
+        let mut first_vis = None;
+        let mut r = area.first.row;
+        while r <= area.last.row {
+            if !hidden.contains(&r) {
+                first_vis = Some(r);
+                break;
+            }
+            if r == MAX_ROWS {
+                break;
+            }
+            r += 1;
+        }
+        let Some(src) = first_vis else { return Vec::new() };
+        let (used_rows, _) = book.size(sheet);
+        let end_row = if area.last.row == MAX_ROWS { used_rows.max(src) } else { area.last.row };
+        let dsts: Vec<u32> =
+            ((src + 1)..=end_row.min(MAX_ROWS)).filter(|row| !hidden.contains(row)).collect();
+        (src, dsts)
     };
+    if dst_rows.is_empty() {
+        return Vec::new();
+    }
     // 全列選択などのとき、使っている列を超えて空セルを大量に作らない。
     let (_, used_cols) = book.size(sheet);
     let max_col = if area.last.column == MAX_COLUMNS && area.first.column == 1 {
@@ -28,8 +70,7 @@ pub fn plan_fill_down(book: &Book, sheet: usize, area: Area) -> Vec<(Pos, Cell)>
         if src_cell == Cell::default() && area.last.row == MAX_ROWS {
             continue;
         }
-        let end_row = dst_end.min(MAX_ROWS);
-        for row in dst_start..=end_row {
+        for &row in &dst_rows {
             let dst = Pos::new(row, col);
             writes.push((dst, copy_cell_to(&src_cell, src_pos, dst)));
         }
@@ -39,6 +80,16 @@ pub fn plan_fill_down(book: &Book, sheet: usize, area: Area) -> Vec<(Pos, Cell)>
 
 /// Ctrl+R（右方向へコピー）。1列だけ選んだときは1つ左の列を写す。
 pub fn plan_fill_right(book: &Book, sheet: usize, area: Area) -> Vec<(Pos, Cell)> {
+    plan_fill_right_visible(book, sheet, area, &BTreeSet::new())
+}
+
+/// フィルターで隠れた行をスキップする Ctrl+R。
+pub fn plan_fill_right_visible(
+    book: &Book,
+    sheet: usize,
+    area: Area,
+    hidden: &BTreeSet<u32>,
+) -> Vec<(Pos, Cell)> {
     let (src_col, dst_start, dst_end) = if area.first.column == area.last.column {
         if area.first.column <= 1 {
             return Vec::new();
@@ -55,6 +106,9 @@ pub fn plan_fill_right(book: &Book, sheet: usize, area: Area) -> Vec<(Pos, Cell)
     };
     let mut writes = Vec::new();
     for row in area.first.row..=max_row {
+        if hidden.contains(&row) {
+            continue;
+        }
         let src_pos = Pos::new(row, src_col);
         let src_cell = book.cell(sheet, src_pos);
         if src_cell == Cell::default() && area.last.column == MAX_COLUMNS {
@@ -107,37 +161,60 @@ pub fn autofill_target(source: Area, hover: Pos) -> Area {
 
 /// オートフィル。元の範囲 `source` から広げた `target` の増えた部分を埋める。
 pub fn plan_autofill(book: &Book, sheet: usize, source: Area, target: Area) -> Vec<(Pos, Cell)> {
+    plan_autofill_visible(book, sheet, source, target, &BTreeSet::new())
+}
+
+/// フィルターで隠れた行をスキップするオートフィル。
+pub fn plan_autofill_visible(
+    book: &Book,
+    sheet: usize,
+    source: Area,
+    target: Area,
+    hidden: &BTreeSet<u32>,
+) -> Vec<(Pos, Cell)> {
     if source == target {
         return Vec::new();
     }
     let mut writes = Vec::new();
     if target.last.row > source.last.row || target.first.row < source.first.row {
-        // 縦方向。列ごとに計算する。
+        // 縦方向。見えている行だけをサンプル・書き込み先にする。
+        let src_rows: Vec<u32> =
+            (source.first.row..=source.last.row).filter(|r| !hidden.contains(r)).collect();
+        if src_rows.is_empty() {
+            return Vec::new();
+        }
+        let down_rows: Vec<u32> =
+            ((source.last.row + 1)..=target.last.row).filter(|r| !hidden.contains(r)).collect();
+        let up_rows: Vec<u32> =
+            (target.first.row..source.first.row).filter(|r| !hidden.contains(r)).collect();
+        let len = src_rows.len() as i64;
         for col in source.first.column..=source.last.column {
-            let samples: Vec<(Pos, Cell)> = (source.first.row..=source.last.row)
-                .map(|row| {
+            let samples: Vec<(Pos, Cell)> = src_rows
+                .iter()
+                .map(|&row| {
                     let pos = Pos::new(row, col);
                     (pos, book.cell(sheet, pos))
                 })
                 .collect();
             let trend = numeric_trend(&samples);
-            let len = samples.len() as i64;
-            // 下へ伸ばした分
-            for row in (source.last.row + 1)..=target.last.row {
-                let offset = i64::from(row - source.first.row);
+            for (idx, &row) in down_rows.iter().enumerate() {
+                let offset = len + idx as i64;
                 let dst = Pos::new(row, col);
                 writes.push((dst, fill_step(&samples, trend, offset, len, dst)));
             }
-            // 上へ伸ばした分
-            for row in target.first.row..source.first.row {
-                let offset = i64::from(row) - i64::from(source.first.row);
+            let up_len = up_rows.len() as i64;
+            for (idx, &row) in up_rows.iter().enumerate() {
+                let offset = idx as i64 - up_len;
                 let dst = Pos::new(row, col);
                 writes.push((dst, fill_step(&samples, trend, offset, len, dst)));
             }
         }
     } else if target.last.column > source.last.column || target.first.column < source.first.column {
-        // 横方向。行ごとに計算する。
+        // 横方向。見えている行だけを対象にする。
         for row in source.first.row..=source.last.row {
+            if hidden.contains(&row) {
+                continue;
+            }
             let samples: Vec<(Pos, Cell)> = (source.first.column..=source.last.column)
                 .map(|col| {
                     let pos = Pos::new(row, col);
