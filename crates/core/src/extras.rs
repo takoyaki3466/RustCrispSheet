@@ -804,8 +804,12 @@ impl Book {
             if let Content::Formula(text) = &cell.content {
                 let tree = check_formula(text)?;
                 self.check_references(&tree)?;
+                if let Some(message) = crate::arguments::refused(&tree) {
+                    return Err(EditError::Formula { message, position: None });
+                }
             }
         }
+        // 同じセルが2度あれば、後のものを使う。
         let cells: BTreeMap<Pos, Cell> = cells.into_iter().collect();
         Ok(cells
             .into_iter()

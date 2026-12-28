@@ -10,9 +10,8 @@ use formualizer::workbook::traits::CellData;
 use formualizer::{ASTNode, ExcelError, ReferenceType, Workbook, WorkbookConfig};
 
 use crate::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
-use crate::arguments;
 use crate::extras::BookExtras;
-use crate::history::{Change, Edit, Formula, History, SavedSheet, Step};
+use crate::history::{Edit, Formula, History, SavedSheet, Step};
 use crate::input::{ColumnKind, Input, interpret};
 use crate::layout::{Layout, Structure};
 use crate::load::Name;
@@ -448,26 +447,7 @@ impl Book {
         label: &'static str,
         cells: Vec<(Pos, Cell)>,
     ) -> Result<()> {
-        self.data(sheet)?;
-        for (at, cell) in &cells {
-            if !at.is_valid() {
-                return Err(EditError::OutOfRange);
-            }
-            if let Content::Formula(text) = &cell.content {
-                let tree = check_formula(text)?;
-                self.check_references(&tree)?;
-                if let Some(message) = arguments::refused(&tree) {
-                    return Err(EditError::Formula { message, position: None });
-                }
-            }
-        }
-        // 同じセルが2度あれば、後のものを使う。
-        let cells: BTreeMap<Pos, Cell> = cells.into_iter().collect();
-        let changes = cells
-            .into_iter()
-            .map(|(at, after)| Change { at, before: self.cell(sheet, at), after })
-            .filter(|change| change.before != change.after)
-            .collect::<Vec<_>>();
+        let changes = self.validated_changes(sheet, cells)?;
         if changes.is_empty() {
             return Ok(());
         }
