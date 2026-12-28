@@ -9,6 +9,7 @@ mod panels;
 mod sidebar;
 mod status;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -19,7 +20,7 @@ use gpui::{
 };
 use table_editor_core::style::BorderKind;
 
-use crate::files::{FileJob, Storage, UnavailableStorage};
+use crate::files::{FileJob, SaveConsent, SaveQuestion};
 use crate::grid::batch::{MoveDir, PasteControl};
 use crate::grid::commands::search_commands;
 use crate::grid::m4::{FilterCondKind, SidePanel};
@@ -69,12 +70,25 @@ pub fn open(cx: &mut App) {
     .detach();
 }
 
+/// 利用者の答えを待っている保存。
+#[derive(Clone, Debug)]
+pub(crate) struct PendingSave {
+    pub doc_id: u64,
+    pub path: PathBuf,
+    pub question: SaveQuestion,
+    /// この保存で、すでに答えたこと。
+    pub consent: SaveConsent,
+}
+
 pub struct Root {
     pub(crate) settings: Settings,
     pub(crate) theme: Theme,
     pub(crate) workspace: WorkspaceState,
     pub(crate) grid: GridInteraction,
     pub(crate) grid_focus: FocusHandle,
+    /// 確認や設定の画面を出している間の入力先。裏の表に文字やキーが届かないようにする。
+    modal_focus: FocusHandle,
+    modal_shown: bool,
     pub(crate) cell_input: Entity<TextInput>,
     pub(crate) formula_input: Entity<TextInput>,
     pub(crate) rename_input: Entity<TextInput>,
@@ -86,7 +100,6 @@ pub struct Root {
     pub(crate) filter_val2_input: Entity<TextInput>,
     pub(crate) border_kind: BorderKind,
     pub(crate) renaming_sheet: Option<usize>,
-    pub(crate) storage: Arc<dyn Storage>,
     pub(crate) file_job: Option<FileJob>,
     pub(crate) paste_control: Option<Arc<PasteControl>>,
     pub(crate) summary_cancel: Option<Arc<AtomicBool>>,
@@ -94,20 +107,14 @@ pub struct Root {
     pub(crate) slider_held: bool,
     pub(crate) confirm_close: Option<CloseTarget>,
     pub(crate) close_plan: Option<ClosePlan>,
+    /// 保存する前に確かめていること。
+    pub(crate) confirm_save: Option<PendingSave>,
     pub(crate) force_close: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_storage(Arc::new(UnavailableStorage), window, cx)
-    }
-
-    pub fn with_storage(
-        storage: Arc<dyn Storage>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
         let settings = Settings::load();
         let theme = Theme::current(&settings, window.appearance());
         let grid_focus = cx.focus_handle();
@@ -139,6 +146,8 @@ impl Root {
             workspace: WorkspaceState::new(),
             grid: GridInteraction::default(),
             grid_focus,
+            modal_focus: cx.focus_handle(),
+            modal_shown: false,
             cell_input,
             formula_input,
             rename_input,
@@ -150,7 +159,6 @@ impl Root {
             filter_val2_input,
             border_kind: BorderKind::Thin,
             renaming_sheet: None,
-            storage,
             file_job: None,
             paste_control: None,
             summary_cancel: None,
@@ -158,6 +166,7 @@ impl Root {
             slider_held: false,
             confirm_close: None,
             close_plan: None,
+            confirm_save: None,
             force_close: false,
             _subscriptions: vec![
                 sub_cell,
@@ -170,6 +179,42 @@ impl Root {
                 sub_fv2,
             ],
         }
+    }
+
+    /// 答えるまで、ほかの操作を受け付けない画面を出しているか。
+    fn is_modal(&self) -> bool {
+        self.options_open
+            || self.confirm_close.is_some()
+            || self.confirm_save.is_some()
+            || self.workspace.merge_prompt.is_some()
+    }
+
+    /// 確認の画面を出したときと閉じたときに、入力先を移す。
+    fn update_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let modal = self.is_modal();
+        if modal == self.modal_shown {
+            return;
+        }
+        self.modal_shown = modal;
+        let focus = if modal {
+            self.modal_focus.clone()
+        } else if self.workspace.is_editing() {
+            self.cell_input.focus_handle(cx)
+        } else {
+            self.grid_focus.clone()
+        };
+        window.focus(&focus, cx);
+    }
+
+    /// Esc で、確認の画面を何もせずに閉じる。
+    fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
+        if self.confirm_save.is_some() {
+            self.cancel_save(cx);
+        }
+        self.confirm_close = None;
+        self.options_open = false;
+        self.workspace.merge_prompt = None;
+        cx.notify();
     }
 
     // ---- 入力と編集の同期（P11） ----
@@ -496,6 +541,13 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_modal() {
+            if event.keystroke.key == "escape" {
+                self.dismiss_modal(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.workspace.palette.open && !self.palette_input.read(cx).is_composing() {
             let m = event.keystroke.modifiers;
             if !m.control && !m.alt && !m.platform {
@@ -585,6 +637,7 @@ impl Render for Root {
         if !self.workspace.pending_commits.is_empty() {
             let _ = self.flush_pending_inputs(window, cx);
         }
+        self.update_modal_focus(window, cx);
         self.refresh_hidden_rows_if_needed(window, cx);
         self.refresh_summary_if_needed(window, cx);
         let theme = self.theme;
@@ -760,7 +813,8 @@ impl Render for Root {
 
         div()
             .id("root")
-            .key_context(WORKSPACE_CONTEXT)
+            // 確認の画面を出している間は、Ctrl+S などの割り当ても止める。
+            .key_context(if self.is_modal() { "Modal" } else { WORKSPACE_CONTEXT })
             .relative()
             .size_full()
             .bg(theme.base)
@@ -874,6 +928,7 @@ impl Render for Root {
                     .child(grid_container)
                     .child(self.status_bar(cx)),
             )
+            .child(div().track_focus(&self.modal_focus))
             .child(self.header(window, cx))
             .child(self.sidebar(cx))
             .children(self.render_side_panel(cx))
@@ -881,6 +936,7 @@ impl Render for Root {
             .children(self.merge_dialog(cx))
             .when(self.options_open && self.confirm_close.is_none(), |d| d.child(self.options(cx)))
             .when_some(self.confirm_close, |d, target| d.child(self.close_dialog(target, cx)))
+            .when_some(self.confirm_save.clone(), |d, save| d.child(self.save_dialog(save, cx)))
     }
 }
 

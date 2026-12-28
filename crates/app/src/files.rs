@@ -1,147 +1,81 @@
-//! ファイルの開閉の受け渡し。画面と入出力を切り離し、テストではメモリ上の保存先を使えるようにする。
+//! ファイルの保存の手順と、読み書きの進み具合・名前の決め方。画面の部品には依存しない。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use table_editor_core::address::MAX_COLUMNS;
-use table_editor_core::{Book, Cell, ColumnKind, Pos};
-use table_editor_io::{Error, Result, Watch};
+use table_editor_io::{Document, Error, Result, Watch};
 
-/// ファイルの読み書き。画面からはこの入口だけを使う。
-pub trait Storage: Send + Sync {
-    fn open(&self, path: &Path, watch: &Watch) -> Result<Book>;
-    fn save(&self, book: &Book, path: &Path, watch: &Watch) -> Result<()>;
+/// 保存する前に、利用者に確かめること。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveQuestion {
+    /// 保存すると失われるものがある。
+    Losses(Vec<String>),
+    /// 開いた後に、ほかのアプリが変更した。
+    ChangedOutside,
 }
 
-/// まだ使えない読み書き。利用者に正直に伝える。
-#[derive(Debug, Default)]
-pub struct UnavailableStorage;
+/// 利用者が、承知のうえで保存すると答えたこと。1回の保存にだけ使い、次の保存では改めて確かめる。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveConsent {
+    /// 失われてもよいと答えたもの。これ以外が失われるときは、もう一度確かめる。
+    pub losses: Vec<String>,
+    /// ほかのアプリの変更を上書きしてよい。
+    pub overwrite: bool,
+}
 
-impl Storage for UnavailableStorage {
-    fn open(&self, _path: &Path, _watch: &Watch) -> Result<Book> {
-        Err(Error::Unsupported("ファイルの読み込みはまだ使えません"))
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// 保存した。値は、保存した内容の `Book::revision()`。
+    Saved(u64),
+    /// 何も書いていない。先に確かめることがある。
+    Ask(SaveQuestion),
+}
+
+/// `path` に保存する。確かめることが残っていれば、書かずに返す。
+/// `sheet` は、CSV に書くシート。
+pub fn save(
+    file: &mut Document,
+    path: &Path,
+    sheet: usize,
+    consent: &SaveConsent,
+    watch: &Watch,
+) -> Result<SaveOutcome> {
+    let losses = file.losses(path)?;
+    if losses.iter().any(|lost| !consent.losses.contains(lost)) {
+        return Ok(SaveOutcome::Ask(SaveQuestion::Losses(losses)));
     }
-
-    fn save(&self, _book: &Book, _path: &Path, _watch: &Watch) -> Result<()> {
-        Err(Error::Unsupported("ファイルの保存はまだ使えません"))
-    }
-}
-
-#[derive(Clone, Debug)]
-struct SheetSnapshot {
-    name: String,
-    cells: Vec<(Pos, Cell)>,
-    kinds: Vec<(u32, ColumnKind)>,
-}
-
-#[derive(Clone, Debug)]
-struct BookSnapshot {
-    sheets: Vec<SheetSnapshot>,
-}
-
-impl BookSnapshot {
-    fn capture(book: &Book) -> Self {
-        let mut sheets = Vec::new();
-        for (index, name) in book.sheet_names().enumerate() {
-            let mut cells = Vec::new();
-            book.visit_rows(index, |row, used| {
-                for entry in used {
-                    if entry.cell != Cell::default() {
-                        cells.push((Pos::new(row, entry.column), entry.cell.clone()));
-                    }
-                }
-                true
-            });
-            let (_, max_col) = book.size(index);
-            let col_limit = max_col.max(cells.iter().map(|(p, _)| p.column).max().unwrap_or(0));
-            let mut kinds = Vec::new();
-            for column in 1..=col_limit.min(MAX_COLUMNS) {
-                let kind = book.column_kind(index, column);
-                if kind != ColumnKind::Auto {
-                    kinds.push((column, kind));
-                }
-            }
-            sheets.push(SheetSnapshot { name: name.to_owned(), cells, kinds });
-        }
-        Self { sheets }
-    }
-
-    fn restore(&self) -> Result<Book> {
-        let mut book = Book::new();
-        if self.sheets.is_empty() {
-            return Ok(book);
-        }
-        // 元の名前にぶつからない仮名を通してから並べ直す。
-        book.rename_sheet(0, "__restore_tmp_0__")?;
-        for (i, sheet) in self.sheets.iter().enumerate() {
-            if i > 0 {
-                book.add_sheet()?;
-            }
-            book.rename_sheet(i, &sheet.name)?;
-        }
-        for (i, sheet) in self.sheets.iter().enumerate() {
-            for &(column, kind) in &sheet.kinds {
-                book.set_column_kind(i, column, kind)?;
-            }
-            if !sheet.cells.is_empty() {
-                book.set_cells(i, "読み込み", sheet.cells.clone())?;
-            }
-        }
-        Ok(book)
+    let same = file.path().is_some_and(|current| same_file(current, path));
+    let done = if same {
+        file.save(sheet, consent.overwrite, watch)
+    } else {
+        file.save_as(path, sheet, watch)
+    };
+    match done {
+        Ok(()) => Ok(SaveOutcome::Saved(file.book.revision())),
+        Err(Error::ChangedOutside) => Ok(SaveOutcome::Ask(SaveQuestion::ChangedOutside)),
+        Err(error) => Err(error),
     }
 }
 
-/// テスト用のメモリ上の保存先。
-#[derive(Debug, Default)]
-pub struct MemoryStorage {
-    files: Mutex<BTreeMap<PathBuf, BookSnapshot>>,
+/// 同じファイルを指しているか。大文字と小文字、相対パスの違いは区別しない。
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-impl MemoryStorage {
-    pub fn new() -> Self {
-        Self::default()
+/// 種類を付けずに名前を入れたときは、xlsx にする。
+/// 選ぶ画面は付ける前の名前しか確かめていないので、同じ名前のファイルがあれば断る。
+pub fn with_default_extension(path: PathBuf) -> Result<PathBuf> {
+    if path.extension().is_some() {
+        return Ok(path);
     }
-
-    pub fn contains(&self, path: &Path) -> bool {
-        self.files.lock().is_ok_and(|files| files.contains_key(path))
+    let path = path.with_extension("xlsx");
+    if path.exists() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return Err(Error::Unwritable(format!(
+            "{name} は、すでにあります。上書きするときは、.xlsx まで入れてください"
+        )));
     }
-
-    pub fn len(&self) -> usize {
-        self.files.lock().map_or(0, |files| files.len())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-impl Storage for MemoryStorage {
-    fn open(&self, path: &Path, _watch: &Watch) -> Result<Book> {
-        let snapshot = {
-            let files = self
-                .files
-                .lock()
-                .map_err(|_| Error::Damaged("保存先の状態が壊れています".to_owned()))?;
-            files.get(path).cloned().ok_or_else(|| {
-                Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("{} が見つかりません", path.display()),
-                ))
-            })?
-        };
-        snapshot.restore()
-    }
-
-    fn save(&self, book: &Book, path: &Path, _watch: &Watch) -> Result<()> {
-        let snapshot = BookSnapshot::capture(book);
-        let mut files = self
-            .files
-            .lock()
-            .map_err(|_| Error::Damaged("保存先の状態が壊れています".to_owned()))?;
-        files.insert(path.to_path_buf(), snapshot);
-        Ok(())
-    }
+    Ok(path)
 }
 
 /// 裏で動いている読み書きの種類。
@@ -212,59 +146,98 @@ pub fn suggested_save_name(current: Option<&Path>, title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use table_editor_core::Pos;
+    use table_editor_core::style::StylePatch;
+    use table_editor_core::{Area, Value};
+    use table_editor_io::csv::CsvChoice;
+
     use super::*;
-    use table_editor_core::{Content, Value};
 
-    #[test]
-    fn unavailable_storage_reports_unsupported() {
-        let storage = UnavailableStorage;
-        let watch = Watch::default();
-        let path = Path::new("sample.xlsx");
-        assert!(matches!(storage.open(path, &watch), Err(Error::Unsupported(_))));
-        let book = Book::new();
-        assert!(matches!(storage.save(&book, path, &watch), Err(Error::Unsupported(_))));
-    }
+    /// テストごとに分けたフォルダ。終わったら消す。
+    struct Folder(PathBuf);
 
-    #[test]
-    fn memory_storage_round_trips_sheets_cells_and_formulas() {
-        let storage = MemoryStorage::new();
-        let watch = Watch::default();
-        let path = PathBuf::from("test/book.xlsx");
-
-        let mut book = Book::new();
-        book.rename_sheet(0, "売上").unwrap();
-        book.set_column_kind(0, 2, ColumnKind::Text).unwrap();
-        book.type_text(0, Pos::new(1, 1), "100").unwrap();
-        book.type_text(0, Pos::new(2, 1), "250").unwrap();
-        book.type_text(0, Pos::new(3, 1), "=SUM(A1:A2)").unwrap();
-        book.type_text(0, Pos::new(1, 2), "007").unwrap();
-        let second = book.add_sheet().unwrap();
-        book.rename_sheet(second, "集計").unwrap();
-        book.type_text(second, Pos::new(1, 1), "=売上!A3*2").unwrap();
-
-        storage.save(&book, &path, &watch).unwrap();
-        assert!(storage.contains(&path));
-        assert_eq!(storage.len(), 1);
-
-        let loaded = storage.open(&path, &watch).unwrap();
-        let names: Vec<_> = loaded.sheet_names().collect();
-        assert_eq!(names, vec!["売上", "集計"]);
-        assert_eq!(loaded.value(0, Pos::new(3, 1)), Value::Number(350.));
-        assert_eq!(loaded.cell(0, Pos::new(1, 2)).content, Content::Text("007".to_owned()));
-        assert_eq!(loaded.column_kind(0, 2), ColumnKind::Text);
-        assert_eq!(loaded.value(1, Pos::new(1, 1)), Value::Number(700.));
-    }
-
-    #[test]
-    fn memory_storage_missing_file_returns_not_found() {
-        let storage = MemoryStorage::new();
-        let watch = Watch::default();
-        match storage.open(Path::new("missing.xlsx"), &watch) {
-            Ok(_) => panic!("存在しないファイルが開けてしまった"),
-            Err(err) => {
-                assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
-            }
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("te-app-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
         }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open(path: &Path) -> Document {
+        Document::open(path, CsvChoice::default(), &Watch::default()).unwrap()
+    }
+
+    fn put(file: &mut Document, at: Pos, text: &str) {
+        file.book.type_text(0, at, text).unwrap();
+    }
+
+    #[test]
+    fn saves_and_reopens_xlsx_and_asks_when_changed_outside() {
+        let folder = Folder::new("outside");
+        let path = folder.0.join("売上.xlsx");
+        let watch = Watch::default();
+        let consent = SaveConsent::default();
+        let mut file = Document::new();
+        put(&mut file, Pos::new(1, 1), "100");
+        put(&mut file, Pos::new(2, 1), "=A1*2");
+        let saved = save(&mut file, &path, 0, &consent, &watch).unwrap();
+        assert_eq!(saved, SaveOutcome::Saved(file.book.revision()));
+        assert!(!file.is_changed());
+
+        // 別の場所で開いて変える。
+        let mut other = open(&path);
+        assert_eq!(other.book.value(0, Pos::new(2, 1)), Value::Number(200.));
+        put(&mut other, Pos::new(1, 1), "7");
+        save(&mut other, &path, 0, &consent, &watch).unwrap();
+
+        // 黙って上書きしない。
+        put(&mut file, Pos::new(1, 1), "9");
+        assert_eq!(
+            save(&mut file, &path, 0, &consent, &watch).unwrap(),
+            SaveOutcome::Ask(SaveQuestion::ChangedOutside)
+        );
+        assert_eq!(open(&path).book.value(0, Pos::new(2, 1)), Value::Number(14.));
+        let consent = SaveConsent { overwrite: true, ..consent };
+        assert!(matches!(
+            save(&mut file, &path, 0, &consent, &watch).unwrap(),
+            SaveOutcome::Saved(_)
+        ));
+        assert_eq!(open(&path).book.value(0, Pos::new(2, 1)), Value::Number(18.));
+    }
+
+    #[test]
+    fn asks_before_losing_formulas_or_formatting() {
+        let folder = Folder::new("losses");
+        let watch = Watch::default();
+        let mut file = Document::new();
+        put(&mut file, Pos::new(1, 1), "=1+2");
+        let csv = folder.0.join("a.csv");
+        let SaveOutcome::Ask(SaveQuestion::Losses(losses)) =
+            save(&mut file, &csv, 0, &SaveConsent::default(), &watch).unwrap()
+        else {
+            panic!("数式が失われることを知らせていない");
+        };
+        assert!(!csv.exists());
+        let consent = SaveConsent { losses, overwrite: false };
+        save(&mut file, &csv, 0, &consent, &watch).unwrap();
+        assert_eq!(open(&csv).book.value(0, Pos::new(1, 1)), Value::Number(3.));
+
+        let area = Area { first: Pos::new(1, 1), last: Pos::new(1, 1) };
+        let bold = StylePatch { bold: Some(true), ..StylePatch::default() };
+        file.book.apply_style(0, area, &bold).unwrap();
+        let xlsx = folder.0.join("a.xlsx");
+        assert_eq!(
+            save(&mut file, &xlsx, 0, &consent, &watch).unwrap(),
+            SaveOutcome::Ask(SaveQuestion::Losses(vec!["このアプリで付けた書式".to_owned()]))
+        );
+        assert!(!xlsx.exists());
     }
 
     #[test]
@@ -273,6 +246,12 @@ mod tests {
         assert_eq!(display_name(None, 2), "無題 2");
         assert_eq!(display_name(Some(Path::new("C:/work/sales.xlsx")), 1), "sales.xlsx");
         assert_eq!(suggested_save_name(None, "無題"), "無題.xlsx");
+        let folder = Folder::new("names");
+        let name = |name: &str| with_default_extension(folder.0.join(name));
+        assert_eq!(name("a").unwrap(), folder.0.join("a.xlsx"));
+        assert_eq!(name("a.csv").unwrap(), folder.0.join("a.csv"));
+        std::fs::write(folder.0.join("a.xlsx"), "").unwrap();
+        assert!(name("a").is_err());
         assert_eq!(
             suggested_save_name(Some(Path::new("C:/work/sales.csv")), "sales.csv"),
             "sales.csv"

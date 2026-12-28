@@ -165,16 +165,10 @@ impl Root {
             SummaryState::Computing => stats.push("集計中…".to_owned()),
             SummaryState::Ready(summary) => {
                 if let Some(sum) = summary.sum {
-                    stats.push(format!(
-                        "合計 {}",
-                        format::display(&Value::Number(sum), Some("#,##0.####"))
-                    ));
+                    stats.push(format!("合計 {}", summary_number(sum, "#,##0.####")));
                 }
                 if let Some(avg) = summary.average {
-                    stats.push(format!(
-                        "平均 {}",
-                        format::display(&Value::Number(avg), Some("#,##0.##"))
-                    ));
+                    stats.push(format!("平均 {}", summary_number(avg, "#,##0.##")));
                 }
                 stats.push(format!("個数 {}", summary.count));
             }
@@ -200,5 +194,22 @@ impl Root {
                     .text_color(theme.sub)
                     .children(stats.into_iter().map(|s| div().child(s))),
             )
+    }
+}
+
+/// 集計の数。割り切れるときに、小数点だけが残らないようにする。
+fn summary_number(number: f64, format: &str) -> String {
+    let text = format::display(&Value::Number(number), Some(format));
+    text.strip_suffix('.').map(str::to_owned).unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_numbers_have_no_trailing_point() {
+        assert_eq!(summary_number(1480., "#,##0.####"), "1,480");
+        assert_eq!(summary_number(2.5, "#,##0.####"), "2.5");
     }
 }

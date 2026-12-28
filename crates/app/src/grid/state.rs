@@ -1,11 +1,13 @@
 //! 表の画面の状態と操作。GPUI に依存せず、単体テスト・結合テストで直接検証できる。
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use table_editor_core::address::{Axis, MAX_COLUMNS, Pos};
 use table_editor_core::explain::{Explanation, explain};
-use table_editor_core::{Area, Book, Cell, Content, EditError};
+use table_editor_core::{Area, Book, Cell, Content, EditError, MoveError};
+use table_editor_io::Document as FileDocument;
 
+use crate::files::same_file;
 use crate::grid::batch::{
     MoveDir, SelectionSummary, collect_clear_cells_visible, ctrl_jump_visible,
     selection_summary_visible,
@@ -23,7 +25,7 @@ use crate::grid::m4::{
 use crate::grid::style_ui::{
     next_visible_row, selection_extended_for_merges, selection_for_cell, step_arrow_target,
 };
-use crate::grid::tsv::{InternalClipboard, copy_area_visible, plan_paste_visible};
+use crate::grid::tsv::{InternalClipboard, copy_area, copy_area_visible, plan_paste_visible};
 
 /// 閉じる確認の対象。ブックは並び替えに強い `doc_id` で指す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,18 +78,12 @@ impl ClosePlan {
             }
             self.pending_save_ids.remove(0);
         }
-        // 保存を待つ間にほかのブックが編集された場合も取りこぼさない。
-        if self.target == CloseTarget::Window {
-            for doc in &ws.docs {
-                if ws.is_doc_dirty_by_id(doc.id) {
-                    self.pending_save_ids.push(doc.id);
-                }
-            }
-            if let Some(&id) = self.pending_save_ids.first() {
-                return CloseAction::SaveBook(id);
-            }
+        // 保存を待つ間に編集された分も取りこぼさない。
+        self.pending_save_ids = Self::for_target(ws, self.target).pending_save_ids;
+        match self.pending_save_ids.first() {
+            Some(&id) => CloseAction::SaveBook(id),
+            None => CloseAction::Finish(self.target),
         }
-        CloseAction::Finish(self.target)
     }
 }
 
@@ -204,7 +200,7 @@ impl Default for WorkspaceState {
 
 impl WorkspaceState {
     pub fn new() -> Self {
-        let doc = Document::new(1, Book::new(), None, 1);
+        let doc = Document::new(1, FileDocument::new(), 1);
         Self {
             docs: vec![doc],
             active_doc: 0,
@@ -304,6 +300,11 @@ impl WorkspaceState {
         &self.hidden_cache.index
     }
 
+    /// `path` のファイルを開いているブック。
+    pub fn doc_index_by_path(&self, path: &Path) -> Option<usize> {
+        self.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| same_file(p, path)))
+    }
+
     /// 隠れた行を同期で更新する（小さい表・単体テスト・操作直前用）。
     pub fn ensure_hidden_rows_sync(&mut self) {
         let key = self.hidden_rows_key();
@@ -336,7 +337,7 @@ impl WorkspaceState {
         self.untitled_counter += 1;
         let id = self.next_id;
         self.next_id += 1;
-        let doc = Document::new(id, Book::new(), None, self.untitled_counter);
+        let doc = Document::new(id, FileDocument::new(), self.untitled_counter);
         self.docs.push(doc);
         self.active_doc = self.docs.len() - 1;
         self.hidden_cache.invalidate();
@@ -344,11 +345,10 @@ impl WorkspaceState {
         Ok(self.active_doc)
     }
 
-    pub fn open_book(&mut self, book: Book, path: Option<PathBuf>) -> Result<usize, EditError> {
+    pub fn open_book(&mut self, file: FileDocument) -> Result<usize, EditError> {
         self.commit_before_action()?;
-        if let Some(ref target) = path
-            && let Some(existing) = self.docs.iter().position(|d| d.path.as_ref() == Some(target))
-        {
+        let path = file.path();
+        if let Some(existing) = path.and_then(|path| self.doc_index_by_path(path)) {
             self.active_doc = existing;
             self.hidden_cache.invalidate();
             return Ok(existing);
@@ -360,20 +360,20 @@ impl WorkspaceState {
         {
             let id = self.next_id;
             self.next_id += 1;
-            self.docs[0] = Document::new(id, book, path, 1);
+            self.docs[0] = Document::new(id, file, 1);
             self.active_doc = 0;
             self.hidden_cache.invalidate();
             return Ok(0);
         }
         let id = self.next_id;
         self.next_id += 1;
-        let untitled = if path.is_none() {
+        let untitled = if file.path().is_none() {
             self.untitled_counter += 1;
             self.untitled_counter
         } else {
             0
         };
-        self.docs.push(Document::new(id, book, path, untitled));
+        self.docs.push(Document::new(id, file, untitled));
         self.active_doc = self.docs.len() - 1;
         self.hidden_cache.invalidate();
         Ok(self.active_doc)
@@ -405,7 +405,7 @@ impl WorkspaceState {
             self.untitled_counter += 1;
             let new_id = self.next_id;
             self.next_id += 1;
-            self.docs.push(Document::new(new_id, Book::new(), None, self.untitled_counter));
+            self.docs.push(Document::new(new_id, FileDocument::new(), self.untitled_counter));
             self.active_doc = 0;
         } else if self.active_doc >= self.docs.len() {
             self.active_doc = self.docs.len() - 1;
@@ -919,7 +919,41 @@ impl WorkspaceState {
         let doc_id = self.doc().id;
         let sheet = self.doc().active_sheet;
         let target = self.selection_area();
-        let internal = self.clipboard.clone();
+        let mut internal = self.clipboard.clone();
+        let mut notice = None;
+        let busy = || EditError::Engine("保存中のため変更できません".to_owned());
+        if let Some(cut) = internal.as_mut().filter(|c| c.is_cut && c.tsv == clipboard_text) {
+            let last_row = target.first.row.saturating_add(cut.rows.saturating_sub(1));
+            let filtered = !cut.source_rows.is_empty()
+                || hidden.range(target.first.row..=last_row).next().is_some();
+            if cut.source_doc_id != doc_id {
+                notice = Some("別のブックへは移動できないため、コピーとして貼り付けました");
+            } else {
+                // 行の挿入などで元のセルが変わっていたら、別の内容を動かしたり消したりしないようにコピーにする。
+                let (from, area) = (cut.source_sheet, cut.source_area);
+                let same = self
+                    .doc()
+                    .read_book(|b| {
+                        if cut.source_rows.is_empty() {
+                            return copy_area(b, doc_id, from, area, true).cells == cut.cells;
+                        }
+                        cut.cells.iter().all(|(row, column, cell)| {
+                            let at = Pos::new(cut.original_row(*row), area.first.column + column);
+                            b.cell(from, at) == *cell
+                        })
+                    })
+                    .ok_or_else(busy)?;
+                if !same {
+                    notice =
+                        Some("切り取った後に元のセルが変わったため、コピーとして貼り付けました");
+                    cut.is_cut = false;
+                } else if !filtered {
+                    return self.move_cells(from, area, sheet, target.first);
+                } else if from != sheet {
+                    notice = Some("隠れた行があるため、移動せずにコピーとして貼り付けました");
+                }
+            }
+        }
         let (mut writes, pasted_area) = self
             .doc()
             .read_book(|b| {
@@ -938,8 +972,6 @@ impl WorkspaceState {
         let cut_match = internal.as_ref().filter(|c| c.is_cut && c.tsv == clipboard_text);
         let same_sheet_cut =
             cut_match.filter(|c| c.source_doc_id == doc_id && c.source_sheet == sheet);
-        let cross_sheet_cut =
-            cut_match.is_some_and(|c| c.source_doc_id != doc_id || c.source_sheet != sheet);
 
         if let Some(cut) = same_sheet_cut {
             let written_positions: std::collections::BTreeSet<Pos> =
@@ -965,10 +997,32 @@ impl WorkspaceState {
         self.apply_cells_batch(sheet, "貼り付け", writes, pasted_area)?;
         if same_sheet_cut.is_some() {
             self.clipboard = None;
-        } else if cross_sheet_cut {
-            self.set_info("別のシートへの移動は、まだできません。コピーとして貼り付けました");
+        }
+        if let Some(notice) = notice {
+            self.set_info(notice);
         }
         Ok(pasted_area)
+    }
+
+    /// 切り取ったセルを移す。書式も移り、ほかの数式の参照も追いかける。
+    fn move_cells(
+        &mut self,
+        from: usize,
+        area: Area,
+        sheet: usize,
+        target: Pos,
+    ) -> Result<Area, EditError> {
+        let moved = self
+            .doc_mut()
+            .write_book(|b| b.move_cells(from, area, sheet, target))
+            .ok_or_else(|| EditError::Engine("保存中のため変更できません".to_owned()))?
+            .map_err(|error| match error {
+                MoveError::Edit(error) => error,
+                other => EditError::Engine(other.to_string()),
+            })?;
+        self.clipboard = None;
+        self.doc_mut().sheet_view_mut().selection = Selection::from_area(moved);
+        Ok(moved)
     }
 
     /// 裏または分割で準備した貼り付け結果を1回の操作として適用する。
@@ -1167,6 +1221,8 @@ impl WorkspaceState {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use table_editor_core::Value;
     use table_editor_core::address::MAX_ROWS;
@@ -1270,7 +1326,7 @@ mod tests {
 
         // 裏で保存中を再現（Mutex を占有）。
         let saved_rev = ws.doc().current_revision();
-        let shared = ws.doc().shared_book();
+        let shared = ws.doc().shared_file();
         let guard = shared.lock().unwrap();
         assert!(ws.doc().read_book(|_| ()).is_none());
         // キャッシュには直前の内容が残っている。
@@ -1298,7 +1354,7 @@ mod tests {
     #[test]
     fn deferred_input_during_background_work_keeps_typed_order() {
         let mut ws = WorkspaceState::new();
-        let shared = ws.doc().shared_book();
+        let shared = ws.doc().shared_file();
         let at = Pos::new(1, 1);
         let enter = |ws: &mut WorkspaceState, text: &str| {
             ws.select_cell(at, false);
@@ -1482,7 +1538,7 @@ mod tests {
         );
         assert_eq!(
             ws.notice.as_ref().map(|n| n.message.as_str()),
-            Some("別のシートへの移動は、まだできません。コピーとして貼り付けました")
+            Some("別のブックへは移動できないため、コピーとして貼り付けました")
         );
         assert!(ws.clipboard.is_some());
 
@@ -1495,24 +1551,112 @@ mod tests {
     }
 
     #[test]
-    fn cut_to_another_sheet_keeps_source_and_notifies() {
+    fn cut_to_another_sheet_moves_cells_and_references() {
         let mut ws = WorkspaceState::new();
-        ws.on_input_changed("50".into(), false, false);
-        ws.commit_edit().unwrap();
+        let set = |ws: &mut WorkspaceState, at: Pos, text: &str| {
+            ws.jump_to(0, at).unwrap();
+            ws.on_input_changed(text.into(), false, false);
+            ws.commit_edit().unwrap();
+        };
+        set(&mut ws, Pos::new(1, 1), "50");
+        set(&mut ws, Pos::new(1, 3), "=A1*2");
+        ws.jump_to(0, Pos::new(1, 1)).unwrap();
         let tsv = ws.copy(true).unwrap();
 
-        let s2 = ws.add_sheet().unwrap();
-        assert_eq!(s2, 1);
+        assert_eq!(ws.add_sheet().unwrap(), 1);
         ws.jump_to(1, Pos::new(2, 2)).unwrap();
         ws.paste_text(&tsv).unwrap();
 
-        // コピーとして貼られ、元のシートのセルもクリップボードも残る。
-        assert_eq!(ws.doc().read_book(|b| b.value(1, Pos::new(2, 2))).unwrap(), Value::Number(50.));
-        assert_eq!(ws.doc().read_book(|b| b.value(0, Pos::new(1, 1))).unwrap(), Value::Number(50.));
-        assert!(ws.clipboard.is_some());
-        assert_eq!(
-            ws.notice.as_ref().map(|n| n.message.as_str()),
-            Some("別のシートへの移動は、まだできません。コピーとして貼り付けました")
-        );
+        let value =
+            |ws: &WorkspaceState, sheet, at| ws.doc().read_book(|b| b.value(sheet, at)).unwrap();
+        assert_eq!(value(&ws, 1, Pos::new(2, 2)), Value::Number(50.));
+        assert_eq!(value(&ws, 0, Pos::new(1, 1)), Value::Empty);
+        // 元のセルを使っていた数式は、移った先を見る。
+        let formula = ws.doc().read_book(|b| b.formula(0, Pos::new(1, 3))).unwrap().unwrap();
+        assert_eq!(formula, "=Sheet2!B2*2");
+        assert_eq!(value(&ws, 0, Pos::new(1, 3)), Value::Number(100.));
+        assert!(ws.clipboard.is_none() && ws.notice.is_none());
+
+        // 1回で戻る。
+        ws.undo().unwrap();
+        assert_eq!(value(&ws, 1, Pos::new(2, 2)), Value::Empty);
+        assert_eq!(value(&ws, 0, Pos::new(1, 1)), Value::Number(50.));
+    }
+
+    #[test]
+    fn cut_does_not_erase_cells_that_changed_after_cutting() {
+        let mut ws = WorkspaceState::new();
+        let set = |ws: &mut WorkspaceState, row: u32, text: &str| {
+            ws.jump_to(0, Pos::new(row, 1)).unwrap();
+            ws.on_input_changed(text.into(), false, false);
+            ws.commit_edit().unwrap();
+        };
+        set(&mut ws, 1, "上");
+        set(&mut ws, 2, "切り取る");
+        ws.jump_to(0, Pos::new(2, 1)).unwrap();
+        let tsv = ws.copy(true).unwrap();
+        // 上に1行入ると、切り取った場所には別の行が来る。
+        ws.jump_to(0, Pos::new(1, 1)).unwrap();
+        ws.insert_lines(Axis::Rows).unwrap();
+        ws.jump_to(0, Pos::new(1, 3)).unwrap();
+        ws.paste_text(&tsv).unwrap();
+
+        let value =
+            |row, column| ws.doc().read_book(|b| b.value(0, Pos::new(row, column))).unwrap();
+        assert_eq!(value(1, 3), Value::Text("切り取る".into()));
+        assert_eq!(value(2, 1), Value::Text("上".into()));
+        assert_eq!(value(3, 1), Value::Text("切り取る".into()));
+        assert!(ws.notice.is_some());
+    }
+
+    #[test]
+    fn filtered_cut_does_not_erase_rows_that_moved_after_cutting() {
+        for insert in [false, true] {
+            let mut ws = WorkspaceState::new();
+            for (row, text) in [(1, "見出し"), (2, "残す"), (3, "隠す"), (4, "残す"), (5, "下")]
+            {
+                ws.jump_to(0, Pos::new(row, 1)).unwrap();
+                ws.on_input_changed(text.into(), false, false);
+                ws.commit_edit().unwrap();
+            }
+            // 3行目を隠したときの切り取り。
+            let area = Area { first: Pos::new(2, 1), last: Pos::new(4, 1) };
+            let id = ws.doc().id;
+            let hidden = std::collections::BTreeSet::from([3]);
+            let clip =
+                ws.doc().read_book(|b| copy_area_visible(b, id, 0, area, true, &hidden)).unwrap();
+            assert_eq!(clip.source_rows, [2, 4]);
+            let tsv = clip.tsv.clone();
+            ws.clipboard = Some(clip);
+            if insert {
+                ws.jump_to(0, Pos::new(1, 1)).unwrap();
+                ws.insert_lines(Axis::Rows).unwrap();
+            }
+            ws.jump_to(0, Pos::new(1, 3)).unwrap();
+            ws.paste_text(&tsv).unwrap();
+            let left = ws
+                .doc()
+                .read_book(|b| {
+                    (1..=6).filter(|&r| b.value(0, Pos::new(r, 1)) != Value::Empty).count()
+                })
+                .unwrap();
+            // 変わっていなければ2つ移り、行がずれていたら何も消さない。
+            assert_eq!(left, if insert { 5 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn closing_one_book_saves_again_when_edited_during_the_save() {
+        let mut ws = WorkspaceState::new();
+        let id = ws.doc().id;
+        ws.on_input_changed("1".into(), false, false);
+        ws.commit_edit().unwrap();
+        let mut plan = ClosePlan::for_target(&ws, CloseTarget::Book(id));
+        assert_eq!(plan.next_action(&ws), CloseAction::SaveBook(id));
+        ws.doc_mut().mark_saved(Some(PathBuf::from("a.xlsx")), 1);
+        ws.on_input_changed("2".into(), false, false);
+        ws.commit_edit().unwrap();
+        plan.on_saved(id);
+        assert_eq!(plan.next_action(&ws), CloseAction::SaveBook(id));
     }
 }

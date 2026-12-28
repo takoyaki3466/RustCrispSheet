@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
 use table_editor_core::style::CellStyle;
 use table_editor_core::{Area, Book, Content, Frozen, Value, format};
+use table_editor_io::Document as FileDocument;
 
 use crate::files;
 use crate::grid::geometry::{ScrollState, SheetSizes};
@@ -400,7 +401,7 @@ pub struct SheetView {
 /// 開いている1つのブック。履歴は `Book` の中にブックごとに独立して持つ（P5）。
 pub struct Document {
     pub id: u64,
-    book: Arc<Mutex<Book>>,
+    file: Arc<Mutex<FileDocument>>,
     pub path: Option<PathBuf>,
     pub title: String,
     pub active_sheet: usize,
@@ -408,28 +409,31 @@ pub struct Document {
     /// 最後に確認した `Book::revision()`。ロック中でも版を参照できるように持つ。
     pub revision: u64,
     /// 保存した時点の `Book::revision()`。現在の版と異なれば「変更あり」。
-    saved_revision: u64,
+    /// 控えから戻したものは、保存するまで `None`。
+    saved_revision: Option<u64>,
 }
 
 impl Document {
-    pub fn new(id: u64, book: Book, path: Option<PathBuf>, untitled_number: usize) -> Self {
-        let count = book.sheet_names().count().max(1);
+    pub fn new(id: u64, file: FileDocument, untitled_number: usize) -> Self {
+        let count = file.book.sheet_names().count().max(1);
+        let path = file.path().map(PathBuf::from);
         let title = files::display_name(path.as_deref(), untitled_number);
-        let rev = book.revision();
+        let rev = file.book.revision();
         Self {
             id,
-            book: Arc::new(Mutex::new(book)),
+            saved_revision: (!file.is_changed()).then_some(rev),
+            file: Arc::new(Mutex::new(file)),
             path,
             title,
             active_sheet: 0,
             sheets: vec![SheetView::default(); count],
             revision: rev,
-            saved_revision: rev,
         }
     }
 
-    pub fn shared_book(&self) -> Arc<Mutex<Book>> {
-        self.book.clone()
+    /// 裏の読み書きと計算に渡す。使っている間は、ほかの読み書きができない。
+    pub fn shared_file(&self) -> Arc<Mutex<FileDocument>> {
+        self.file.clone()
     }
 
     /// 現在の `Book::revision()`。保存中（ロック中）は直前の版を返す。
@@ -439,7 +443,7 @@ impl Document {
 
     /// 変更があるか。保存した時点の `Book::revision()` と今の版を比べる。
     pub fn is_dirty(&self) -> bool {
-        self.current_revision() != self.saved_revision
+        self.saved_revision != Some(self.current_revision())
     }
 
     /// 現在の版を保存済みとして記録する。
@@ -460,7 +464,7 @@ impl Document {
             self.title = files::display_name(Some(&path), untitled_number);
             self.path = Some(path);
         }
-        self.saved_revision = saved_revision;
+        self.saved_revision = Some(saved_revision);
         self.sync_revision();
     }
 
@@ -472,13 +476,13 @@ impl Document {
     }
 
     pub fn read_book<R>(&self, f: impl FnOnce(&Book) -> R) -> Option<R> {
-        self.book.try_lock().ok().map(|guard| f(&guard))
+        self.file.try_lock().ok().map(|guard| f(&guard.book))
     }
 
     pub fn write_book<R>(&mut self, f: impl FnOnce(&mut Book) -> R) -> Option<R> {
-        let mut guard = self.book.try_lock().ok()?;
-        let out = f(&mut guard);
-        let rev = guard.revision();
+        let mut guard = self.file.try_lock().ok()?;
+        let out = f(&mut guard.book);
+        let rev = guard.book.revision();
         drop(guard);
         self.revision = rev;
         Some(out)

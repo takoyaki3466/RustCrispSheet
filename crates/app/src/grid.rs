@@ -616,7 +616,7 @@ pub fn render_grid_canvas(
     let doc = ws.doc();
     let doc_id = doc.id;
     let sheet = doc.active_sheet;
-    let shared_book = doc.shared_book();
+    let shared_file = doc.shared_file();
     let view = doc.sheet_view().clone();
     let hidden = ws.hidden_index().clone();
     let frozen = ws.current_frozen();
@@ -662,11 +662,11 @@ pub fn render_grid_canvas(
             bounds
         },
         move |bounds, _, window, cx| {
-            let guard = shared_book.try_lock().ok();
+            let guard = shared_file.try_lock().ok();
             let mut cache = cache_cell.borrow_mut();
             let ctx = PaintContext {
                 doc_id,
-                book: guard.as_deref(),
+                book: guard.as_deref().map(|file| &file.book),
                 sheet,
                 selection: view.selection,
                 scroll: view.scroll,

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use table_editor::files::{MemoryStorage, Storage, UnavailableStorage};
+use table_editor::files::{self, SaveConsent, SaveOutcome};
 use table_editor::grid::batch::{MoveDir, PasteBuilder, PasteControl};
 use table_editor::grid::fill::autofill_target;
 use table_editor::grid::state::{
@@ -14,7 +14,8 @@ use table_editor::grid::state::{
 use table_editor::grid::tsv::{encode_tsv, parse_tsv};
 use table_editor_core::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
 use table_editor_core::{Area, ErrorKind, Value};
-use table_editor_io::{Error as IoError, Watch};
+use table_editor_io::csv::CsvChoice;
+use table_editor_io::{Document as FileDocument, Watch};
 
 #[test]
 fn japanese_ime_flow_keeps_first_char_and_ignores_composing_keys() {
@@ -166,7 +167,7 @@ fn rows_columns_sheets_error_explanation_and_summary() {
 }
 
 #[test]
-fn storage_and_large_paste_builder_work_without_cloning_book() {
+fn large_paste_saves_to_xlsx_and_reopens() {
     let mut ws = WorkspaceState::new();
     let mut tsv = String::new();
     for r in 1..=3_000 {
@@ -200,14 +201,26 @@ fn storage_and_large_paste_builder_work_without_cloning_book() {
     );
 
     let watch = Watch::default();
-    let path = PathBuf::from("memo.xlsx");
-    let unavail = UnavailableStorage;
-    assert!(matches!(unavail.open(&path, &watch), Err(IoError::Unsupported(_))));
+    let folder = std::env::temp_dir().join(format!("te-workflow-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("memo.xlsx");
+    let shared = ws.doc().shared_file();
+    let saved = files::save(&mut shared.lock().unwrap(), &path, 0, &SaveConsent::default(), &watch)
+        .unwrap();
+    let SaveOutcome::Saved(revision) = saved else { panic!("失うものはないはず") };
+    ws.doc_mut().mark_saved_revision(revision, Some(path.clone()), 1);
+    assert!(!ws.doc().is_dirty());
 
-    let mem = MemoryStorage::new();
-    ws.doc().read_book(|b| mem.save(b, &path, &watch)).unwrap().unwrap();
-    let reopened = mem.open(&path, &watch).unwrap();
-    assert_eq!(reopened.value(0, Pos::new(3_000, 2)), Value::Number(6_000.));
+    let mut other = WorkspaceState::new();
+    other.open_book(FileDocument::open(&path, CsvChoice::default(), &watch).unwrap()).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(other.docs.len(), 1);
+    assert_eq!(other.doc().title, "memo.xlsx");
+    assert!(!other.doc().is_dirty());
+    assert_eq!(
+        other.doc().read_book(|b| b.value(0, Pos::new(3_000, 2))).unwrap(),
+        Value::Number(6_000.)
+    );
 }
 
 #[test]

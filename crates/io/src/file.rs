@@ -9,7 +9,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use table_editor_core::{Book, Content};
+use table_editor_core::{Book, Content, SheetExtras};
 
 use crate::csv::{self, CsvChoice, CsvStyle};
 use crate::error::{Error, Result, Watch};
@@ -175,11 +175,13 @@ impl Document {
     /// `path` に保存すると失われるもの。空なら、すべて残る。
     pub fn losses(&self, path: &Path) -> Result<Vec<String>> {
         let kind = Kind::of(path)?;
+        let sheets = self.book.sheet_names().count();
         if !kind.is_text() {
-            return self.template.as_ref().map_or(Ok(Vec::new()), Template::losses);
+            let mut lost = self.template.as_ref().map_or(Ok(Vec::new()), Template::losses)?;
+            lost.extend(self.unwritten());
+            return Ok(lost);
         }
         let mut lost = Vec::new();
-        let sheets = self.book.sheet_names().count();
         if sheets > 1 {
             lost.push(format!("選んでいるシート以外の{}枚のシート", sheets - 1));
         }
@@ -188,10 +190,30 @@ impl Document {
         }) {
             lost.push("数式（結果の値だけが残ります）".to_owned());
         }
-        if self.template.is_some() {
+        if self.template.is_some() || self.unwritten().next().is_some() {
             lost.push("書式・グラフ・条件付き書式など、値以外のすべて".to_owned());
         }
         Ok(lost)
+    }
+
+    /// このアプリで加えた内容のうち、まだ xlsx に書き出せないもの。
+    fn unwritten(&self) -> impl Iterator<Item = String> {
+        let book = &self.book;
+        let any = |test: fn(&SheetExtras) -> bool| {
+            (0..book.sheet_names().count()).any(|sheet| test(book.extras(sheet)))
+        };
+        [
+            (any(|e| !e.style().is_empty()), "このアプリで付けた書式"),
+            (any(|e| !e.merges().is_empty()), "このアプリで結合したセル"),
+            (any(|e| e.filter().is_some()), "このアプリで付けたフィルター"),
+            (any(|e| !e.frozen().is_empty()), "このアプリで固定した枠"),
+            (any(|e| !e.conditions().is_empty()), "このアプリで付けた条件付き書式"),
+            (any(|e| !e.validations().entries().is_empty()), "このアプリで付けた入力規則"),
+            (!book.charts().is_empty(), "このアプリで作ったグラフ"),
+        ]
+        .into_iter()
+        .filter(|(lost, _)| *lost)
+        .map(|(_, name)| name.to_owned())
     }
 
     /// 開いたファイルに上書きする。ほかで変更されていれば、書かずに知らせる。

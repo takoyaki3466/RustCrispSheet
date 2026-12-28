@@ -7,14 +7,17 @@ use std::time::Duration;
 
 use gpui::{ClipboardItem, Context, PathPromptOptions, Window};
 
-use crate::files::{self, FileJob, JobKind};
+use table_editor_io::csv::CsvChoice;
+use table_editor_io::{Document as FileDocument, Error};
+
+use crate::files::{self, FileJob, JobKind, SaveConsent, SaveOutcome, SaveQuestion};
 use crate::grid::batch::{
     LARGE_PASTE_CELLS, PasteBuilder, PasteControl, SYNC_SUMMARY_CELLS,
     selection_summary_cancelable_visible, snapshot_column_kinds, summary_rect_cells,
 };
 use crate::grid::m4::SYNC_FILTER_ROWS;
 use crate::grid::state::{CloseAction, ClosePlan, CloseTarget};
-use crate::views::Root;
+use crate::views::{PendingSave, Root};
 
 impl Root {
     /// 窓を閉じる前。未確定の入力を先に確定し、変更のあるブックがあれば確認を出す。
@@ -143,26 +146,38 @@ impl Root {
             cx.notify();
             return;
         }
+        if let Some(index) = self.workspace.doc_index_by_path(&path) {
+            let _ = self.workspace.switch_book(index);
+            self.sync_inputs(window, cx);
+            window.focus(&self.grid_focus, cx);
+            cx.notify();
+            return;
+        }
         let job = FileJob::new(JobKind::Open, path.clone());
         let watch = job.watch.clone();
-        let storage = self.storage.clone();
         self.file_job = Some(job);
         self.workspace.clear_notice();
         cx.notify();
 
-        let task = cx.background_executor().spawn(async move { storage.open(&path, &watch) });
+        let task = cx
+            .background_executor()
+            .spawn(async move { FileDocument::open(&path, CsvChoice::default(), &watch) });
         self.poll_progress(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |root, window, cx| {
-                let path = root.file_job.take().map(|j| j.path);
+                root.file_job = None;
                 match result {
-                    Ok(book) => {
-                        if let Err(err) = root.workspace.open_book(book, path) {
+                    Ok(file) => {
+                        let notes = file.notes.join("\n");
+                        if let Err(err) = root.workspace.open_book(file) {
                             root.workspace.set_error(err.to_string());
                         } else {
                             root.sync_inputs(window, cx);
                             window.focus(&root.grid_focus, cx);
+                            if !notes.is_empty() {
+                                root.workspace.set_info(notes);
+                            }
                         }
                     }
                     Err(err) => root.workspace.set_error(err.to_string()),
@@ -197,7 +212,7 @@ impl Root {
         };
         let current_path = self.workspace.docs[doc_index].path.clone();
         if !save_as && let Some(path) = current_path {
-            self.save_to_path(doc_id, path, window, cx);
+            self.save_to_path(doc_id, path, SaveConsent::default(), window, cx);
             return;
         }
         let title = self.workspace.docs[doc_index].title.clone();
@@ -207,7 +222,16 @@ impl Root {
         cx.spawn_in(window, async move |this, cx| {
             let picked = receiver.await.ok().and_then(Result::ok).flatten();
             let _ = this.update_in(cx, |root, window, cx| match picked {
-                Some(path) => root.save_to_path(doc_id, path, window, cx),
+                Some(path) => match files::with_default_extension(path) {
+                    Ok(path) => {
+                        root.save_to_path(doc_id, path, SaveConsent::default(), window, cx);
+                    }
+                    Err(err) => {
+                        root.close_plan = None;
+                        root.workspace.set_error(err.to_string());
+                        cx.notify();
+                    }
+                },
                 // 保存先選択をキャンセルしたら、閉じる処理も中止する。
                 None => {
                     root.close_plan = None;
@@ -218,10 +242,34 @@ impl Root {
         .detach();
     }
 
+    /// 確認画面で「このまま保存」「上書き」を選んだ。
+    pub(crate) fn accept_save(
+        &mut self,
+        save: PendingSave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_save = None;
+        let mut consent = save.consent;
+        match save.question {
+            SaveQuestion::Losses(losses) => consent.losses = losses,
+            SaveQuestion::ChangedOutside => consent.overwrite = true,
+        }
+        self.save_to_path(save.doc_id, save.path, consent, window, cx);
+    }
+
+    /// 確認画面で保存をやめた。閉じる途中なら、閉じるのもやめる。
+    pub(crate) fn cancel_save(&mut self, cx: &mut Context<Self>) {
+        self.confirm_save = None;
+        self.close_plan = None;
+        cx.notify();
+    }
+
     fn save_to_path(
         &mut self,
         doc_id: u64,
         path: PathBuf,
+        consent: SaveConsent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -229,23 +277,30 @@ impl Root {
             self.close_plan = None;
             return;
         };
-        let shared = self.workspace.docs[doc_index].shared_book();
+        if self.workspace.doc_index_by_path(&path).is_some_and(|other| other != doc_index) {
+            self.close_plan = None;
+            self.workspace.set_error(
+                "そのファイルは、別のブックとして開いています。ほかの名前で保存してください",
+            );
+            cx.notify();
+            return;
+        }
+        let doc = &self.workspace.docs[doc_index];
+        let shared = doc.shared_file();
+        let sheet = doc.active_sheet;
+        let given = consent.clone();
         let job = FileJob::new(JobKind::Save, path.clone());
         let watch = job.watch.clone();
-        let storage = self.storage.clone();
         self.file_job = Some(job);
         self.workspace.clear_notice();
         cx.notify();
 
         let save_path = path.clone();
         let task = cx.background_executor().spawn(async move {
-            let guard = shared.lock().map_err(|_| {
-                table_editor_io::Error::Damaged("ブックの状態が壊れています".to_owned())
-            })?;
-            // 保存を始めた時点の版を控え、保存完了時にこの版と比べて変更の有無を決める。
-            let saved_revision = guard.revision();
-            storage.save(&guard, &save_path, &watch)?;
-            Ok::<u64, table_editor_io::Error>(saved_revision)
+            let mut file = shared
+                .lock()
+                .map_err(|_| Error::Damaged("ブックの状態が壊れています".to_owned()))?;
+            files::save(&mut file, &save_path, sheet, &consent, &watch)
         });
         self.poll_progress(window, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -253,7 +308,13 @@ impl Root {
             let _ = this.update_in(cx, |root, window, cx| {
                 root.file_job = None;
                 match result {
-                    Ok(saved_revision) => {
+                    Ok(SaveOutcome::Ask(question)) => {
+                        let _ = root.flush_pending_inputs(window, cx);
+                        root.options_open = false;
+                        root.confirm_save =
+                            Some(PendingSave { doc_id, path, question, consent: given });
+                    }
+                    Ok(SaveOutcome::Saved(saved_revision)) => {
                         if let Some(pos) = root.workspace.doc_index_by_id(doc_id) {
                             root.workspace.docs[pos].mark_saved_revision(
                                 saved_revision,
@@ -416,11 +477,11 @@ impl Root {
             return;
         }
 
-        let shared = doc.shared_book();
+        let shared = doc.shared_file();
         let key = self.workspace.begin_async_hidden_rows();
         let task = cx.background_executor().spawn(async move {
             let guard = shared.lock().ok()?;
-            Some(guard.hidden_rows(key.sheet))
+            Some(guard.book.hidden_rows(key.sheet))
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Some(hidden) = task.await {
@@ -461,14 +522,14 @@ impl Root {
         }
 
         // 大きい範囲（または保存中）は前の集計値を消して裏で全件計算する。
-        let shared = doc.shared_book();
+        let shared = doc.shared_file();
         let hidden = self.workspace.hidden_index().arc();
         let key = self.workspace.begin_async_summary();
         let cancel = Arc::new(AtomicBool::new(false));
         self.summary_cancel = Some(cancel.clone());
         let task = cx.background_executor().spawn(async move {
             let guard = shared.lock().ok()?;
-            selection_summary_cancelable_visible(&guard, key.sheet, key.area, &hidden, &cancel)
+            selection_summary_cancelable_visible(&guard.book, key.sheet, key.area, &hidden, &cancel)
         });
         cx.spawn_in(window, async move |this, cx| {
             // 取りやめた計算でも、保留した入力があれば描き直して反映する。

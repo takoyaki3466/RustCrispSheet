@@ -2,9 +2,10 @@
 
 use gpui::{AnyElement, ClickEvent, Context, div, prelude::*, px};
 
+use crate::files::SaveQuestion;
 use crate::grid::state::CloseTarget;
 use crate::settings::ThemeMode;
-use crate::views::{Root, centered, line, sheet};
+use crate::views::{PendingSave, Root, centered, line, sheet};
 use crate::widgets::{button, segment, segments, slider};
 
 impl Root {
@@ -66,6 +67,65 @@ impl Root {
                 .gap(px(8.))
                 .child(theme_row)
                 .child(glass_row),
+        )
+    }
+
+    /// 保存する前の確認。失われるものを挙げ、別の名前で保存する道を残す（F9・P3）。
+    pub(crate) fn save_dialog(&self, save: PendingSave, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let close = cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_save(cx));
+        let (title, lines, accept) = match &save.question {
+            SaveQuestion::Losses(losses) => (
+                "一部の内容は保存されません",
+                std::iter::once("保存したファイルには、次の内容が残りません。".to_owned())
+                    .chain(losses.iter().map(|lost| format!("・{lost}")))
+                    .collect::<Vec<_>>(),
+                "このまま保存",
+            ),
+            SaveQuestion::ChangedOutside => (
+                "ファイルが変更されています",
+                vec![
+                    "開いた後に、ほかのアプリがこのファイルを変更しました。".to_owned(),
+                    "上書きすると、その変更は失われます。".to_owned(),
+                ],
+                "上書き",
+            ),
+        };
+        let doc_id = save.doc_id;
+        centered(
+            "confirm-save",
+            sheet("confirm-save-card", title, &theme, close)
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .text_color(theme.sub)
+                        .children(lines.into_iter().map(|line| div().child(line))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            button("save-cancel", "キャンセル", false, &theme)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_save(cx))),
+                        )
+                        .child(button("save-accept", accept, false, &theme).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.accept_save(save.clone(), window, cx);
+                            },
+                        )))
+                        .child(button("save-other", "別の名前で保存", true, &theme).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.confirm_save = None;
+                                this.start_save_doc(doc_id, true, window, cx);
+                                cx.notify();
+                            }),
+                        )),
+                ),
         )
     }
 
