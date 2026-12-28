@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="品目" displayName="品目" ref="A1:D6" totalsRowShown="0"><autoFilter ref="A1:D6"/>
+<tableColumns count="4"><tableColumn id="1" name="品名"/><tableColumn id="2" name="数"/><tableColumn id="3" name="単価"/><tableColumn id="4" name="金額"><calculatedColumnFormula>B2*C2</calculatedColumnFormula></tableColumn></tableColumns>
+<tableStyleInfo name="TableStyleMedium2" showRowStripes="1"/></table>

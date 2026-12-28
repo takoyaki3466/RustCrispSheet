@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::address::{Axis, Pos};
 use crate::book::Cell;
 use crate::input::ColumnKind;
+use crate::layout::Structure;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Change {
@@ -79,6 +80,29 @@ pub(crate) enum Edit {
     },
 }
 
+impl Edit {
+    /// 行・列・シートの構造を変えるなら、その内容。
+    pub fn structure(&self) -> Option<Structure> {
+        Some(match self {
+            Edit::Cells { .. } | Edit::Kind { .. } => return None,
+            Edit::Insert { sheet, axis, at, count, .. } => {
+                Structure::Insert { sheet: *sheet, axis: *axis, at: *at, count: *count }
+            }
+            Edit::Delete { sheet, axis, at, count, .. } => {
+                Structure::Delete { sheet: *sheet, axis: *axis, at: *at, count: *count }
+            }
+            Edit::AddSheet { index, name } => {
+                Structure::AddSheet { index: *index, name: name.clone() }
+            }
+            Edit::DeleteSheet { index, .. } => Structure::DeleteSheet { index: *index },
+            Edit::RenameSheet { index, after, .. } => {
+                Structure::RenameSheet { index: *index, name: after.clone() }
+            }
+            Edit::MoveSheet { from, to } => Structure::MoveSheet { from: *from, to: *to },
+        })
+    }
+}
+
 /// 利用者の1回の操作。
 #[derive(Clone, Debug)]
 pub(crate) struct Step {
@@ -101,6 +125,10 @@ impl History {
         if self.done.len() > LIMIT {
             self.done.remove(0);
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.done.is_empty() && self.undone.is_empty()
     }
 
     pub fn take_undo(&mut self) -> Option<Step> {

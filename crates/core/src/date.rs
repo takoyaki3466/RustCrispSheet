@@ -45,6 +45,57 @@ pub fn serial(year: i64, month: i64, day: i64) -> Option<i64> {
     Some(if serial < 61 { serial - 1 } else { serial })
 }
 
+/// 「2026-12-28」「2026-12-28T09:30:00」「09:30:00」の形を、通し番号にする。
+pub fn parse_iso(text: &str) -> Option<f64> {
+    let text = text.trim_end_matches('Z');
+    let (day, clock) = match text.split_once('T') {
+        Some((day, clock)) => (Some(day), Some(clock)),
+        None if text.contains(':') => (None, Some(text)),
+        None => (Some(text), None),
+    };
+    let day = match day {
+        Some(day) => {
+            let mut parts = day.splitn(3, '-').map(|part| part.parse::<i64>().ok());
+            serial(parts.next()??, parts.next()??, parts.next()??)? as f64
+        }
+        None => 0.,
+    };
+    let clock = match clock {
+        Some(clock) => {
+            let mut parts = clock.splitn(3, ':').map(|part| part.parse::<f64>().ok());
+            let (hour, minute) = (parts.next()??, parts.next()??);
+            let second = parts.next().unwrap_or(Some(0.))?;
+            (hour * 3600. + minute * 60. + second) / 86_400.
+        }
+        None => 0.,
+    };
+    Some(day + clock)
+}
+
+/// 通し番号を、年・月・日にする。Excel にだけある 1900-02-29 も返す。
+pub(crate) fn from_serial(serial: i64) -> (i64, i64, i64) {
+    match serial {
+        0 => (1900, 1, 0),
+        60 => (1900, 2, 29),
+        1..60 => civil(serial + 1 + ORIGIN),
+        _ => civil(serial + ORIGIN),
+    }
+}
+
+/// 通し番号の日の、元号・その頭文字・元号での年。
+pub(crate) fn era(serial: i64) -> Option<(&'static str, char, i64)> {
+    let start = |name| match name {
+        "令和" => (2019, 5, 1),
+        "平成" => (1989, 1, 8),
+        "昭和" => (1926, 12, 25),
+        "大正" => (1912, 7, 30),
+        _ => (1868, 1, 25),
+    };
+    let day = from_serial(serial);
+    let (name, letter, before) = ERAS.iter().find(|(name, ..)| day >= start(*name))?;
+    Some((name, *letter, day.0 - before))
+}
+
 pub fn this_year() -> i64 {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -171,6 +222,14 @@ mod tests {
         assert_eq!(day("令和元年5月1日"), serial(2019, 5, 1).map(|n| n as f64));
         assert_eq!(day("2026/12/28 12:00"), Some(46384.5));
         assert_eq!(day("6:00"), Some(0.25));
+    }
+
+    #[test]
+    fn iso_dates() {
+        assert_eq!(parse_iso("2026-12-28"), serial(2026, 12, 28).map(|day| day as f64));
+        assert_eq!(parse_iso("1900-01-01T12:00:00Z"), Some(1.5));
+        assert_eq!(parse_iso("06:00"), Some(0.25));
+        assert_eq!((parse_iso("x"), parse_iso("2026-13-01")), (None, None));
     }
 
     #[test]

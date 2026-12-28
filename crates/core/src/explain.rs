@@ -169,7 +169,7 @@ fn causes(book: &Book, place: Place, kind: ErrorKind) -> Vec<String> {
     found
 }
 
-fn walk(node: &ASTNode, visit: &mut impl FnMut(&ASTNode)) {
+pub(crate) fn walk(node: &ASTNode, visit: &mut impl FnMut(&ASTNode)) {
     visit(node);
     match &node.node_type {
         ASTNodeType::UnaryOp { expr, .. } => walk(expr, visit),

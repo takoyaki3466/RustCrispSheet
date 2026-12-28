@@ -1,2 +1,4 @@
 * text=auto
 vendor/** -text
+# テスト用の部品は、書いたとおりの改行で比べる
+crates/io/tests/common/parts/* text eol=lf

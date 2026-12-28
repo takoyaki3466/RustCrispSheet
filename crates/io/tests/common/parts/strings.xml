@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="10" uniqueCount="10">
+<si><t>品名</t></si><si><t>数</t></si><si><t>単価</t></si><si><t>金額</t></si>
+<si><t>りんご</t></si><si><t>みかん</t></si><si><t>秘密の品</t></si><si><t xml:space="preserve"> 007 </t></si>
+<si><r><rPr><b/><sz val="11"/><rFont val="Yu Gothic"/></rPr><t>太い</t></r><r><t>細い</t></r><rPh sb="0" eb="1"><t>フト</t></rPh></si>
+<si><t>率</t></si>
+</sst>

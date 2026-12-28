@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetData>
+<row r="1"><c r="A1"><f>SUM(品目[金額])</f><v>3595</v></c><c r="B1"><f>売上!D3*Rate</f><v>45.5</v></c></row>
+<row r="2"><c r="A2"><f>_xlfn.XLOOKUP("みかん",売上!A2:A6,売上!B2:B6)</f><v>10</v></c><c r="B2"><f>[1]外!$A$1*2</f><v>84</v></c></row>
+<row r="3"><c r="A3" t="e"><f>1/0</f><v>#DIV/0!</v></c><c r="B3" t="str"><f>売上!A2&amp;"と"&amp;売上!A3</f><v>りんごとみかん</v></c></row>
+<row r="4"><c r="A4"><f t="array" ref="A4">SUM(売上!B2:B6*売上!C2:C6)</f><v>3595</v></c></row>
+</sheetData>
+</worksheet>

@@ -69,6 +69,31 @@ pub fn interpret(text: &str, kind: ColumnKind) -> Input {
     number.map_or_else(as_text, |(value, format)| Input::Number { value, format })
 }
 
+/// CSV の1つの欄を読む。書き出すと元の文字に戻るものだけを、数値と真偽の値にする。
+/// 数式も文字のまま残す（開いただけで計算されたり、保存で消えたりしないように）。
+pub fn exact(text: &str) -> Input {
+    let bytes = text.as_bytes();
+    let plain = || Input::Text(text.to_owned());
+    match bytes {
+        [] => return Input::Empty,
+        b"TRUE" => return Input::Bool(true),
+        b"FALSE" => return Input::Bool(false),
+        _ => {}
+    }
+    if bytes.len() > 20 || !(bytes[0].is_ascii_digit() || bytes[0] == b'-') {
+        return plain();
+    }
+    if !bytes.iter().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b',' | b'%')) {
+        return plain();
+    }
+    // いちばん多い、0で始まらない短い整数を先に片づける。
+    if bytes.len() <= 15 && bytes[0] != b'0' && bytes.iter().all(u8::is_ascii_digit) {
+        let whole = bytes.iter().fold(0u64, |sum, b| sum * 10 + u64::from(b - b'0'));
+        return Input::Number { value: whole as f64, format: None };
+    }
+    auto_number(text).map_or_else(plain, |(value, format)| Input::Number { value, format })
+}
+
 /// 全角の数字と記号を半角にする。日本語入力のまま打った数値を読むため。
 fn half_width(text: &str) -> String {
     text.chars()
@@ -275,6 +300,74 @@ mod tests {
         ] {
             assert_eq!(interpret(typed, ColumnKind::Auto), number(value, format), "{typed}");
         }
+    }
+
+    #[test]
+    fn exact_text_comes_back() {
+        use crate::format::display;
+        use crate::value::Value;
+        let mut texts: Vec<String> = [
+            "",
+            "0",
+            "-0",
+            "007",
+            "12",
+            "-12.50",
+            "1,234",
+            "1,234.50",
+            "12,34",
+            "50%",
+            "0.5%",
+            "0.10%",
+            "1-2",
+            "=A1",
+            "'x",
+            " 12",
+            "12 ",
+            "１２",
+            "TRUE",
+            "true",
+            "1e5",
+            "+5",
+            ".5",
+            "5.",
+            "999999999999999",
+            "9999999999999999",
+            "0.000000000000001",
+            "0.00",
+            "-0.00",
+            "1,234%",
+            "100,000,000.000",
+            "-",
+            "%",
+            ",",
+            "0.1000",
+            "-1,000",
+            "0.07%",
+            "1.1%",
+            "0.0000000000000000001",
+            "123456789.12345678",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for number in 0..5000u32 {
+            let value = f64::from(number) * 0.37;
+            texts.push(value.to_string());
+            texts.push(format!("{value:.1}%"));
+            texts.push(format!("-{value:.3}"));
+        }
+        for text in &texts {
+            let (value, format) = match exact(text) {
+                Input::Empty => (Value::Empty, None),
+                Input::Text(text) => (Value::Text(text), None),
+                Input::Bool(on) => (Value::Bool(on), None),
+                Input::Number { value, format } => (Value::Number(value), format),
+                Input::Formula(_) => panic!("{text}"),
+            };
+            assert_eq!(display(&value, format.as_deref()), *text);
+        }
+        assert_eq!(exact("12.5"), number(12.5, None));
+        assert_eq!(exact("1,234"), number(1234., Some("#,##0")));
     }
 
     #[test]

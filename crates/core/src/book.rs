@@ -2,16 +2,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 use formualizer::eval::engine::EditorError;
 use formualizer::workbook::traits::CellData;
 use formualizer::{ASTNode, ExcelError, ReferenceType, Workbook, WorkbookConfig};
 
-use crate::address::{Axis, MAX_COLUMNS, Pos};
+use crate::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
+use crate::arguments;
 use crate::history::{Change, Edit, Formula, History, SavedSheet, Step};
 use crate::input::{ColumnKind, Input, interpret};
-use crate::value::{Content, Value};
+use crate::layout::{Layout, Structure};
+use crate::load::Name;
+use crate::refs::{is_word, word_end};
+use crate::value::{Content, Kept, Value};
 
 /// セルの中身と、表示形式。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -76,21 +81,24 @@ impl From<formualizer::workbook::IoError> for EditError {
     }
 }
 
-type Result<T> = std::result::Result<T, EditError>;
+pub(crate) type Result<T> = std::result::Result<T, EditError>;
 
-struct Sheet {
-    name: String,
+pub(crate) struct Sheet {
+    pub name: String,
     /// 数式のあるセル。
-    formulas: BTreeSet<Pos>,
-    formats: BTreeMap<Pos, Arc<str>>,
-    kinds: BTreeMap<u32, ColumnKind>,
+    pub formulas: BTreeSet<Pos>,
+    /// 計算できないため、読み込んだときの結果のまま残している数式。
+    pub kept: BTreeMap<Pos, Arc<Kept>>,
+    pub formats: BTreeMap<Pos, Arc<str>>,
+    pub kinds: BTreeMap<u32, ColumnKind>,
 }
 
 impl Sheet {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),
             formulas: BTreeSet::new(),
+            kept: BTreeMap::new(),
             formats: BTreeMap::new(),
             kinds: BTreeMap::new(),
         }
@@ -98,9 +106,24 @@ impl Sheet {
 }
 
 pub struct Book {
-    engine: Workbook,
-    sheets: Vec<Sheet>,
+    pub(crate) engine: Workbook,
+    pub(crate) sheets: Vec<Sheet>,
     history: History,
+    /// 読み込んだときのシートの名前。
+    pub(crate) first_names: Vec<String>,
+    /// 読み込んだ後に構造を変えた操作。元に戻せば、ここからも消える。
+    journal: Vec<Structure>,
+    pub(crate) names: Vec<Name>,
+    revision: u64,
+}
+
+/// 使っているセル。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Used {
+    pub column: u32,
+    pub cell: Cell,
+    /// 数式の結果。数式の結果が広がっただけのセルにもある。
+    pub result: Option<Value>,
 }
 
 impl Default for Book {
@@ -112,24 +135,43 @@ impl Default for Book {
 impl Book {
     /// 空のシートを1枚持つブック。
     pub fn new() -> Self {
-        let mut book = Self {
-            engine: Workbook::new_with_config(WorkbookConfig::ephemeral()),
-            sheets: Vec::new(),
-            history: History::default(),
-        };
+        Self::with_sheets(["Sheet1".to_owned()]).expect("空のブックには、必ずシートを足せる")
+    }
+
+    pub(crate) fn with_sheets(names: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut engine = Workbook::new_with_config(WorkbookConfig::ephemeral());
+        let first_names: Vec<String> = names.into_iter().collect();
         // エンジンは、初めから「Sheet1」を持つことがある。
-        let name = "Sheet1";
-        if !book.engine.has_sheet(name) {
-            book.engine.add_sheet(name).expect("空のブックには、必ずシートを足せる");
+        for name in &first_names {
+            if !engine.has_sheet(name) {
+                engine.add_sheet(name)?;
+            }
         }
-        book.sheets.push(Sheet::new(name));
-        book
+        for name in engine.sheet_names() {
+            if !first_names.contains(&name) {
+                engine.delete_sheet(&name)?;
+            }
+        }
+        Ok(Self {
+            engine,
+            sheets: first_names.iter().map(|name| Sheet::new(name)).collect(),
+            history: History::default(),
+            first_names,
+            journal: Vec::new(),
+            names: Vec::new(),
+            revision: 0,
+        })
     }
 
     // ---- 読む ----
 
     pub fn sheet_names(&self) -> impl Iterator<Item = &str> {
         self.sheets.iter().map(|sheet| sheet.name.as_str())
+    }
+
+    /// 読み込んだとき（新しいブックなら、作ったとき）のシートの名前。
+    pub fn first_names(&self) -> &[String] {
+        &self.first_names
     }
 
     pub fn sheet_index(&self, name: &str) -> Option<usize> {
@@ -147,7 +189,9 @@ impl Book {
     /// セルに入っているもの。数式の結果が広がっただけのセルは空と見なす。
     pub fn cell(&self, sheet: usize, at: Pos) -> Cell {
         let Some(data) = self.sheets.get(sheet) else { return Cell::default() };
-        let content = if data.formulas.contains(&at) {
+        let content = if let Some(kept) = data.kept.get(&at) {
+            Content::Kept(kept.clone())
+        } else if data.formulas.contains(&at) {
             self.formula_text(sheet, at).map_or(Content::Empty, Content::Formula)
         } else if self.engine.engine().cell_has_spill_projection(&data.name, at.row, at.column) {
             Content::Empty
@@ -166,6 +210,165 @@ impl Book {
             .filter_map(move |at| Some((*at, self.formula_text(sheet, *at)?)))
     }
 
+    /// セルに見せる数式。計算できずに残しているものも含む。
+    pub fn formula(&self, sheet: usize, at: Pos) -> Option<String> {
+        match self.sheets.get(sheet)?.kept.get(&at) {
+            Some(kept) => Some(self.kept_text(kept)),
+            None => self.formula_text(sheet, at),
+        }
+    }
+
+    /// 計算できないため、読み込んだときの結果のまま残している数式。
+    pub fn kept(&self, sheet: usize) -> impl Iterator<Item = (Pos, &Kept)> {
+        self.sheets
+            .get(sheet)
+            .into_iter()
+            .flat_map(|data| data.kept.iter().map(|(at, kept)| (*at, kept.as_ref())))
+    }
+
+    /// 読み込んだ後に、行・列・シートがどう動いたか。
+    pub fn layout(&self) -> Layout {
+        self.layout_since(0)
+    }
+
+    fn layout_since(&self, since: usize) -> Layout {
+        let since = since.min(self.journal.len());
+        let mut layout = Layout::new(self.first_names.iter().cloned());
+        self.journal[..since].iter().for_each(|change| layout.apply(change));
+        if since > 0 {
+            layout = layout.rebased();
+        }
+        self.journal[since..].iter().for_each(|change| layout.apply(change));
+        layout
+    }
+
+    fn kept_text(&self, kept: &Kept) -> String {
+        if self.journal.len() <= kept.since {
+            return kept.text.clone();
+        }
+        self.layout_since(kept.since).formula(&kept.text, Some(kept.home))
+    }
+
+    /// 使っているセルを、上の行から順に渡す。`visit` が `false` を返したら、やめる。
+    pub fn visit_rows(&self, sheet: usize, mut visit: impl FnMut(u32, &[Used]) -> bool) {
+        self.scan(sheet, 1..MAX_ROWS + 1, 1..MAX_COLUMNS + 1, &mut visit);
+    }
+
+    /// 広い表に少しだけ値があるときも速いように、中身のある区画だけを調べる。
+    fn scan(
+        &self,
+        sheet: usize,
+        rows: Range<u32>,
+        columns: Range<u32>,
+        visit: &mut dyn FnMut(u32, &[Used]) -> bool,
+    ) {
+        let Some(data) = self.sheets.get(sheet) else { return };
+        let Some(store) = self.engine.engine().sheet_store().sheet(&data.name) else { return };
+        // 数式（計算できないものも）と表示形式のあるセルは、区画に値がなくても調べる。
+        let mut marked: Vec<Pos> = data
+            .formats
+            .range(Pos::new(rows.start, 0)..Pos::new(rows.end, 0))
+            .map(|(at, _)| *at)
+            .chain(data.formulas.range(Pos::new(rows.start, 0)..Pos::new(rows.end, 0)).copied())
+            .chain(
+                data.kept.range(Pos::new(rows.start, 0)..Pos::new(rows.end, 0)).map(|(at, _)| *at),
+            )
+            .filter(|at| columns.contains(&at.column))
+            .collect();
+        marked.sort_unstable();
+        marked.dedup();
+        let mut marked = marked.into_iter().peekable();
+        let may_spill = !data.formulas.is_empty();
+        let read = |at: Pos, marked: bool| -> Option<Used> {
+            if !marked {
+                let value = store.get_cell_value(at.row as usize - 1, at.column as usize - 1);
+                let value = Value::from(value);
+                if value == Value::Empty {
+                    return None;
+                }
+                if !may_spill && data.kept.is_empty() {
+                    return Some(Used {
+                        column: at.column,
+                        cell: Content::from(value).into(),
+                        result: None,
+                    });
+                }
+            }
+            let cell = self.cell(sheet, at);
+            let result = match &cell.content {
+                Content::Formula(_) | Content::Kept(_) => Some(self.value(sheet, at)),
+                Content::Empty => Some(self.value(sheet, at)).filter(|v| *v != Value::Empty),
+                _ => None,
+            };
+            (cell != Cell::default() || result.is_some()).then_some(Used {
+                column: at.column,
+                cell,
+                result,
+            })
+        };
+        let mut found = Vec::new();
+        // `row` より上に残っている印のあるセルを渡す。
+        let mut flush = |marked: &mut std::iter::Peekable<std::vec::IntoIter<Pos>>,
+                         row: u32,
+                         visit: &mut dyn FnMut(u32, &[Used]) -> bool| {
+            while let Some(first) = marked.next_if(|at| at.row < row) {
+                found.clear();
+                found.extend(read(first, true));
+                while let Some(next) = marked.next_if(|at| at.row == first.row) {
+                    found.extend(read(next, true));
+                }
+                if !found.is_empty() && !visit(first.row, &found) {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut used = Vec::new();
+        for (index, start) in store.chunk_starts.iter().enumerate() {
+            let end = store.chunk_starts.get(index + 1).map_or(store.nrows, |end| *end as u32);
+            let band = (*start as u32 + 1).max(rows.start)..(end + 1).min(rows.end);
+            if band.is_empty() {
+                continue;
+            }
+            let active: Vec<u32> = (columns.start..columns.end.min(store.columns.len() as u32 + 1))
+                .filter(|column| {
+                    store.columns[*column as usize - 1].chunk(index).is_some_and(|chunk| {
+                        chunk.numbers.is_some()
+                            || chunk.text.is_some()
+                            || chunk.booleans.is_some()
+                            || chunk.errors.is_some()
+                            || !chunk.overlay.is_empty()
+                            || !chunk.computed_overlay.is_empty()
+                    })
+                })
+                .collect();
+            if active.is_empty() {
+                continue;
+            }
+            for row in band {
+                if !flush(&mut marked, row, visit) {
+                    return;
+                }
+                used.clear();
+                for column in &active {
+                    let at = Pos::new(row, *column);
+                    while let Some(before) = marked.next_if(|m| *m < at) {
+                        used.extend(read(before, true));
+                    }
+                    let is_marked = marked.next_if_eq(&at).is_some();
+                    used.extend(read(at, is_marked));
+                }
+                while let Some(after) = marked.next_if(|m| m.row == row) {
+                    used.extend(read(after, true));
+                }
+                if !used.is_empty() && !visit(row, &used) {
+                    return;
+                }
+            }
+        }
+        flush(&mut marked, rows.end, visit);
+    }
+
     /// 使っている範囲の大きさ（行数、列数）。
     pub fn size(&self, sheet: usize) -> (u32, u32) {
         self.sheets
@@ -180,6 +383,29 @@ impl Book {
             .and_then(|sheet| sheet.kinds.get(&column))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// 作った後、または読み込んだ後に、一度も変えていない。
+    pub fn is_untouched(&self) -> bool {
+        self.history.is_empty()
+    }
+
+    /// 変えるたびに増える番号。保存した後に変わったかを調べるのに使う。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// 控えから戻すときに、列の型を入れ直す。履歴には残さない。
+    pub fn restore_column_kind(&mut self, sheet: usize, column: u32, kind: ColumnKind) {
+        self.put_kind(sheet, column, kind);
+    }
+
+    /// 型を選んである列。
+    pub fn column_kinds(&self, sheet: usize) -> impl Iterator<Item = (u32, ColumnKind)> {
+        self.sheets
+            .get(sheet)
+            .into_iter()
+            .flat_map(|data| data.kinds.iter().map(|(column, kind)| (*column, *kind)))
     }
 
     pub fn undo_label(&self) -> Option<&'static str> {
@@ -233,6 +459,9 @@ impl Book {
             if let Content::Formula(text) = &cell.content {
                 let tree = check_formula(text)?;
                 self.check_references(&tree)?;
+                if let Some(message) = arguments::refused(&tree) {
+                    return Err(EditError::Formula { message, position: None });
+                }
             }
         }
         // 同じセルが2度あれば、後のものを使う。
@@ -383,8 +612,13 @@ impl Book {
     /// 直前の操作を取り消し、その名前を返す。
     pub fn undo(&mut self) -> Result<Option<&'static str>> {
         let Some(step) = self.history.take_undo() else { return Ok(None) };
+        self.revision += 1;
+        let structures = step.edits.iter().filter(|edit| edit.structure().is_some()).count();
+        let undone = self.journal.split_off(self.journal.len() - structures);
         let done = step.edits.iter().rev().try_for_each(|edit| self.revert(edit));
+        let done = done.and_then(|()| if structures > 0 { self.sync_names() } else { Ok(()) });
         if let Err(error) = done {
+            self.journal.extend(undone);
             // 失敗しても、操作の記録は失わない。
             self.history.put_done(step);
             return Err(error);
@@ -397,11 +631,13 @@ impl Book {
 
     pub fn redo(&mut self) -> Result<Option<&'static str>> {
         let Some(step) = self.history.take_redo() else { return Ok(None) };
+        self.revision += 1;
         let done = step.edits.iter().try_for_each(|edit| self.apply(edit));
         if let Err(error) = done {
             self.history.put_undone(step);
             return Err(error);
         }
+        self.journal.extend(step.edits.iter().filter_map(Edit::structure));
         let label = step.label;
         self.history.put_done(step);
         self.recalculate()?;
@@ -415,7 +651,7 @@ impl Book {
     }
 
     /// エンジンが受け取れない参照を、書き込む前に断る。
-    fn check_references(&self, tree: &ASTNode) -> Result<()> {
+    pub(crate) fn check_references(&self, tree: &ASTNode) -> Result<()> {
         let refuse = |message: String| Err(EditError::Formula { message, position: None });
         for reference in tree.get_dependencies() {
             let names = match reference {
@@ -450,6 +686,7 @@ impl Book {
     }
 
     fn perform(&mut self, label: &'static str, edit: Edit) -> Result<()> {
+        self.revision += 1;
         if let Err(error) = self.apply(&edit) {
             // 途中まで書いたセルを、元の中身に戻す。
             if matches!(edit, Edit::Cells { .. }) {
@@ -458,6 +695,7 @@ impl Book {
             }
             return Err(error);
         }
+        self.journal.extend(edit.structure());
         self.history.push(Step { label, edits: vec![edit] });
         self.recalculate()
     }
@@ -479,7 +717,7 @@ impl Book {
         self.history.put_done(step);
     }
 
-    fn recalculate(&mut self) -> Result<()> {
+    pub(crate) fn recalculate(&mut self) -> Result<()> {
         self.engine.evaluate_all()?;
         Ok(())
     }
@@ -494,29 +732,21 @@ impl Book {
 
     /// 指定した行（または列）にある、空でないセル。
     fn cells_in_lines(&self, sheet: usize, axis: Axis, at: u32, count: u32) -> Vec<(Pos, Cell)> {
-        let (rows, columns) = self.size(sheet);
         let end = at.saturating_add(count);
         let (rows, columns) = match axis {
-            Axis::Rows => (at..end.min(rows + 1), 1..columns + 1),
-            Axis::Columns => (1..rows + 1, at..end.min(columns + 1)),
+            Axis::Rows => (at..end.min(MAX_ROWS + 1), 1..MAX_COLUMNS + 1),
+            Axis::Columns => (1..MAX_ROWS + 1, at..end.min(MAX_COLUMNS + 1)),
         };
-        let mut found: BTreeMap<Pos, Cell> = rows
-            .flat_map(|row| columns.clone().map(move |column| Pos { row, column }))
-            .map(|pos| (pos, self.cell(sheet, pos)))
-            .filter(|(_, cell)| *cell != Cell::default())
-            .collect();
-        // 表示形式だけのセルは、使っている範囲の外にもありうる。
-        if let Some(data) = self.sheets.get(sheet) {
-            for (pos, format) in &data.formats {
-                if (at..end).contains(&axis.of(*pos)) {
-                    found.entry(*pos).or_default().format = Some(format.clone());
-                }
-            }
-        }
-        found.into_iter().collect()
+        let mut found = Vec::new();
+        self.scan(sheet, rows, columns, &mut |row, cells| {
+            let cells = cells.iter().filter(|used| used.cell != Cell::default());
+            found.extend(cells.map(|used| (Pos::new(row, used.column), used.cell.clone())));
+            true
+        });
+        found
     }
 
-    fn write<'a>(
+    pub(crate) fn write<'a>(
         &mut self,
         sheet: usize,
         cells: impl Iterator<Item = (Pos, &'a Cell)>,
@@ -554,6 +784,10 @@ impl Book {
             match cell.content {
                 Content::Formula(_) => data.formulas.insert(at),
                 _ => data.formulas.remove(&at),
+            };
+            match &cell.content {
+                Content::Kept(kept) => data.kept.insert(at, kept.clone()),
+                _ => data.kept.remove(&at),
             };
         }
         Ok(())
@@ -598,7 +832,8 @@ impl Book {
 
     fn insert_lines(&mut self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
         let data = self.sheets.get_mut(sheet).ok_or(EditError::NoSuchSheet)?;
-        let last = data.formats.keys().chain(&data.formulas).map(|pos| axis.of(*pos)).max();
+        let marked = data.formats.keys().chain(&data.formulas).chain(data.kept.keys());
+        let last = marked.map(|pos| axis.of(*pos)).max();
         if last.is_some_and(|last| last >= at && last.saturating_add(count) > axis.limit()) {
             return Err(EditError::OutOfRange);
         }
@@ -616,6 +851,8 @@ impl Book {
         data.formulas = std::mem::take(&mut data.formulas).into_iter().map(moved).collect();
         data.formats =
             std::mem::take(&mut data.formats).into_iter().map(|(p, f)| (moved(p), f)).collect();
+        data.kept =
+            std::mem::take(&mut data.kept).into_iter().map(|(p, k)| (moved(p), k)).collect();
         if axis == Axis::Columns {
             data.kinds = std::mem::take(&mut data.kinds)
                 .into_iter()
@@ -650,6 +887,10 @@ impl Book {
         data.formats = std::mem::take(&mut data.formats)
             .into_iter()
             .filter_map(|(pos, format)| Some((moved(pos)?, format)))
+            .collect();
+        data.kept = std::mem::take(&mut data.kept)
+            .into_iter()
+            .filter_map(|(pos, kept)| Some((moved(pos)?, kept)))
             .collect();
         if axis == Axis::Columns {
             data.kinds = std::mem::take(&mut data.kinds)
@@ -764,12 +1005,12 @@ impl Book {
 }
 
 /// シートの名前は、大文字と小文字を区別しない。
-fn same_name(a: &str, b: &str) -> bool {
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
 /// Excel で開けなくなる名前を断る。
-fn check_sheet_name(name: &str) -> Result<()> {
+pub(crate) fn check_sheet_name(name: &str) -> Result<()> {
     let reason = if name.is_empty() {
         "シートの名前を入れてください"
     } else if name.encode_utf16().count() > 31 {
@@ -784,7 +1025,7 @@ fn check_sheet_name(name: &str) -> Result<()> {
     Err(EditError::SheetName(reason))
 }
 
-fn check_formula(text: &str) -> Result<ASTNode> {
+pub(crate) fn check_formula(text: &str) -> Result<ASTNode> {
     let error = match formualizer::parse::parser::parse(text) {
         Ok(tree) => return Ok(tree),
         Err(error) => error,
@@ -809,8 +1050,14 @@ fn check_formula(text: &str) -> Result<ASTNode> {
     Err(EditError::Formula { message, position })
 }
 
+/// エンジンが返すのと同じ書き方にそろえる。読めない数式は `None`。
+pub fn canonical(text: &str) -> Option<String> {
+    let tree = formualizer::parse::parser::parse(text).ok()?;
+    Some(tidy(&formualizer::parse::canonical_formula(&tree)))
+}
+
 /// 数式が、それを入れるセル自身を参照していれば、その構文木を返す。
-fn refers_to_itself(text: &str, sheet: &str, at: Pos) -> Option<ASTNode> {
+pub(crate) fn refers_to_itself(text: &str, sheet: &str, at: Pos) -> Option<ASTNode> {
     let tree = formualizer::parse::parser::parse(text).ok()?;
     let here = |name: &Option<String>| name.as_ref().is_none_or(|name| same_name(name, sheet));
     let found = tree.get_dependencies().into_iter().any(|reference| match reference {
@@ -867,16 +1114,29 @@ fn lost_sheets(text: &str) -> String {
 
 /// エンジンが演算子の前後に入れる空白を除き、Excel と同じ書き方にする。
 /// 範囲の重なりを表す空白は、演算子に隣り合わないので残る。
-fn tidy(text: &str) -> String {
+pub(crate) fn tidy(text: &str) -> String {
     let outside: BTreeSet<usize> = outside_quotes(text).map(|(index, _)| index).collect();
     let is_operator = |c: Option<char>| c.is_some_and(|c| "+-*/^&=<>,".contains(c));
     let mut result = String::with_capacity(text.len());
-    let mut chars = text.char_indices().peekable();
-    while let Some((index, c)) = chars.next() {
-        let next = chars.peek().map(|(_, next)| *next);
-        let extra = c == ' '
-            && outside.contains(&index)
-            && (is_operator(result.chars().last()) || is_operator(next));
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let quoted = !outside.contains(&at);
+        if !quoted && is_word(c) {
+            let word = &text[at..at + word_end(&text[at..])];
+            at += word.len();
+            // エンジンは真偽の値を小文字で返す。
+            match word {
+                "true" | "false" if !text[at..].starts_with('!') => {
+                    result.push_str(&word.to_ascii_uppercase());
+                }
+                _ => result.push_str(word),
+            }
+            continue;
+        }
+        at += c.len_utf8();
+        let next = text[at..].chars().next();
+        let extra =
+            c == ' ' && !quoted && (is_operator(result.chars().last()) || is_operator(next));
         if !extra {
             result.push(c);
         }

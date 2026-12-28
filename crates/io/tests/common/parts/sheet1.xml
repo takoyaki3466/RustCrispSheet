@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheetPr><tabColor rgb="FF00AA00"/></sheetPr><dimension ref="A1:G6"/>
+<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="B3" sqref="B3"/></sheetView></sheetViews>
+<sheetFormatPr defaultRowHeight="18"/>
+<cols><col min="1" max="1" width="20" customWidth="1"/><col min="3" max="4" width="12" style="2" customWidth="1"/></cols>
+<sheetData>
+<row r="1" spans="1:7" ht="24" customHeight="1"><c r="A1" s="1" t="s"><v>0</v></c><c r="B1" s="1" t="s"><v>1</v></c><c r="C1" s="1" t="s"><v>2</v></c><c r="D1" s="1" t="s"><v>3</v></c><c r="F1" t="s"><v>8</v></c><c r="G1" t="s"><v>9</v></c></row>
+<row r="2"><c r="A2" t="s"><v>4</v></c><c r="B2"><v>3</v></c><c r="C2" s="2"><v>120</v></c><c r="D2" s="2"><f t="shared" ref="D2:D6" si="0">B2*C2</f><v>360</v></c><c r="F2" s="3"><v>45000</v></c><c r="G2"><v>0.1</v></c></row>
+<row r="3"><c r="A3" t="s"><v>5</v></c><c r="B3"><v>10</v></c><c r="C3" s="2"><v>45.5</v></c><c r="D3" s="2"><f t="shared" si="0"/><v>455.0</v></c><c r="F3" t="b"><v>1</v></c><c r="G3" t="e"><v>#N/A</v></c></row>
+<row r="4"><c r="A4" t="s"><v>6</v></c><c r="B4"><v>2</v></c><c r="C4" s="2"><v>980</v></c><c r="D4" s="2"><f t="shared" si="0"/><v>1960</v></c><c r="F4" s="1"/><c r="G4" t="s"><v>7</v></c></row>
+<row r="5"><c r="A5" t="s"><v>4</v></c><c r="B5"><v>7</v></c><c r="C5" s="2"><v>110</v></c><c r="D5" s="2"><f t="shared" si="0"/><v>770</v></c></row>
+<row r="6"><c r="A6" t="s"><v>5</v></c><c r="B6"><v>1</v></c><c r="C6" s="2"><v>50</v></c><c r="D6" s="2"><f t="shared" si="0"/><v>50</v></c></row>
+</sheetData>
+<mergeCells count="1"><mergeCell ref="F6:G6"/></mergeCells>
+<conditionalFormatting sqref="D2:D6"><cfRule type="expression" dxfId="0" priority="1"><formula>$D2&gt;500</formula></cfRule></conditionalFormatting>
+<dataValidations count="1"><dataValidation type="whole" operator="greaterThan" allowBlank="1" sqref="B2:B6"><formula1>0</formula1></dataValidation></dataValidations>
+<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>
+<rowBreaks count="1" manualBreakCount="1"><brk id="4" max="16383" man="1"/></rowBreaks>
+<drawing r:id="rId1"/>
+<tableParts count="1"><tablePart r:id="rId2"/></tableParts>
+<extLst><ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:sparklineGroup><x14:sparklines><x14:sparkline><xm:f>売上!D2:D6</xm:f><xm:sqref>E2</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>
+</worksheet>

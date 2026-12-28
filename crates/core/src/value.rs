@@ -1,6 +1,7 @@
 //! セルの値と中身。
 
 use std::fmt;
+use std::sync::Arc;
 
 use formualizer::common::{ExcelErrorKind, LiteralValue};
 
@@ -29,6 +30,22 @@ pub enum Content {
     Bool(bool),
     Error(ErrorKind),
     Formula(String),
+    /// 計算できないため、読み込んだときの結果のまま残している数式。
+    /// 今の書き方は [`crate::Book::formula`] で得る。
+    Kept(Arc<Kept>),
+}
+
+/// 計算できない数式と、ファイルに残っていた結果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    /// 読み込んだときの数式。
+    pub text: String,
+    pub value: Value,
+    /// 計算できない理由。
+    pub reason: String,
+    /// `text` を書いた時点の、構造の変更の数と、シートの番号。
+    pub(crate) since: usize,
+    pub(crate) home: usize,
 }
 
 impl fmt::Display for Value {
@@ -73,6 +90,18 @@ impl From<LiteralValue> for Value {
     }
 }
 
+impl From<&Value> for LiteralValue {
+    fn from(value: &Value) -> Self {
+        match value {
+            Value::Empty => LiteralValue::Empty,
+            Value::Number(number) => LiteralValue::Number(*number),
+            Value::Text(text) => LiteralValue::Text(text.clone()),
+            Value::Bool(on) => LiteralValue::Boolean(*on),
+            Value::Error(kind) => LiteralValue::Error(formualizer::common::ExcelError::new(*kind)),
+        }
+    }
+}
+
 impl From<Value> for Content {
     fn from(value: Value) -> Self {
         match value {
@@ -90,6 +119,7 @@ impl Content {
     pub(crate) fn literal(&self) -> LiteralValue {
         match self {
             Content::Empty | Content::Formula(_) => LiteralValue::Empty,
+            Content::Kept(kept) => (&kept.value).into(),
             Content::Number(number) => LiteralValue::Number(*number),
             Content::Text(text) => LiteralValue::Text(text.clone()),
             Content::Bool(on) => LiteralValue::Boolean(*on),

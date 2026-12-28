@@ -1,0 +1,16 @@
+//! xlsx の読み書き。
+//!
+//! 元のファイルの部品をそのまま残し、変えたセルと、行・列・シートの動いた先だけを書き直す。
+
+mod adjust;
+mod cells;
+mod formula;
+mod package;
+mod read;
+mod styles;
+mod write;
+mod xml;
+
+pub use package::Bytes;
+pub use read::{Opened, Template, open};
+pub use write::{save, save_backup};
