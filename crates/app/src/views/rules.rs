@@ -600,7 +600,7 @@ impl Root {
                     .child(button("csv-save", "保存に使う", false, &theme).on_click(cx.listener(
                         |this, _, _, cx| {
                             if let Some(csv) = this.workspace.csv_panel.clone() {
-                                if this.workspace.doc().set_csv_style(csv.style) {
+                                if this.workspace.doc_mut().set_csv_style(csv.style) {
                                     this.workspace.side_panel = None;
                                     this.workspace
                                         .set_info("次の保存から、この文字コードと区切りを使います");

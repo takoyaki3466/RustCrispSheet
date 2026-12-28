@@ -425,6 +425,25 @@ impl WorkspaceState {
         Ok(self.active_doc)
     }
 
+    /// 控えから戻したブックを開く。同じファイルを開いていても、戻した内容を捨てない。
+    /// 返すのは、開いた場所と、入れ替えで閉じたブック。
+    pub fn restore_book(
+        &mut self,
+        mut file: FileDocument,
+    ) -> Result<(usize, Option<u64>), EditError> {
+        self.commit_before_action()?;
+        if let Some(existing) = file.path().and_then(|path| self.doc_index_by_path(path)) {
+            let id = self.docs[existing].id;
+            if self.is_doc_dirty_by_id(id) {
+                file.detach();
+            } else {
+                self.replace_book(id, file);
+                return Ok((existing, Some(id)));
+            }
+        }
+        self.open_book(file).map(|index| (index, None))
+    }
+
     /// `doc_id` のブックを、読み直したものに入れ替える。
     pub fn replace_book(&mut self, doc_id: u64, file: FileDocument) {
         let Some(index) = self.doc_index_by_id(doc_id) else { return };
@@ -1360,6 +1379,42 @@ mod tests {
     use super::*;
     use table_editor_core::Value;
     use table_editor_core::address::MAX_ROWS;
+
+    #[test]
+    fn restored_work_survives_an_open_copy_of_the_file() {
+        let folder =
+            std::env::temp_dir().join(format!("table_editor_state_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.csv");
+        std::fs::write(&path, "1\n").unwrap();
+        let read = |text: Option<&str>| {
+            let watch = table_editor_io::Watch::default();
+            let mut file = FileDocument::open(&path, Default::default(), &watch).unwrap();
+            if let Some(text) = text {
+                file.book.type_text(0, Pos::new(1, 1), text).unwrap();
+            }
+            file
+        };
+        let mut ws = WorkspaceState::new();
+        ws.open_book(read(None)).unwrap();
+        let clean = ws.doc().id;
+        let value = |ws: &WorkspaceState, index: usize| {
+            ws.docs[index].read_book(|b| b.value(0, Pos::new(1, 1))).unwrap()
+        };
+
+        // 変更のないブックは、戻した内容と入れ替える。
+        let (index, closed) = ws.restore_book(read(Some("2"))).unwrap();
+        assert_eq!((ws.docs.len(), closed), (1, Some(clean)));
+        assert_eq!(value(&ws, index), Value::Number(2.));
+        assert!(ws.docs[index].is_dirty());
+
+        // 変更のあるブックは残し、別のブックにする。
+        let (other, closed) = ws.restore_book(read(Some("3"))).unwrap();
+        assert_eq!((ws.docs.len(), closed), (2, None));
+        assert_eq!((value(&ws, index), value(&ws, other)), (Value::Number(2.), Value::Number(3.)));
+        assert!(ws.docs[other].path.is_none() && ws.docs[other].is_dirty());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn close_plan_saves_all_dirty_books_in_order_by_id() {

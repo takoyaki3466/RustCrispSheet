@@ -147,6 +147,13 @@ impl Document {
         self.path.as_deref()
     }
 
+    /// 元のファイルから切り離し、名前のないブックにする。次の保存で場所を選ぶ。
+    pub fn detach(&mut self) {
+        self.path = None;
+        self.stamp = None;
+        self.saved = None;
+    }
+
     /// CSV として開いたファイルの書き方。
     pub fn csv_style(&self) -> Option<&CsvStyle> {
         self.csv.as_ref()
@@ -213,13 +220,13 @@ impl Document {
         if !force && self.changed_outside()? {
             return Err(Error::ChangedOutside);
         }
-        self.write(&path, sheet, watch)
+        self.write(&path, sheet, !force, watch)
     }
 
     /// 別の場所に保存し、以後はそのファイルを編集する。
     /// `sheet` は、CSV に書くシート。xlsx では使わない。
     pub fn save_as(&mut self, path: &Path, sheet: usize, watch: &Watch) -> Result<()> {
-        self.write(path, sheet, watch)
+        self.write(path, sheet, false, watch)
     }
 
     /// CSV の書き方を変える。次の保存から使う。
@@ -228,7 +235,8 @@ impl Document {
         self.saved = None;
     }
 
-    fn write(&mut self, path: &Path, sheet: usize, watch: &Watch) -> Result<()> {
+    /// `guard` なら、置き換える直前にも、ほかで変更されていないかを確かめる。
+    fn write(&mut self, path: &Path, sheet: usize, guard: bool, watch: &Watch) -> Result<()> {
         let kind = Kind::of(path)?;
         let mut style = None;
         if kind.is_text() {
@@ -257,9 +265,13 @@ impl Document {
                 }
             }
             out.flush()?;
+            if guard && self.changed_outside()? {
+                return Err(Error::ChangedOutside);
+            }
             Ok(())
         })?;
-        self.stamp = Some(Stamp::of(path)?);
+        // 保存はもう済んでいる。印を取れなくても、失敗にはしない。
+        self.stamp = Stamp::of(path).ok();
         self.path = Some(path.to_owned());
         if style.is_some() {
             self.csv = style;
@@ -374,10 +386,19 @@ pub(crate) fn replace(path: &Path, write: impl FnOnce(&File) -> Result<()>) -> R
     let length = file.metadata()?.len();
     drop(file);
     // ウイルス対策などが、書いたばかりのファイルを少しの間つかむことがある。待ってやり直す。
+    let existed = path.exists();
     let mut tries = 0;
     while let Err(error) = put(&temporary.0, path) {
         tries += 1;
         if tries > 5 || !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+            // 元のファイルが外れた後で失敗したら、書いた内容まで消さない。
+            if existed && !path.exists() {
+                let kept = temporary.0.display().to_string();
+                std::mem::forget(temporary);
+                return Err(Error::Unwritable(format!(
+                    "保存の途中で止められました。保存した内容は {kept} に残っています"
+                )));
+            }
             return Err(error.into());
         }
         std::thread::sleep(std::time::Duration::from_millis(100 * tries));
@@ -414,7 +435,10 @@ fn put(from: &Path, to: &Path) -> std::io::Result<()> {
     };
     match done {
         Ok(()) => Ok(()),
-        Err(_) if !from.exists() => Err(std::io::Error::last_os_error()),
+        // 下の番号は、ほかの呼び出しで書き換わる前に取り出してある。
+        Err(error) if !from.exists() => {
+            Err(std::io::Error::from_raw_os_error(error.code().0 & 0xFFFF))
+        }
         // 対応していない場所（一部のネットワークなど）では、普通の置き換えを使う。
         Err(_) => fs::rename(from, to),
     }

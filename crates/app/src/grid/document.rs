@@ -494,8 +494,14 @@ impl Document {
     }
 
     /// 次の保存で使う書き方を変える。使っている間は変えられず、`false` を返す。
-    pub fn set_csv_style(&self, style: CsvStyle) -> bool {
-        self.file.try_lock().map(|mut file| file.set_csv_style(style)).is_ok()
+    pub fn set_csv_style(&mut self, style: CsvStyle) -> bool {
+        let Ok(mut file) = self.file.try_lock() else { return false };
+        if file.csv_style() != Some(&style) {
+            file.set_csv_style(style);
+            // 中身が同じでも、保存するまでは変更がある。
+            self.saved_revision = None;
+        }
+        true
     }
 
     /// 現在の `Book::revision()`。保存中（ロック中）は直前の版を返す。

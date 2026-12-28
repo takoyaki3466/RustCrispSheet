@@ -125,6 +125,8 @@ pub struct Root {
     pub(crate) keeper: Keeper,
     pub(crate) found_backups: Vec<Found>,
     pub(crate) backing_up: bool,
+    /// 控えを止めるためのもの。編集に譲らない控えも、終わるときには止める。
+    pub(crate) backup_watch: std::sync::Arc<table_editor_io::Watch>,
     pub(crate) backup_failed: bool,
     /// 裏の処理のために読めず、数式バーを合わせられなかった。
     inputs_stale: bool,
@@ -222,6 +224,7 @@ impl Root {
             keeper: Keeper::new(folder),
             found_backups: Vec::new(),
             backing_up: false,
+            backup_watch: Default::default(),
             backup_failed: false,
             inputs_stale: false,
             input_modes: InputModes::default(),

@@ -22,10 +22,20 @@ use crate::log;
 use crate::views::{PendingSave, Root};
 
 impl Root {
+    /// 保存の途中。閉じると、書きかけの内容が失われる。
+    fn is_saving(&self) -> bool {
+        self.file_job.as_ref().is_some_and(|job| job.kind == JobKind::Save)
+    }
+
     /// 窓を閉じる前。未確定の入力を先に確定し、変更のあるブックがあれば確認を出す。
     pub(crate) fn on_should_close(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.force_close {
             return true;
+        }
+        if self.is_saving() {
+            self.workspace.set_info("保存が終わるまで、お待ちください");
+            cx.notify();
+            return false;
         }
         if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {
             cx.notify();
@@ -48,6 +58,11 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_saving() {
+            self.workspace.set_info("保存が終わるまで、お待ちください");
+            cx.notify();
+            return;
+        }
         if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {
             cx.notify();
             return;
@@ -103,6 +118,11 @@ impl Root {
     ) {
         self.confirm_close = None;
         self.close_plan = None;
+        if self.is_saving() {
+            self.workspace.set_info("保存が終わるまで、お待ちください");
+            cx.notify();
+            return;
+        }
         match target {
             CloseTarget::Book(doc_id) => {
                 let _ = self.workspace.close_book_by_id(doc_id, true);
@@ -222,7 +242,10 @@ impl Root {
                 root.file_job = None;
                 match result {
                     // 読んでいる間に編集されたものは、置き換えない。
-                    Ok(_) if root.workspace.is_doc_dirty_by_id(csv.doc_id) => {
+                    Ok(_)
+                        if root.workspace.is_editing()
+                            || root.workspace.is_doc_dirty_by_id(csv.doc_id) =>
+                    {
                         root.workspace
                             .set_error("読み直す間に変更されたので、開き直しませんでした");
                     }
@@ -282,10 +305,14 @@ impl Root {
             for (doc_id, shared) in books {
                 let ready = this.update(cx, |root, _| {
                     let watch = Arc::new(Watch::default());
+                    // 順番を待つ間に閉じたブックの控えは、作らない。
+                    root.workspace.doc_index_by_id(doc_id)?;
                     root.workspace.backup = root.keeper.may_yield(doc_id).then(|| watch.clone());
-                    (root.keeper.clone(), watch)
+                    root.backup_watch = watch.clone();
+                    Some((root.keeper.clone(), watch))
                 });
-                let Ok((keeper, watch)) = ready else { return };
+                let Ok(ready) = ready else { return };
+                let Some((keeper, watch)) = ready else { continue };
                 let task = cx.background_executor().spawn(async move {
                     // 保存などで使っている間は、次の回に回す。
                     let Ok(file) = shared.try_lock() else { return Ok(false) };
@@ -315,14 +342,17 @@ impl Root {
 
     /// 正しく終わるので、控えをすべて消す。
     fn end_backups(&self) {
-        if let Some(watch) = &self.workspace.backup {
-            watch.cancel();
-        }
+        self.backup_watch.cancel();
         self.keeper.close_all();
     }
 
     /// 前の起動が残した控えを、すべて開く。
     pub(crate) fn restore_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_job.is_some() || self.workspace.commit_before_action().is_err() {
+            self.workspace.set_info("読み書きが終わってから、もう一度選んでください");
+            cx.notify();
+            return;
+        }
         let found = std::mem::take(&mut self.found_backups);
         let Some(first) = found.first() else { return };
         let job = FileJob::new(JobKind::Open, first.path.clone().unwrap_or_default());
@@ -339,8 +369,11 @@ impl Root {
                 root.file_job = None;
                 for result in opened {
                     match result {
-                        Ok((file, slot)) => match root.workspace.open_book(file) {
-                            Ok(index) => {
+                        Ok((file, slot)) => match root.workspace.restore_book(file) {
+                            Ok((index, closed)) => {
+                                if let Some(closed) = closed {
+                                    root.keeper.close(closed);
+                                }
                                 let id = root.workspace.docs[index].id;
                                 root.keeper.adopt(id, slot);
                             }
@@ -449,6 +482,13 @@ impl Root {
             self.close_plan = None;
             return;
         };
+        // 保存先を選ぶ間に、ほかの読み書きや入力が始まっていることがある。
+        if self.file_job.is_some() || self.workspace.commit_before_action().is_err() {
+            self.close_plan = None;
+            self.workspace.set_error("保存できませんでした。もう一度保存してください");
+            cx.notify();
+            return;
+        }
         if self.workspace.doc_index_by_path(&path).is_some_and(|other| other != doc_index) {
             self.close_plan = None;
             self.workspace.set_error(

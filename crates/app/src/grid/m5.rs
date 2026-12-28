@@ -124,6 +124,8 @@ pub struct CondEdit {
     pub bar: DataBar,
     pub stop: bool,
     priority: u32,
+    /// 直し始めたときのルール。元に戻すなどで変わっていないかを確かめる。
+    before: Option<Rule>,
 }
 
 /// 条件付き書式のポップアップ。
@@ -196,6 +198,7 @@ impl CondEdit {
             bar: preset_bar(BARS[0].1),
             stop: false,
             priority,
+            before: None,
         }
     }
 
@@ -203,6 +206,7 @@ impl CondEdit {
     fn from_rule(index: usize, rule: &Rule) -> (Self, [String; FIELDS]) {
         let mut edit =
             Self { index: Some(index), stop: rule.stop_if_true, ..Self::new(rule.priority) };
+        edit.before = Some(rule.clone());
         let mut fields = <[String; FIELDS]>::default();
         fields[AREA] = areas_text(&rule.areas);
         match &rule.kind {
@@ -841,8 +845,14 @@ impl WorkspaceState {
         let Some(panel) = &self.condition_panel else { return Ok(()) };
         let Some(edit) = &panel.edit else { return Ok(()) };
         let (sheet, index) = (panel.sheet, edit.index);
+        let before = edit.before.clone();
         let done = edit.build(&self.fields).and_then(|rule| {
             self.commit_before_action().map_err(|e| e.to_string())?;
+            if let Some(index) = index
+                && self.condition_rules().get(index) != before.as_ref()
+            {
+                return Err("このルールは変わりました。一覧から選び直してください".to_owned());
+            }
             self.doc_mut()
                 .write_book(|b| match index {
                     Some(index) => b.update_condition(sheet, index, rule),
@@ -1063,6 +1073,19 @@ mod tests {
         ws.undo().unwrap();
         assert_eq!(describe(&ws.condition_rules()[0]), "1000 より大きい");
         ws.remove_condition(0).unwrap();
+        assert!(ws.condition_rules().is_empty());
+    }
+
+    #[test]
+    fn a_rule_changed_by_undo_is_not_overwritten() {
+        let mut ws = WorkspaceState::new();
+        ws.open_conditions().unwrap();
+        ws.fields[FIRST] = "5".into();
+        ws.apply_condition().unwrap();
+        ws.edit_condition(Some(0));
+        ws.fields[FIRST] = "6".into();
+        ws.undo().unwrap();
+        assert!(ws.apply_condition().is_err());
         assert!(ws.condition_rules().is_empty());
     }
 
