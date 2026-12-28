@@ -28,6 +28,14 @@ pub mod glyph {
     pub const SEARCH: &str = "\u{E721}";
     pub const LEFT: &str = "\u{E76B}";
     pub const RIGHT: &str = "\u{E76C}";
+    pub const ADD: &str = "\u{E710}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const REDO: &str = "\u{E7A6}";
+    pub const OPEN: &str = "\u{E8E5}";
+    pub const SAVE_AS: &str = "\u{E792}";
+    pub const NEW_FILE: &str = "\u{E8A5}";
+    pub const EDIT: &str = "\u{E70F}";
 }
 
 pub fn icon(glyph: &'static str, size: f32) -> Div {
@@ -358,6 +366,18 @@ pub fn input_box(input: &Entity<TextInput>, theme: &Theme, cx: &mut App) -> Div 
         .flex()
         .items_center()
         .child(input.clone())
+}
+
+/// 読み込み・保存の進み具合を示す細い帯。
+pub fn progress_bar(progress: f32, theme: &Theme) -> Div {
+    let ratio = progress.clamp(0., 1.);
+    div()
+        .w(px(110.))
+        .h(px(4.))
+        .rounded_full()
+        .bg(theme.ink(0.13))
+        .overflow_hidden()
+        .child(div().h_full().w(px(110. * ratio)).rounded_full().bg(theme.accent))
 }
 
 /// 押せる行。`detail` は2行目に小さく出す。

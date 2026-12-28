@@ -1,0 +1,167 @@
+//! 下端の帯（進み具合・中止・エラー説明・選択範囲の集計）。
+
+use gpui::{AnyElement, Context, Div, div, prelude::*, px};
+use table_editor_core::{Value, format};
+
+use crate::grid::state::SummaryState;
+use crate::views::Root;
+use crate::widgets::{glyph, icon, link, progress_bar};
+
+impl Root {
+    pub(crate) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+
+        let left: AnyElement = if let Some(job) = &self.file_job {
+            let pct = (job.progress() * 100.).round() as u32;
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().text_size(px(12.)).text_color(theme.sub).child(job.label()))
+                .child(progress_bar(job.progress(), &theme))
+                .child(div().text_size(px(12.)).text_color(theme.sub).child(format!("{pct}%")))
+                .child(link("cancel-job", "中止", &theme).text_size(px(12.)).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(job) = &this.file_job {
+                            job.cancel();
+                        }
+                        cx.notify();
+                    },
+                )))
+                .into_any_element()
+        } else if let Some(ctrl) = &self.paste_control {
+            let pct = (ctrl.progress() * 100.).round() as u32;
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.sub)
+                        .child("貼り付けを準備しています"),
+                )
+                .child(progress_bar(ctrl.progress(), &theme))
+                .child(div().text_size(px(12.)).text_color(theme.sub).child(format!("{pct}%")))
+                .child(link("cancel-paste", "中止", &theme).text_size(px(12.)).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(ctrl) = &this.paste_control {
+                            ctrl.cancel();
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        } else if let Some(notice) = &self.workspace.notice {
+            let color = if notice.is_error { theme.danger } else { theme.sub };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .when(notice.is_error, |d| {
+                    d.child(icon(glyph::WARNING, 12.).text_color(theme.danger))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(color)
+                        .child(notice.message.clone()),
+                )
+                .child(link("dismiss-notice", "閉じる", &theme).text_size(px(12.)).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.workspace.clear_notice();
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        } else if let Some(exp) = self.workspace.active_error() {
+            let detail = match exp.causes.first() {
+                Some(cause) => format!("{}  {}  {}", exp.title, cause, exp.fix),
+                None => format!("{}  {}", exp.title, exp.fix),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(theme.danger)
+                        .child(exp.kind.to_string()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(theme.text)
+                        .child(detail),
+                )
+                .when_some(exp.source, |d, (sheet, pos)| {
+                    d.child(
+                        link("jump-err-src", format!("もとを見る（{pos}）"), &theme)
+                            .text_size(px(12.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Err(err) = this.workspace.jump_to(sheet, pos) {
+                                    this.workspace.set_error(err.to_string());
+                                } else {
+                                    this.grid.ensure_active_visible(&mut this.workspace);
+                                    this.sync_inputs(window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        // 描画のたびに集計せず、キャッシュ済みの結果だけを表示する。計算中は前の値を出さない。
+        let mut stats = Vec::new();
+        match &self.workspace.summary_state {
+            SummaryState::Empty => {}
+            SummaryState::Computing => stats.push("集計中…".to_owned()),
+            SummaryState::Ready(summary) => {
+                if let Some(sum) = summary.sum {
+                    stats.push(format!(
+                        "合計 {}",
+                        format::display(&Value::Number(sum), Some("#,##0.####"))
+                    ));
+                }
+                if let Some(avg) = summary.average {
+                    stats.push(format!(
+                        "平均 {}",
+                        format::display(&Value::Number(avg), Some("#,##0.##"))
+                    ));
+                }
+                stats.push(format!("個数 {}", summary.count));
+            }
+        }
+
+        div()
+            .h(px(30.))
+            .px(px(10.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .child(div().flex_1().min_w_0().child(left))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(16.))
+                    .text_size(px(12.))
+                    .text_color(theme.sub)
+                    .children(stats.into_iter().map(|s| div().child(s))),
+            )
+    }
+}

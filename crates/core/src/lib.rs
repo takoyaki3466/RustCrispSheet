@@ -3,8 +3,12 @@
 pub mod address;
 mod arguments;
 pub mod book;
+pub mod chart;
+pub mod condition;
 pub mod date;
 pub mod explain;
+pub mod filter;
+pub mod find;
 pub mod format;
 pub mod functions;
 mod history;
@@ -12,6 +16,9 @@ pub mod input;
 pub mod layout;
 pub mod load;
 pub mod refs;
+pub mod sort;
+pub mod style;
+pub mod validation;
 pub mod value;
 
 pub use address::{Axis, Pos};

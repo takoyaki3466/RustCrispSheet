@@ -1,0 +1,420 @@
+//! 裏でのファイル開閉・複数ブックの順次保存・大きい貼り付け・集計の裏計算。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use gpui::{ClipboardItem, Context, PathPromptOptions, Window};
+
+use crate::files::{self, FileJob, JobKind};
+use crate::grid::batch::{
+    LARGE_PASTE_CELLS, PasteBuilder, PasteControl, SYNC_SUMMARY_CELLS,
+    selection_summary_cancelable, snapshot_column_kinds, summary_rect_cells,
+};
+use crate::grid::state::{CloseAction, ClosePlan, CloseTarget};
+use crate::views::Root;
+
+impl Root {
+    /// 窓を閉じる前。未確定の入力を先に確定し、変更のあるブックがあれば確認を出す。
+    pub(crate) fn on_should_close(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.force_close {
+            return true;
+        }
+        if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {
+            cx.notify();
+            return false;
+        }
+        if !self.workspace.has_any_dirty() {
+            return true;
+        }
+        self.options_open = false;
+        self.confirm_close = Some(CloseTarget::Window);
+        cx.notify();
+        false
+    }
+
+    /// 指定したブック（`doc_id`）を閉じる。未確定の入力を確定してから変更の有無を調べる。
+    pub(crate) fn request_close_book(
+        &mut self,
+        doc_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {
+            cx.notify();
+            return;
+        }
+        if self.workspace.is_doc_dirty_by_id(doc_id) {
+            self.options_open = false;
+            self.confirm_close = Some(CloseTarget::Book(doc_id));
+            cx.notify();
+            return;
+        }
+        let _ = self.workspace.close_book_by_id(doc_id, false);
+        self.sync_inputs(window, cx);
+        window.focus(&self.grid_focus, cx);
+        cx.notify();
+    }
+
+    /// 確認画面で「保存」を選んだ。変更のあるブックをすべて順に保存する。
+    pub(crate) fn begin_save_and_close(
+        &mut self,
+        target: CloseTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_close = None;
+        self.close_plan = Some(ClosePlan::for_target(&self.workspace, target));
+        self.advance_close_plan(window, cx);
+    }
+
+    fn advance_close_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut plan) = self.close_plan.take() else { return };
+        match plan.next_action(&self.workspace) {
+            CloseAction::SaveBook(doc_id) => {
+                if let Some(index) = self.workspace.doc_index_by_id(doc_id) {
+                    let _ = self.workspace.switch_book(index);
+                    self.sync_inputs(window, cx);
+                }
+                self.close_plan = Some(plan);
+                self.start_save_doc(doc_id, false, window, cx);
+            }
+            CloseAction::Finish(target) => {
+                self.complete_close(target, window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn complete_close(
+        &mut self,
+        target: CloseTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_close = None;
+        self.close_plan = None;
+        match target {
+            CloseTarget::Book(doc_id) => {
+                let _ = self.workspace.close_book_by_id(doc_id, true);
+                self.sync_inputs(window, cx);
+                window.focus(&self.grid_focus, cx);
+            }
+            CloseTarget::Window => {
+                self.force_close = true;
+                window.remove_window();
+            }
+        }
+    }
+
+    pub(crate) fn start_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_job.is_some() {
+            return;
+        }
+        if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {
+            cx.notify();
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("開くファイルを選ぶ".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |root, window, cx| root.open_path(path, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_job.is_some() {
+            self.workspace.set_error("ほかの読み書きが終わるまでお待ちください");
+            cx.notify();
+            return;
+        }
+        if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {
+            cx.notify();
+            return;
+        }
+        let job = FileJob::new(JobKind::Open, path.clone());
+        let watch = job.watch.clone();
+        let storage = self.storage.clone();
+        self.file_job = Some(job);
+        self.workspace.clear_notice();
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move { storage.open(&path, &watch) });
+        self.poll_progress(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |root, window, cx| {
+                let path = root.file_job.take().map(|j| j.path);
+                match result {
+                    Ok(book) => {
+                        if let Err(err) = root.workspace.open_book(book, path) {
+                            root.workspace.set_error(err.to_string());
+                        } else {
+                            root.sync_inputs(window, cx);
+                            window.focus(&root.grid_focus, cx);
+                        }
+                    }
+                    Err(err) => root.workspace.set_error(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_save_doc(
+        &mut self,
+        doc_id: u64,
+        save_as: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_job.is_some() {
+            self.close_plan = None;
+            self.workspace.set_error("ほかの読み書きが終わるまでお待ちください");
+            cx.notify();
+            return;
+        }
+        if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {
+            self.close_plan = None;
+            cx.notify();
+            return;
+        }
+        let Some(doc_index) = self.workspace.doc_index_by_id(doc_id) else {
+            self.close_plan = None;
+            return;
+        };
+        let current_path = self.workspace.docs[doc_index].path.clone();
+        if !save_as && let Some(path) = current_path {
+            self.save_to_path(doc_id, path, window, cx);
+            return;
+        }
+        let title = self.workspace.docs[doc_index].title.clone();
+        let dir = files::default_save_dir(current_path.as_deref());
+        let suggested = files::suggested_save_name(current_path.as_deref(), &title);
+        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await.ok().and_then(Result::ok).flatten();
+            let _ = this.update_in(cx, |root, window, cx| match picked {
+                Some(path) => root.save_to_path(doc_id, path, window, cx),
+                // 保存先選択をキャンセルしたら、閉じる処理も中止する。
+                None => {
+                    root.close_plan = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_to_path(
+        &mut self,
+        doc_id: u64,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc_index) = self.workspace.doc_index_by_id(doc_id) else {
+            self.close_plan = None;
+            return;
+        };
+        let shared = self.workspace.docs[doc_index].shared_book();
+        let job = FileJob::new(JobKind::Save, path.clone());
+        let watch = job.watch.clone();
+        let storage = self.storage.clone();
+        self.file_job = Some(job);
+        self.workspace.clear_notice();
+        cx.notify();
+
+        let save_path = path.clone();
+        let task = cx.background_executor().spawn(async move {
+            let guard = shared.lock().map_err(|_| {
+                table_editor_io::Error::Damaged("ブックの状態が壊れています".to_owned())
+            })?;
+            storage.save(&guard, &save_path, &watch)
+        });
+        self.poll_progress(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |root, window, cx| {
+                root.file_job = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(pos) = root.workspace.doc_index_by_id(doc_id) {
+                            root.workspace.docs[pos].mark_saved(Some(path), 1);
+                        }
+                        // 保存中に打たれて保留していた入力を反映する（反映されれば再び変更あり）。
+                        let flush = root.workspace.flush_pending_commits();
+                        root.sync_inputs(window, cx);
+                        if flush.is_err() {
+                            root.close_plan = None;
+                        } else if let Some(plan) = &mut root.close_plan {
+                            plan.on_saved(doc_id);
+                            root.advance_close_plan(window, cx);
+                        } else {
+                            root.workspace.set_info("保存しました");
+                        }
+                    }
+                    Err(err) => {
+                        // 1冊でも失敗したら閉じない。
+                        root.close_plan = None;
+                        let _ = root.workspace.flush_pending_commits();
+                        root.workspace.set_error(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn poll_progress(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+                let keep = this
+                    .update(cx, |root, cx| {
+                        let busy = root.file_job.is_some() || root.paste_control.is_some();
+                        if busy {
+                            cx.notify();
+                        }
+                        busy
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // ---- コピー・貼り付け ----
+
+    pub(crate) fn do_copy(&mut self, is_cut: bool, cx: &mut Context<Self>) {
+        if let Some(tsv) = self.workspace.copy(is_cut) {
+            cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn do_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.paste_control.is_some() {
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let is_internal = self.workspace.clipboard.as_ref().is_some_and(|c| c.tsv == text);
+        let approx_cells = text.bytes().filter(|&b| b == b'\t' || b == b'\n').count();
+        if is_internal || approx_cells < LARGE_PASTE_CELLS {
+            if let Err(err) = self.workspace.paste_text(&text) {
+                self.workspace.set_error(err.to_string());
+            } else {
+                self.grid.ensure_active_visible(&mut self.workspace);
+                self.sync_inputs(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        let doc = self.workspace.doc();
+        let doc_id = doc.id;
+        let sheet = doc.active_sheet;
+        let anchor = doc.sheet_view().selection.area().first;
+        let cols = text.lines().next().map_or(1, |l| l.split('\t').count() as u32).max(1);
+        let kinds = doc
+            .read_book(|b| snapshot_column_kinds(b, sheet, anchor.column, cols))
+            .unwrap_or_default();
+        let control = Arc::new(PasteControl::default());
+        let builder = match PasteBuilder::new(&text, anchor, kinds, control.clone()) {
+            Ok(b) => b,
+            Err(err) => {
+                self.workspace.set_error(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.paste_control = Some(control);
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { builder.finish_all() });
+        self.poll_progress(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |root, window, cx| {
+                root.paste_control = None;
+                match result {
+                    Ok((writes, area)) if root.workspace.doc().id == doc_id => {
+                        if let Err(err) =
+                            root.workspace.apply_cells_batch(sheet, "貼り付け", writes, area)
+                        {
+                            root.workspace.set_error(err.to_string());
+                        } else {
+                            root.grid.ensure_active_visible(&mut root.workspace);
+                            root.sync_inputs(window, cx);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(msg) => root.workspace.set_info(msg),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- 集計キャッシュの更新（変更・選択が変わったときだけ実行） ----
+
+    pub(crate) fn refresh_summary_if_needed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.summary_needs_update() {
+            return;
+        }
+        if let Some(prev) = self.summary_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let doc = self.workspace.doc();
+        let sheet = doc.active_sheet;
+        let area = doc.sheet_view().selection.area();
+        let rect_cells = doc.read_book(|b| summary_rect_cells(b, sheet, area));
+        if let Some(cells) = rect_cells
+            && cells <= SYNC_SUMMARY_CELLS
+        {
+            self.workspace.refresh_summary_sync();
+            return;
+        }
+
+        // 大きい範囲（または保存中）は前の集計値を消して裏で全件計算する。
+        let shared = doc.shared_book();
+        let key = self.workspace.begin_async_summary();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.summary_cancel = Some(cancel.clone());
+        let task = cx.background_executor().spawn(async move {
+            let guard = shared.lock().ok()?;
+            selection_summary_cancelable(&guard, key.sheet, key.area, &cancel)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(summary) = task.await {
+                let _ = this.update(cx, |root, cx| {
+                    if root.workspace.apply_async_summary(key, summary) {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}

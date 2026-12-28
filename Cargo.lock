@@ -5010,6 +5010,8 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "table_editor_core",
+ "table_editor_io",
  "unicode-segmentation",
  "windows 0.62.2",
 ]

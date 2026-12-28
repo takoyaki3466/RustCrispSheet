@@ -28,6 +28,8 @@ actions!(
         Cut,
         Copy,
         Enter,
+        ShiftEnter,
+        Escape,
         Next,
         Previous
     ]
@@ -48,6 +50,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("enter", Enter, context),
+        KeyBinding::new("shift-enter", ShiftEnter, context),
+        KeyBinding::new("escape", Escape, context),
         KeyBinding::new("tab", Next, context),
         KeyBinding::new("shift-tab", Previous, context),
         KeyBinding::new("ctrl-v", Paste, context),
@@ -96,6 +100,11 @@ impl TextInput {
         &self.content
     }
 
+    /// 日本語入力の変換中か。
+    pub fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     pub fn set_colors(&mut self, placeholder: Rgba, accent: Rgba) {
         self.placeholder_color = placeholder;
         self.accent = accent;
@@ -107,7 +116,32 @@ impl TextInput {
         self.replace_text_in_range(None, text, window, cx);
     }
 
+    /// `Changed` を送らずに内容を差し替える（選択セルの同期や編集開始に使う）。
+    pub fn set_text_silent(
+        &mut self,
+        text: &str,
+        cursor_at_end: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.content = text.to_owned().into();
+        self.marked_range = None;
+        let end = self.content.len();
+        self.selected_range = if cursor_at_end { end..end } else { 0..end };
+        self.selection_reversed = false;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// `Changed` を送らずに空にする。
+    pub fn clear_silent(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.set_text_silent("", true, window, cx);
+    }
+
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         let to = if self.selected_range.is_empty() {
             self.previous_boundary(self.cursor_offset())
         } else {
@@ -117,6 +151,9 @@ impl TextInput {
     }
 
     fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         let to = if self.selected_range.is_empty() {
             self.next_boundary(self.selected_range.end)
         } else {
@@ -126,10 +163,16 @@ impl TextInput {
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
     }
 
@@ -143,14 +186,23 @@ impl TextInput {
     }
 
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         self.move_to(0, window, cx);
     }
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         self.move_to(self.content.len(), window, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
         }
@@ -158,6 +210,9 @@ impl TextInput {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
         }
@@ -350,6 +405,7 @@ impl EntityInputHandler for TextInput {
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(Changed);
         cx.notify();
     }
 
@@ -399,7 +455,10 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let line = self.last_layout.as_ref().filter(|line| line.text == self.content)?;
+        // 最初の1文字目の変換でも候補窓がセルの場所に出るように、描画前でも枠の位置を返す。
+        let Some(line) = self.last_layout.as_ref().filter(|line| line.text == self.content) else {
+            return Some(Bounds::new(bounds.origin, size(px(1.), bounds.size.height)));
+        };
         let range = self.range_from_utf16(&range);
         Some(Bounds::from_corners(
             point(bounds.left() + line.x_for_index(range.start), bounds.top()),
