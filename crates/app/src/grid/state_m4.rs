@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use table_editor_core::address::Pos;
 use table_editor_core::style::{Border, BorderKind, CellStyle, Horizontal, StylePatch};
-use table_editor_core::{Area, EditError, Frozen, MergeCellsError, SortExecError, filter, sort};
+use table_editor_core::{
+    Area, ColumnKind, EditError, Frozen, MergeCellsError, SortExecError, filter, sort,
+};
 
 use crate::grid::commands::CommandContext;
 use crate::grid::m4::{
@@ -123,6 +125,22 @@ impl WorkspaceState {
             return Err(EditError::Engine("保存中のため変更できません".to_owned()));
         };
         res
+    }
+
+    /// 選んでいるセルの列の型（P1）。
+    pub fn active_column_kind(&self) -> ColumnKind {
+        let (sheet, at) = (self.doc().active_sheet, self.active_cell());
+        self.doc().read_book(|b| b.column_kind(sheet, at.column)).unwrap_or_default()
+    }
+
+    /// 選んでいる範囲の列の型を選ぶ。入っている中身は変えない。
+    pub fn set_column_kind(&mut self, kind: ColumnKind) -> Result<(), EditError> {
+        self.commit_before_action()?;
+        let (sheet, area) = (self.doc().active_sheet, self.selection_area());
+        let columns = area.first.column..=area.last.column;
+        self.doc_mut()
+            .write_book(|b| b.set_column_kinds(sheet, columns, kind))
+            .unwrap_or_else(|| Err(EditError::Engine("保存中のため変更できません".to_owned())))
     }
 
     // ---- 結合と「選択範囲内で中央」（P8） ----

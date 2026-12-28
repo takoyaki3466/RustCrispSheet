@@ -75,3 +75,40 @@ pub fn animations_enabled() -> bool {
     };
     result.is_err() || on.as_bool()
 }
+
+/// 日本語入力がオンか。入力先の窓がなければ `None`。
+pub fn input_mode() -> Option<bool> {
+    use windows::Win32::UI::Input::Ime::ImmGetOpenStatus;
+    with_input_context(|context| {
+        // SAFETY: 呼び出しの間だけ使う、有効な入力の状態。
+        unsafe { ImmGetOpenStatus(context) }.as_bool()
+    })
+}
+
+/// 日本語入力のオンとオフを切り替える。
+pub fn set_input_mode(on: bool) {
+    use windows::Win32::UI::Input::Ime::ImmSetOpenStatus;
+    with_input_context(|context| {
+        // SAFETY: 呼び出しの間だけ使う、有効な入力の状態。
+        let _ = unsafe { ImmSetOpenStatus(context, on) };
+    });
+}
+
+fn with_input_context<T>(run: impl FnOnce(windows::Win32::UI::Input::Ime::HIMC) -> T) -> Option<T> {
+    use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    // SAFETY: 自分のスレッドの窓から借り、使い終わったら必ず返す。
+    unsafe {
+        let window = GetFocus();
+        if window.is_invalid() {
+            return None;
+        }
+        let context = ImmGetContext(window);
+        if context.is_invalid() {
+            return None;
+        }
+        let result = run(context);
+        let _ = ImmReleaseContext(window, context);
+        Some(result)
+    }
+}

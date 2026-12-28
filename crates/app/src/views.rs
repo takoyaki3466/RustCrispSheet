@@ -128,6 +128,7 @@ pub struct Root {
     pub(crate) backup_failed: bool,
     /// 裏の処理のために読めず、数式バーを合わせられなかった。
     inputs_stale: bool,
+    input_modes: InputModes,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -223,6 +224,7 @@ impl Root {
             backing_up: false,
             backup_failed: false,
             inputs_stale: false,
+            input_modes: InputModes::default(),
             _subscriptions: subscriptions,
         };
         this.start_backups(window, cx);
@@ -287,6 +289,9 @@ impl Root {
         };
         let was_editing = self.workspace.is_editing();
         self.workspace.on_input_changed(text.clone(), composing, false);
+        if let (Some(edit), Some(on)) = (&self.workspace.editing, crate::system::input_mode()) {
+            self.input_modes.note((edit.doc_id, edit.sheet, edit.cell.column), on);
+        }
         self.suggest_functions(input, cx);
         self.formula_input.update(cx, |f, cx| f.set_text_silent(&text, true, window, cx));
         if !was_editing {
@@ -827,6 +832,28 @@ macro_rules! on_nav {
     }};
 }
 
+/// 列ごとの、日本語入力のオンとオフ（P11）。開いている間だけ覚える。
+#[derive(Default)]
+struct InputModes {
+    known: std::collections::HashMap<(u64, usize, u32), bool>,
+    at: Option<(u64, usize, u32)>,
+}
+
+impl InputModes {
+    /// その列で打ったときの状態を覚える。
+    fn note(&mut self, column: (u64, usize, u32), on: bool) {
+        self.known.insert(column, on);
+    }
+
+    /// 別の列に移ったら、前にその列で使った状態を返す。
+    fn enter(&mut self, column: (u64, usize, u32)) -> Option<bool> {
+        if self.at.replace(column) == Some(column) {
+            return None;
+        }
+        self.known.get(&column).copied()
+    }
+}
+
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.theme = Theme::current(&self.settings, window.appearance());
@@ -839,6 +866,13 @@ impl Render for Root {
             && self.workspace.doc().read_book(|_| ()).is_some()
         {
             self.sync_inputs(window, cx);
+        }
+        if self.grid_focus.is_focused(window) {
+            let doc = self.workspace.doc();
+            let at = (doc.id, doc.active_sheet, self.workspace.active_cell().column);
+            if let Some(on) = self.input_modes.enter(at) {
+                crate::system::set_input_mode(on);
+            }
         }
         self.workspace.close_stale_panels();
         self.sync_fields(window, cx);
@@ -1220,4 +1254,22 @@ pub fn centered(id: &'static str, card: Stateful<Div>) -> AnyElement {
         )
         .with_animation(id, motion::ease(260), |d, part| d.opacity(part))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_mode_is_kept_for_each_column() {
+        let mut modes = InputModes::default();
+        let (name, count) = ((1, 0, 1), (1, 0, 2));
+        assert_eq!(modes.enter(name), None);
+        modes.note(name, true);
+        assert_eq!(modes.enter(name), None);
+        assert_eq!(modes.enter(count), None);
+        modes.note(count, false);
+        assert_eq!(modes.enter(name), Some(true));
+        assert_eq!(modes.enter(count), Some(false));
+    }
 }

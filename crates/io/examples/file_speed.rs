@@ -1,5 +1,5 @@
 //! 読み書きの速さを測る。
-//! `cargo run --profile speed -p table_editor_core -p table_editor_io --example file_speed -- <フォルダ>`
+//! `cargo run --profile speed --example file_speed -- <フォルダ>`
 
 use std::path::Path;
 use std::time::Instant;

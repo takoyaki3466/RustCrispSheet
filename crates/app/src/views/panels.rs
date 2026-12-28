@@ -6,6 +6,7 @@ use gpui::{
     AnimationExt as _, AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, Role,
     Stateful, Toggled, div, prelude::*, px,
 };
+use table_editor_core::ColumnKind;
 use table_editor_core::address::column_name;
 use table_editor_core::sort;
 use table_editor_core::style::{Border, BorderKind, Color, Horizontal, StylePatch, Vertical};
@@ -16,7 +17,14 @@ use crate::grid::style_ui::{
 };
 use crate::theme::{Theme, alpha};
 use crate::views::{EDGE, HEADER, Root};
-use crate::widgets::{button, glyph, icon_button, link, motion, segment, segments, switch};
+use crate::widgets::{button, glyph, icon_button, link, motion, segment, segments, switch, tip};
+
+const COLUMN_KINDS: [(&str, ColumnKind); 4] = [
+    ("自動", ColumnKind::Auto),
+    ("文字", ColumnKind::Text),
+    ("数", ColumnKind::Number),
+    ("日付", ColumnKind::Date),
+];
 
 /// 右側に浮かせる不透明なポップアップの枠（幅 380、角丸 14、影あり）。
 pub(crate) fn side_popup_shell(
@@ -189,6 +197,42 @@ impl Root {
 
         let panel = side_popup_shell("format-panel", "セルの書式設定", &theme, close)
             // 文字スタイル
+            // 表示形式
+            .child(section_title("表示形式", &theme))
+            .child(div().flex().flex_wrap().gap(px(4.)).children(
+                NUMBER_FORMAT_PRESETS.iter().enumerate().map(|(i, preset)| {
+                    let active = cur_fmt.as_deref() == preset.format;
+                    chip(("nf", i), preset.label, active, &theme).on_click(cx.listener(
+                        move |this, _, w, cx| {
+                            if let Err(err) = this.workspace.set_number_format(preset.format) {
+                                this.workspace.set_error(err.to_string());
+                            } else {
+                                this.sync_inputs(w, cx);
+                            }
+                            cx.notify();
+                        },
+                    ))
+                }),
+            ))
+            // 列の型（P1）
+            .child(
+                section_title("この列に打つもの", &theme)
+                    .id("kind-title")
+                    .tooltip(tip("自動は、日付に見えるものや先頭の0を文字のまま残します", theme)),
+            )
+            .child(div().flex().flex_wrap().gap(px(4.)).children(
+                COLUMN_KINDS.into_iter().enumerate().map(|(i, (label, kind))| {
+                    let on = self.workspace.active_column_kind() == kind;
+                    chip(("kind", i), label, on, &theme).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Err(err) = this.workspace.set_column_kind(kind) {
+                                this.workspace.set_error(err.to_string());
+                            }
+                            cx.notify();
+                        },
+                    ))
+                }),
+            ))
             .child(section_title("文字", &theme))
             .child(
                 div()
@@ -502,24 +546,7 @@ impl Root {
                                     })),
                             ),
                     ),
-            )
-            // 表示形式
-            .child(section_title("表示形式", &theme))
-            .child(div().flex().flex_wrap().gap(px(4.)).children(
-                NUMBER_FORMAT_PRESETS.iter().enumerate().map(|(i, preset)| {
-                    let active = cur_fmt.as_deref() == preset.format;
-                    chip(("nf", i), preset.label, active, &theme).on_click(cx.listener(
-                        move |this, _, w, cx| {
-                            if let Err(err) = this.workspace.set_number_format(preset.format) {
-                                this.workspace.set_error(err.to_string());
-                            } else {
-                                this.sync_inputs(w, cx);
-                            }
-                            cx.notify();
-                        },
-                    ))
-                }),
-            ));
+            );
 
         popup_overlay(panel)
     }

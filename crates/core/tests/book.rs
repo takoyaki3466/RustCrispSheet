@@ -430,3 +430,24 @@ fn undo_and_redo(seed: u64) -> Result<(), String> {
     }
     check(&rebuilt(&book), &snapshot(&book), "やり直しの後に計算し直したとき".to_owned())
 }
+
+#[test]
+fn dates_are_read_only_where_they_were_asked_for() {
+    let mut book = Book::new();
+    let (a, b) = (Pos::new(1, 1), Pos::new(1, 2));
+    book.type_text(0, a, "2026/1/5").unwrap();
+    assert_eq!(book.value(0, a), Value::Text("2026/1/5".into()));
+    book.set_column_kinds(0, 1..=2, ColumnKind::Date).unwrap();
+    book.type_text(0, b, "2026/1/5").unwrap();
+    assert_eq!(book.value(0, b), Value::Number(46027.));
+    // 型を戻しても、日付の表示形式が付いたセルでは日付のまま直せる。
+    book.set_column_kinds(0, 1..=2, ColumnKind::Auto).unwrap();
+    book.type_text(0, b, "2026/1/6").unwrap();
+    assert_eq!(book.value(0, b), Value::Number(46028.));
+    for _ in 0..3 {
+        book.undo().unwrap();
+    }
+    assert_eq!(book.column_kind(0, 1), ColumnKind::Date);
+    book.undo().unwrap();
+    assert_eq!((book.column_kind(0, 1), book.column_kind(0, 2)), Default::default());
+}

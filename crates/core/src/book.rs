@@ -428,7 +428,16 @@ impl Book {
     /// 打ち込まれた文字を、入れずに解釈だけする。
     pub fn read_input(&self, sheet: usize, at: Pos, text: &str) -> Cell {
         let kept = || self.sheets.get(sheet).and_then(|s| s.formats.get(&at)).cloned();
-        match interpret(text, self.column_kind(sheet, at.column)) {
+        let mut input = interpret(text, self.column_kind(sheet, at.column));
+        // 日付の表示形式が付いたセルでは、打った日付を文字にしない。
+        if matches!(input, Input::Text(_))
+            && self.column_kind(sheet, at.column) == ColumnKind::Auto
+            && let Some(format) = kept().filter(|format| crate::format::is_date(format))
+            && let Input::Number { value, .. } = interpret(text, ColumnKind::Date)
+        {
+            input = Input::Number { value, format: Some(format.to_string()) };
+        }
+        match input {
             Input::Empty => Cell { content: Content::Empty, format: kept() },
             Input::Text(text) => Cell { content: Content::Text(text), format: kept() },
             Input::Bool(on) => Cell { content: Content::Bool(on), format: kept() },
@@ -520,15 +529,28 @@ impl Book {
 
     /// 列の型を選ぶ。すでにあるセルの中身は変えない。
     pub fn set_column_kind(&mut self, sheet: usize, column: u32, kind: ColumnKind) -> Result<()> {
+        self.set_column_kinds(sheet, column..=column, kind)
+    }
+
+    /// 並んだ列の型を、1回の操作として選ぶ。
+    pub fn set_column_kinds(
+        &mut self,
+        sheet: usize,
+        columns: std::ops::RangeInclusive<u32>,
+        kind: ColumnKind,
+    ) -> Result<()> {
         self.data(sheet)?;
-        if !(1..=MAX_COLUMNS).contains(&column) {
+        if *columns.start() < 1 || *columns.end() > MAX_COLUMNS {
             return Err(EditError::OutOfRange);
         }
-        let before = self.column_kind(sheet, column);
-        if before == kind {
+        let before: Vec<_> = columns
+            .map(|column| (column, self.column_kind(sheet, column)))
+            .filter(|(_, before)| *before != kind)
+            .collect();
+        if before.is_empty() {
             return Ok(());
         }
-        self.perform("列の型の変更", Edit::Kind { sheet, column, before, after: kind })
+        self.perform("列の型の変更", Edit::Kind { sheet, before, after: kind })
     }
 
     /// 最後にシートを足す。名前が空いていなければ番号を付ける。
@@ -932,8 +954,10 @@ impl Book {
             Edit::Delete { sheet, axis, at, count, .. } => {
                 self.delete_lines(*sheet, *axis, *at, *count)
             }
-            Edit::Kind { sheet, column, after, .. } => {
-                self.put_kind(*sheet, *column, *after);
+            Edit::Kind { sheet, before, after } => {
+                for (column, _) in before {
+                    self.put_kind(*sheet, *column, *after);
+                }
                 Ok(())
             }
             Edit::AddSheet { index, name } => self.add_named(*index, name),
@@ -970,8 +994,10 @@ impl Book {
                 }
                 self.restore_formulas(formulas)
             }
-            Edit::Kind { sheet, column, before, .. } => {
-                self.put_kind(*sheet, *column, *before);
+            Edit::Kind { sheet, before, .. } => {
+                for (column, kind) in before {
+                    self.put_kind(*sheet, *column, *kind);
+                }
                 Ok(())
             }
             Edit::AddSheet { index, .. } => self.remove_at(*index),

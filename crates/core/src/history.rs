@@ -57,8 +57,8 @@ pub(crate) enum Edit {
     },
     Kind {
         sheet: usize,
-        column: u32,
-        before: ColumnKind,
+        /// 列と、変える前の型。
+        before: Vec<(u32, ColumnKind)>,
         after: ColumnKind,
     },
     AddSheet {

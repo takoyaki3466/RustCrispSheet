@@ -24,6 +24,11 @@ pub fn starting_with(prefix: &str, limit: usize) -> Vec<&'static str> {
     found
 }
 
+/// Excel にある関数。
+pub fn excel_names() -> impl Iterator<Item = &'static str> {
+    crate::arguments::names()
+}
+
 pub fn exists(name: &str) -> bool {
     names().any(|known| known.eq_ignore_ascii_case(name))
 }

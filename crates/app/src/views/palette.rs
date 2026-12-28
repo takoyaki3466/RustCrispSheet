@@ -4,6 +4,7 @@ use gpui::{
     AnimationExt as _, AnyElement, ClickEvent, Context, Focusable, MouseButton, Role, Window, div,
     prelude::*, px,
 };
+use table_editor_core::ColumnKind;
 use table_editor_core::chart::{ChartKind, StackMode};
 use table_editor_core::style::{Horizontal, StylePatch};
 use table_editor_core::{Axis, sort};
@@ -269,6 +270,18 @@ impl Root {
             CommandId::OpenList => {
                 self.toggle_list(cx);
                 None
+            }
+            CommandId::KindAuto => {
+                self.workspace.set_column_kind(ColumnKind::Auto).err().map(|e| e.to_string())
+            }
+            CommandId::KindText => {
+                self.workspace.set_column_kind(ColumnKind::Text).err().map(|e| e.to_string())
+            }
+            CommandId::KindNumber => {
+                self.workspace.set_column_kind(ColumnKind::Number).err().map(|e| e.to_string())
+            }
+            CommandId::KindDate => {
+                self.workspace.set_column_kind(ColumnKind::Date).err().map(|e| e.to_string())
             }
             CommandId::ChartColumn => {
                 self.insert_chart(ChartKind::Column(StackMode::Clustered), window, cx);

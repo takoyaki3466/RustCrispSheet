@@ -124,6 +124,11 @@ const COUNTS: &[(usize, usize, usize, &str)] = &[
     (3, 255, 2, "AVERAGEIFS SUMIFS"),
 ];
 
+/// 値の数の決まりがある、Excel の関数。
+pub(crate) fn names() -> impl Iterator<Item = &'static str> {
+    COUNTS.iter().flat_map(|(.., names)| names.split_whitespace())
+}
+
 /// Excel が受け取らない所があれば、その理由。
 pub(crate) fn refused(tree: &ASTNode) -> Option<String> {
     let mut reason = None;
