@@ -4,9 +4,12 @@
 
 mod adjust;
 mod cells;
+mod chart;
+mod color;
 mod formula;
 mod package;
 mod read;
+mod sheet;
 mod styles;
 mod write;
 mod xml;

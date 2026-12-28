@@ -91,6 +91,8 @@ pub enum Vertical {
 const MIN_FONT_SIZE: f32 = 1.0;
 const MAX_FONT_SIZE: f32 = 409.0;
 const MAX_INDENT: u8 = 250;
+/// 新しいブックの書体。日本語版の Excel と同じ。
+pub const DEFAULT_FONT: &str = "游ゴシック";
 
 /// 1セル分の書式。表示形式は `Book` の `Cell.format` が持つため含めない。
 #[derive(Clone, Debug, PartialEq)]
@@ -115,7 +117,7 @@ pub struct CellStyle {
 impl Default for CellStyle {
     fn default() -> Self {
         Self {
-            font_name: Arc::from("Calibri"),
+            font_name: Arc::from(DEFAULT_FONT),
             font_size: 11.0,
             bold: false,
             italic: false,
@@ -129,6 +131,15 @@ impl Default for CellStyle {
             wrap: false,
             indent: 0,
         }
+    }
+}
+
+// 文字の大きさは、いつも有限の数。
+impl Eq for CellStyle {}
+
+impl Hash for CellStyle {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash_key().hash(state);
     }
 }
 
@@ -339,6 +350,58 @@ impl StyleSheet {
             && self.rows.is_empty()
             && self.cols.is_empty()
             && *self.default == CellStyle::default()
+    }
+
+    /// 標準の書式だけを決めた、空の一覧。
+    pub fn with_default(style: CellStyle) -> Self {
+        Self { default: Arc::new(style), ..Self::new() }
+    }
+
+    /// ファイルから読んだ書式を入れる。`cells` は、行・列の書式と違うものだけにする。
+    pub fn load(
+        style: Arc<CellStyle>,
+        columns: BTreeMap<u32, Arc<CellStyle>>,
+        rows: BTreeMap<u32, Arc<CellStyle>>,
+        cells: BTreeMap<Pos, Arc<CellStyle>>,
+    ) -> Self {
+        let mut pool: HashMap<u64, Vec<Weak<CellStyle>>> = HashMap::new();
+        for style in columns.values().chain(rows.values()).chain(cells.values()) {
+            let known = pool.entry(style.hash_key()).or_default();
+            if known.len() < 8 && !known.iter().any(|old| old.as_ptr() == Arc::as_ptr(style)) {
+                known.push(Arc::downgrade(style));
+            }
+        }
+        Self {
+            default: style,
+            cells: Arc::new(cells),
+            rows: Arc::new(rows),
+            cols: Arc::new(columns),
+            pool: Arc::new(pool),
+        }
+    }
+
+    /// 書式を付けた行・セルのある行の番号。
+    pub fn styled_rows(&self) -> std::collections::BTreeSet<u32> {
+        self.rows.keys().copied().chain(self.cells.keys().map(|at| at.row)).collect()
+    }
+
+    pub fn row_style(&self, row: u32) -> Option<&Arc<CellStyle>> {
+        self.rows.get(&row)
+    }
+
+    pub fn column_style(&self, column: u32) -> Option<&Arc<CellStyle>> {
+        self.cols.get(&column)
+    }
+
+    pub fn styled_columns(&self) -> &BTreeMap<u32, Arc<CellStyle>> {
+        &self.cols
+    }
+
+    /// 1行の中の、行・列とは別に書式を付けたセル。
+    pub fn cells_in_row(&self, row: u32) -> impl Iterator<Item = (u32, &Arc<CellStyle>)> {
+        self.cells
+            .range(Pos::new(row, 1)..=Pos::new(row, MAX_COLUMNS))
+            .map(|(at, style)| (at.column, style))
     }
 
     /// 指定したセルの書式。範囲外は標準を返す。
@@ -1475,7 +1538,7 @@ mod tests {
     #[test]
     fn default_style_and_patch() {
         let base = CellStyle::default();
-        assert_eq!(base.font_name.as_ref(), "Calibri");
+        assert_eq!(base.font_name.as_ref(), DEFAULT_FONT);
         assert_eq!(base.font_size, 11.0);
         assert!(!base.bold && !base.italic && !base.underline && !base.strikethrough);
         assert_eq!(base.text_color, None);

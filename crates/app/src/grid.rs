@@ -21,8 +21,8 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent, actions, canvas, div,
     prelude::*, px,
 };
-use table_editor_core::Area;
 use table_editor_core::address::Pos;
+use table_editor_core::{Area, Axis};
 
 use crate::grid::document::VisibleCache;
 use crate::grid::fill::autofill_target;
@@ -570,6 +570,17 @@ impl GridInteraction {
             && source != target
             && let Err(err) = ws.autofill(source, target)
         {
+            ws.set_error(err.to_string());
+        }
+        let axis = match drag {
+            DragMode::ResizeCol { .. } => Some(Axis::Columns),
+            DragMode::ResizeRow { .. } => Some(Axis::Rows),
+            _ => None,
+        };
+        if let Some(axis) = axis
+            && let Err(err) = ws.commit_sizes(axis)
+        {
+            ws.doc_mut().sync_sizes();
             ws.set_error(err.to_string());
         }
         drag != DragMode::None

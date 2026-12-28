@@ -4,7 +4,7 @@ use std::path::Path;
 
 use table_editor_core::address::{Axis, MAX_COLUMNS, Pos};
 use table_editor_core::explain::{Explanation, explain};
-use table_editor_core::{Area, Book, Cell, Content, EditError, MoveError};
+use table_editor_core::{Area, Book, Cell, Content, EditError, MoveError, Sizes};
 use table_editor_io::Document as FileDocument;
 
 use crate::files::same_file;
@@ -438,6 +438,7 @@ impl WorkspaceState {
         let index = result?;
         let doc = self.doc_mut();
         doc.sheets.insert(index, SheetView::default());
+        doc.sync_sizes();
         doc.active_sheet = index;
         self.hidden_cache.invalidate();
         self.filter_panel = None;
@@ -482,6 +483,7 @@ impl WorkspaceState {
         if from < doc.sheets.len() && to < doc.sheets.len() {
             let view = doc.sheets.remove(from);
             doc.sheets.insert(to, view);
+            doc.sync_sizes();
             if doc.active_sheet == from {
                 doc.active_sheet = to;
             } else if from < doc.active_sheet && doc.active_sheet <= to {
@@ -1096,10 +1098,7 @@ impl WorkspaceState {
         let Some(res) = self.doc_mut().write_book(|b| b.insert(sheet, axis, at, count)) else {
             return Err(EditError::Engine("保存中のため変更できません".to_owned()));
         };
-        res?;
-        let doc = self.doc_mut();
-        doc.sheets[sheet].sizes.insert(axis, at, count);
-        Ok(())
+        res
     }
 
     pub fn delete_lines(&mut self, axis: Axis) -> Result<(), EditError> {
@@ -1113,10 +1112,43 @@ impl WorkspaceState {
         let Some(res) = self.doc_mut().write_book(|b| b.delete(sheet, axis, at, count)) else {
             return Err(EditError::Engine("保存中のため変更できません".to_owned()));
         };
-        res?;
-        let doc = self.doc_mut();
-        doc.sheets[sheet].sizes.delete(axis, at, count);
-        Ok(())
+        res
+    }
+
+    /// 動かしている間の列幅・行高を、1回の操作としてブックに入れる。
+    pub fn commit_sizes(&mut self, axis: Axis) -> Result<(), EditError> {
+        let sheet = self.doc().active_sheet;
+        let sizes = self.doc().sheet_view().sizes.lines.clone();
+        self.change_sizes(sheet, axis, sizes)
+    }
+
+    fn change_sizes(&mut self, sheet: usize, axis: Axis, sizes: Sizes) -> Result<(), EditError> {
+        let label = match axis {
+            Axis::Rows => "行の高さの変更",
+            Axis::Columns => "列の幅の変更",
+        };
+        let Some(res) = self.doc_mut().write_book(|b| b.set_sizes(sheet, label, sizes)) else {
+            return Err(EditError::Engine("保存中のため変更できません".to_owned()));
+        };
+        self.hidden_cache.invalidate();
+        res
+    }
+
+    /// 選んでいる行か列を隠すか、再び見せる。
+    pub fn set_lines_hidden(&mut self, axis: Axis, hidden: bool) -> Result<(), EditError> {
+        self.commit_before_action()?;
+        let sheet = self.doc().active_sheet;
+        let area = self.selection_area();
+        let (first, last) = match axis {
+            Axis::Rows => (area.first.row, area.last.row),
+            Axis::Columns => (area.first.column, area.last.column),
+        };
+        if hidden && (first, last) == (1, axis.limit()) {
+            return Err(EditError::Engine("すべてを隠すことはできません".to_owned()));
+        }
+        let mut sizes = self.doc().sheet_view().sizes.lines.clone();
+        sizes.set_hidden(axis, first, last, hidden);
+        self.change_sizes(sheet, axis, sizes)
     }
 
     pub fn undo(&mut self) -> Result<Option<&'static str>, EditError> {

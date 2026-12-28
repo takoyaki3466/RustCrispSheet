@@ -124,6 +124,8 @@ pub enum Average {
 /// カラースケールとデータバーの境界の決め方。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Threshold {
+    /// データバーだけで使う。0 か最小値（最大値）のうち、0 を含む側にする。
+    Auto,
     Min,
     Max,
     Number(f64),
@@ -640,6 +642,7 @@ fn mean_of(numbers: &[f64]) -> Option<f64> {
 
 fn resolve_threshold(threshold: Threshold, sorted: &[f64]) -> Option<f64> {
     match threshold {
+        Threshold::Auto => None,
         Threshold::Min => sorted.first().copied(),
         Threshold::Max => sorted.last().copied(),
         Threshold::Number(value) => value.is_finite().then_some(value),
@@ -757,8 +760,12 @@ fn resolve_bar(bar: &DataBar, sorted: &[f64]) -> ResolvedBar {
         negative_color: bar.negative_color.unwrap_or(bar.color),
         valid: false,
     };
+    let edge = |threshold, end: Option<&f64>, zero: fn(f64, f64) -> f64| match threshold {
+        Threshold::Auto => end.map(|end| zero(*end, 0.0)),
+        threshold => resolve_threshold(threshold, sorted),
+    };
     let (Some(low), Some(high)) =
-        (resolve_threshold(bar.min, sorted), resolve_threshold(bar.max, sorted))
+        (edge(bar.min, sorted.first(), f64::min), edge(bar.max, sorted.last(), f64::max))
     else {
         return invalid;
     };

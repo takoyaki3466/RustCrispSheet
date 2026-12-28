@@ -11,7 +11,7 @@ use crate::grid::batch::MoveDir;
 use crate::grid::document::{CachedCell, CellKind, Selection};
 
 /// 既定の書体名（core の CellStyle::default() と同じ）。
-pub const CORE_DEFAULT_FONT: &str = "Calibri";
+pub const CORE_DEFAULT_FONT: &str = table_editor_core::style::DEFAULT_FONT;
 /// 画面の標準書体（AppleStyle.md に従う）。
 pub const UI_DEFAULT_FONT: &str = "Yu Gothic UI";
 
@@ -85,7 +85,7 @@ pub const COLOR_SWATCHES: &[(&str, Color)] = &[
     ("薄紫", Color::new(243, 232, 255)),
 ];
 
-/// セルの書体名を画面用に解決する。既定（Calibri）は UI 標準書体を使う。
+/// セルの書体名を画面用に解決する。既定は UI 標準書体を使う。
 pub fn resolve_font_family(font_name: &str) -> &str {
     if font_name.is_empty() || font_name.eq_ignore_ascii_case(CORE_DEFAULT_FONT) {
         UI_DEFAULT_FONT

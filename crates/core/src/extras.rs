@@ -14,6 +14,7 @@ use crate::find;
 use crate::history::{Change, Edit, Step};
 use crate::layout::{Area, Layout, Structure};
 use crate::refs;
+use crate::sizes::Sizes;
 use crate::sort;
 use crate::style::{Border, CellStyle, MergeError, Merges, StylePatch, StyleSheet, normalize_area};
 use crate::validation::{self, ListSource};
@@ -68,7 +69,7 @@ impl Frozen {
 }
 
 /// グラフを識別する安定した番号。追加のたびに新しい番号が付き、シート操作でも変わらない。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChartId(u64);
 
 impl ChartId {
@@ -90,21 +91,32 @@ pub struct ChartEntry {
     pub chart: Chart,
 }
 
-/// 1シート分の書式・結合・フィルター・枠の固定・条件付き書式・入力規則。
+/// 1シート分の書式・結合・フィルター・枠の固定・条件付き書式・入力規則・寸法。
 /// 履歴が前後の姿を持てるよう、複製は `Arc` の参照数だけで済む。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SheetExtras {
-    pub(crate) style: StyleSheet,
-    pub(crate) merges: Merges,
-    pub(crate) filter: Option<Arc<Filter>>,
-    pub(crate) frozen: Frozen,
-    pub(crate) conditions: Arc<Vec<condition::Rule>>,
-    pub(crate) validations: Arc<validation::Rules>,
+    pub style: StyleSheet,
+    pub merges: Merges,
+    pub filter: Option<Arc<Filter>>,
+    pub frozen: Frozen,
+    pub conditions: Arc<Vec<condition::Rule>>,
+    pub validations: Arc<validation::Rules>,
+    pub sizes: Sizes,
 }
 
 impl SheetExtras {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 標準の書体と寸法だけを、同じブックのシートに合わせた空の設定。
+    fn blank_like(other: &Self) -> Self {
+        let sizes = &other.sizes;
+        Self {
+            style: StyleSheet::with_default((*other.style.default_style()).clone()),
+            sizes: Sizes::with_defaults(sizes.default_width(), sizes.default_height()),
+            ..Self::default()
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -114,6 +126,7 @@ impl SheetExtras {
             && self.frozen.is_empty()
             && self.conditions.is_empty()
             && self.validations.entries().is_empty()
+            && self.sizes == Sizes::default()
     }
 
     pub fn style(&self) -> &StyleSheet {
@@ -138,6 +151,10 @@ impl SheetExtras {
 
     pub fn validations(&self) -> &validation::Rules {
         &self.validations
+    }
+
+    pub fn sizes(&self) -> &Sizes {
+        &self.sizes
     }
 }
 
@@ -246,7 +263,7 @@ pub(crate) struct BookSnapshot {
 /// 付加情報の1回の変更。
 #[derive(Clone, Debug)]
 pub(crate) enum ExtrasEdit {
-    Sheet { sheet: usize, before: SheetExtras, after: SheetExtras },
+    Sheet { sheet: usize, before: Box<SheetExtras>, after: Box<SheetExtras> },
     Charts { before: Arc<Vec<ChartEntry>>, after: Arc<Vec<ChartEntry>> },
     Book { before: BookSnapshot, after: BookSnapshot },
 }
@@ -283,9 +300,16 @@ impl Book {
         self.extras(sheet).filter()
     }
 
-    /// フィルターの条件に合わず隠れている行番号を返す。フィルターがなければ空。
+    /// 隠れている行番号。フィルターの条件に合わない行と、隠すと決めた行。
     pub fn hidden_rows(&self, sheet: usize) -> BTreeSet<u32> {
-        self.filter(sheet).map_or_else(BTreeSet::new, |filter| filter.hidden_rows(self, sheet))
+        let mut rows =
+            self.filter(sheet).map_or_else(BTreeSet::new, |filter| filter.hidden_rows(self, sheet));
+        rows.extend(self.sizes(sheet).hidden_rows());
+        rows
+    }
+
+    pub fn sizes(&self, sheet: usize) -> &Sizes {
+        self.extras(sheet).sizes()
     }
 
     pub fn frozen(&self, sheet: usize) -> Frozen {
@@ -389,7 +413,11 @@ impl Book {
                 .collect();
             edits.push(Edit::Cells { sheet, changes });
         }
-        edits.push(Edit::Extras(ExtrasEdit::Sheet { sheet, before, after }));
+        edits.push(Edit::Extras(ExtrasEdit::Sheet {
+            sheet,
+            before: before.into(),
+            after: after.into(),
+        }));
         self.perform_many("セルの結合", edits)?;
         Ok(merged)
     }
@@ -404,7 +432,8 @@ impl Book {
         if removed.is_empty() {
             return Ok(Vec::new());
         }
-        let edit = Edit::Extras(ExtrasEdit::Sheet { sheet, before, after });
+        let edit =
+            Edit::Extras(ExtrasEdit::Sheet { sheet, before: before.into(), after: after.into() });
         self.perform_many("セルの結合解除", vec![edit])?;
         Ok(removed)
     }
@@ -420,6 +449,11 @@ impl Book {
             if filter.is_some() { "フィルターの設定" } else { "フィルターの解除" };
         let next = filter.map(Arc::new);
         self.update_sheet_extras(sheet, label, |extras| {
+            // フィルターを外したら、その範囲の行をすべて見せる。
+            if let (None, Some(old)) = (&next, &extras.filter) {
+                let area = old.area();
+                extras.sizes.set_hidden(Axis::Rows, area.first.row, area.last.row, false);
+            }
             extras.filter = next;
         })
     }
@@ -475,6 +509,35 @@ impl Book {
         self.update_sheet_extras(sheet, label, |extras| {
             extras.frozen = frozen;
         })
+    }
+
+    // ---- 寸法 ----
+
+    /// 列の幅・行の高さと、隠した行・列を変える。
+    pub fn set_sizes(&mut self, sheet: usize, label: &'static str, sizes: Sizes) -> Result<()> {
+        self.data(sheet)?;
+        self.update_sheet_extras(sheet, label, |extras| extras.sizes = sizes)
+    }
+
+    // ---- 読み込み ----
+
+    /// ファイルから読んだ書式などとグラフを入れる。履歴には残さない。
+    /// 読み込んだグラフの番号を、順に返す。
+    pub fn load_extras(&mut self, sheets: Vec<SheetExtras>, charts: Vec<Chart>) -> Vec<ChartId> {
+        let mut sheets = sheets;
+        sheets.resize(self.sheets.len(), SheetExtras::new());
+        self.extras = BookExtras::new(0);
+        self.extras.sheets = Arc::new(sheets);
+        let mut entries = Vec::new();
+        for chart in charts {
+            if self.check_chart_sheets(&chart).is_ok() {
+                entries.push(ChartEntry { id: ChartId(self.extras.next_chart_id), chart });
+            }
+            self.extras.next_chart_id += 1;
+        }
+        let last = self.extras.next_chart_id;
+        self.extras.charts = Arc::new(entries);
+        (1..last).map(ChartId).collect()
     }
 
     // ---- 条件付き書式 ----
@@ -640,8 +703,8 @@ impl Book {
         if extras_changed {
             edits.push(Edit::Extras(ExtrasEdit::Sheet {
                 sheet,
-                before: before_extras,
-                after: after_extras,
+                before: before_extras.into(),
+                after: after_extras.into(),
             }));
         }
         self.perform_many("並べ替え", edits)?;
@@ -731,7 +794,7 @@ impl Book {
     pub(crate) fn apply_extras(&mut self, edit: &ExtrasEdit) {
         match edit {
             ExtrasEdit::Sheet { sheet, after, .. } => {
-                Arc::make_mut(&mut self.extras.sheets)[*sheet] = after.clone();
+                Arc::make_mut(&mut self.extras.sheets)[*sheet] = (**after).clone();
             }
             ExtrasEdit::Charts { after, .. } => {
                 self.extras.charts = Arc::clone(after);
@@ -745,7 +808,7 @@ impl Book {
     pub(crate) fn revert_extras(&mut self, edit: &ExtrasEdit) {
         match edit {
             ExtrasEdit::Sheet { sheet, before, .. } => {
-                Arc::make_mut(&mut self.extras.sheets)[*sheet] = before.clone();
+                Arc::make_mut(&mut self.extras.sheets)[*sheet] = (**before).clone();
             }
             ExtrasEdit::Charts { before, .. } => {
                 self.extras.charts = Arc::clone(before);
@@ -770,7 +833,8 @@ impl Book {
         if after == before {
             return Ok(());
         }
-        let edit = Edit::Extras(ExtrasEdit::Sheet { sheet, before, after });
+        let edit =
+            Edit::Extras(ExtrasEdit::Sheet { sheet, before: before.into(), after: after.into() });
         self.perform_many(label, vec![edit])
     }
 
@@ -956,6 +1020,7 @@ fn apply_structure_to_snapshot(
                     target.filter = None;
                 }
                 target.frozen.insert_lines(*axis, *at, *count);
+                target.sizes.insert_lines(*axis, *at, *count);
                 if !target.conditions.is_empty() {
                     condition::insert_lines(
                         Arc::make_mut(&mut target.conditions),
@@ -998,6 +1063,7 @@ fn apply_structure_to_snapshot(
                     target.filter = None;
                 }
                 target.frozen.delete_lines(*axis, *at, *count);
+                target.sizes.delete_lines(*axis, *at, *count);
                 if !target.conditions.is_empty() {
                     condition::delete_lines(
                         Arc::make_mut(&mut target.conditions),
@@ -1031,7 +1097,8 @@ fn apply_structure_to_snapshot(
             }
         }
         Structure::AddSheet { index, .. } => {
-            sheets.insert(*index, SheetExtras::new());
+            let new = sheets.first().map_or_else(SheetExtras::new, SheetExtras::blank_like);
+            sheets.insert(*index, new);
             for entry in &mut charts {
                 entry.chart.add_sheet(*index);
             }

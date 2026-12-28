@@ -233,11 +233,14 @@ mod tests {
         let bold = StylePatch { bold: Some(true), ..StylePatch::default() };
         file.book.apply_style(0, area, &bold).unwrap();
         let xlsx = folder.0.join("a.xlsx");
-        assert_eq!(
-            save(&mut file, &xlsx, 0, &consent, &watch).unwrap(),
-            SaveOutcome::Ask(SaveQuestion::Losses(vec!["このアプリで付けた書式".to_owned()]))
-        );
-        assert!(!xlsx.exists());
+        // xlsx には、書式も数式も残る。
+        assert!(matches!(
+            save(&mut file, &xlsx, 0, &SaveConsent::default(), &watch).unwrap(),
+            SaveOutcome::Saved(_)
+        ));
+        let again = open(&xlsx);
+        assert!(again.book.style(0).get(Pos::new(1, 1)).bold);
+        assert_eq!(again.book.formula(0, Pos::new(1, 1)).as_deref(), Some("=1+2"));
     }
 
     #[test]

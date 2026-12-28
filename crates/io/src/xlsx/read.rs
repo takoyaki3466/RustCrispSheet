@@ -1,18 +1,28 @@
 //! xlsx を開いて、ブックを作る。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use table_editor_core::chart::Chart;
 use table_editor_core::load::{FormulaInput, Name, SheetInput, Target};
 use table_editor_core::refs::{rewrite, translate};
-use table_editor_core::{Area, Axis, Book, Cell, ColumnKind, Pos, Value};
+use table_editor_core::style::{CellStyle, Merges, StyleSheet};
+use table_editor_core::{
+    Area, Axis, Book, Cell, ChartId, ColumnKind, Pos, SheetExtras, Sizes, Value, validation,
+};
 
 use super::cells::{Rows, read_strings, unescape_control};
+use super::chart::{Context, Grid, chart_relation, has_chart, read_anchor, read_chart};
 use super::formula::{Table, from_file};
 use super::package::{Bytes, Package};
+use super::sheet::{
+    ReadFilter, ReadRules, Source, height_px, read_columns, read_defaults, read_filter,
+    read_frozen, read_merges,
+};
 use super::styles::Styles;
-use super::xml::{Element, attribute};
+use super::xml::Element;
 use crate::error::{Error, Result, Watch};
 
 /// 元のファイルと、その中のシートの場所。保存のときの下敷きにする。
@@ -23,6 +33,7 @@ pub struct Template {
     /// ブックのシートの順に並ぶ。
     pub(super) sheets: Vec<SheetPart>,
     pub(super) tables: Vec<TablePart>,
+    pub(super) charts: Vec<ChartPart>,
     /// ブックの内容が、すべて `bytes` にあるか。
     pub(super) complete: bool,
 }
@@ -36,6 +47,18 @@ pub(super) struct SheetPart {
 pub(super) struct TablePart {
     pub part: String,
     pub table: Table,
+}
+
+/// ファイルにあったグラフのうち、アプリが描けるもの。
+#[derive(Clone, Debug)]
+pub(super) struct ChartPart {
+    pub id: ChartId,
+    /// グラフを置いたシートの、ファイルでの番号。
+    pub sheet: usize,
+    /// 図の部品の中で、何番目の要素か。
+    pub anchor: usize,
+    pub relation: String,
+    pub part: String,
 }
 
 pub struct Opened {
@@ -123,9 +146,13 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
         None => Vec::new(),
     };
     watch.step(0.15)?;
+    let theme = match part_of("theme").filter(|part| package.has(part)) {
+        Some(part) => package.read(&part).ok(),
+        None => None,
+    };
     let styles = match part_of("styles").filter(|part| package.has(part)) {
-        Some(part) => Styles::read(Some(&package.read(&part)?))?,
-        None => Styles::read(None)?,
+        Some(part) => Styles::read(Some(&package.read(&part)?), theme.as_deref())?,
+        None => Styles::read(None, theme.as_deref())?,
     };
 
     let defined = root.child("definedNames").into_iter().flat_map(Element::elements);
@@ -149,17 +176,46 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
     }
 
     let mut inputs = Vec::new();
+    let mut settings = Vec::new();
     let share = 0.6 / sheets.len() as f32;
     for (index, sheet) in sheets.iter().enumerate() {
         let done = 0.15 + share * index as f32;
-        let source = SheetSource { index, strings: &strings, styles: &styles, tables: &known };
-        let mut input = source.read(&mut package, &sheet.part, watch, done)?;
+        let source = SheetSource {
+            index,
+            strings: &strings,
+            styles: &styles,
+            tables: &known,
+            names: &names,
+        };
+        let (mut input, setting) = source.read(&mut package, &sheet.part, watch, done)?;
+        settings.push(setting);
         input.name.clone_from(&names[index]);
         inputs.push(input);
         watch.step(done + share)?;
     }
     drop(strings);
-    let book = Book::load(inputs, book_names)?;
+    let mut book = Book::load(inputs, book_names)?;
+    let mut unknown = [0; 3];
+    let mut extras = Vec::new();
+    for (index, setting) in settings.into_iter().enumerate() {
+        unknown[0] += setting.rules.unknown_conditions;
+        unknown[1] += setting.rules.unknown_validations;
+        unknown[2] += setting.filter.as_ref().map_or(0, |filter| filter.unknown);
+        extras.push(setting.finish(&book, index));
+    }
+    book.load_extras(extras.clone(), Vec::new());
+    let (mut charts, unknown_charts) = read_charts(&mut package, &sheets, &book, &names, &styles)?;
+    let list = charts.iter().map(|(_, chart)| chart.clone()).collect();
+    let ids = book.load_extras(extras, list);
+    for ((part, _), id) in charts.iter_mut().zip(ids) {
+        part.id = id;
+    }
+    let charts = charts.into_iter().map(|(part, _)| part).collect();
+    let unknown = [unknown[0], unknown[1], unknown[2], unknown_charts];
+    let kinds = ["条件付き書式", "入力規則", "絞り込みの条件", "グラフ"];
+    for (kind, count) in kinds.into_iter().zip(unknown).filter(|(_, count)| *count > 0) {
+        notes.push(format!("見せられない{kind}が{count}個あります。ファイルにはそのまま残します"));
+    }
     let kept: usize = (0..sheets.len()).map(|sheet| book.kept(sheet).count()).sum();
     if kept > 0 {
         notes.push(format!(
@@ -167,7 +223,7 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
         ));
     }
     watch.step(1.)?;
-    let template = Template { bytes, workbook, sheets, tables, complete: true };
+    let template = Template { bytes, workbook, sheets, tables, charts, complete: true };
     Ok(Opened { book, template, notes })
 }
 
@@ -251,11 +307,93 @@ impl Shared {
     }
 }
 
+/// 図の部品から、描けるグラフを集める。描けないグラフの数も返す。
+fn read_charts(
+    package: &mut Package,
+    sheets: &[SheetPart],
+    book: &Book,
+    names: &[String],
+    styles: &Styles,
+) -> Result<(Vec<(ChartPart, Chart)>, usize)> {
+    let mut found = Vec::new();
+    let mut unknown = 0;
+    for (sheet, part) in sheets.iter().enumerate() {
+        let drawing = package.relations(&part.part)?.into_iter().find(|r| r.kind == "drawing");
+        let Some(drawing) = drawing.and_then(|r| r.target).filter(|part| package.has(part)) else {
+            continue;
+        };
+        // 図が壊れていても、表は見せる。
+        let Ok(document) = package.document(&drawing) else { continue };
+        let relations = package.relations(&drawing)?;
+        let hidden_rows = book.hidden_rows(sheet);
+        let grid = Grid { sizes: book.sizes(sheet), hidden_rows: &hidden_rows };
+        let context = Context { names, sheet, palette: &styles.palette };
+        for (index, anchor) in document.root.elements().enumerate() {
+            let mut read = || {
+                let id = chart_relation(anchor)?;
+                let relation = relations.iter().find(|r| r.id == id && r.kind == "chart")?;
+                let part = relation.target.clone().filter(|part| package.has(part))?;
+                let mut chart = read_chart(&package.document(&part).ok()?.root, &context)?;
+                chart.placement = read_anchor(anchor, &grid)?;
+                let id = ChartId::default();
+                let relation = relation.id.clone();
+                Some((ChartPart { id, sheet, anchor: index, relation, part }, chart))
+            };
+            match read() {
+                Some(chart) => found.push(chart),
+                None => unknown += usize::from(has_chart(anchor)),
+            }
+        }
+    }
+    Ok((found, unknown))
+}
+
+/// 計算した値がそろってから、ブックに入れる設定。
+struct Settings {
+    extras: SheetExtras,
+    /// ファイルで隠してある行。
+    hidden: BTreeSet<u32>,
+    filter: Option<ReadFilter>,
+    rules: ReadRules,
+}
+
+impl Settings {
+    fn finish(self, book: &Book, sheet: usize) -> SheetExtras {
+        let mut extras = self.extras;
+        let mut hidden = self.hidden;
+        if let Some(mut read) = self.filter {
+            read.expand_dates(book, sheet);
+            // 条件で隠れる行は、条件を変えれば出てくる。残りは、手で隠した行として持つ。
+            for row in read.filter.hidden_rows(book, sheet) {
+                hidden.remove(&row);
+            }
+            extras.filter = Some(Arc::new(read.filter));
+        }
+        for row in hidden {
+            extras.sizes.set_hidden(Axis::Rows, row, row, true);
+        }
+        extras.conditions = Arc::new(self.rules.conditions);
+        extras.validations = Arc::new(self.rules.validations);
+        extras
+    }
+}
+
+/// 行とセルから集める設定。
+struct RowSettings {
+    sizes: Sizes,
+    hidden: BTreeSet<u32>,
+    usual: Arc<CellStyle>,
+    columns: BTreeMap<u32, Arc<CellStyle>>,
+    rows: BTreeMap<u32, Arc<CellStyle>>,
+    cells: BTreeMap<Pos, Arc<CellStyle>>,
+}
+
 struct SheetSource<'a> {
     index: usize,
     strings: &'a [String],
     styles: &'a Styles,
     tables: &'a [Table],
+    names: &'a [String],
 }
 
 impl SheetSource<'_> {
@@ -265,46 +403,90 @@ impl SheetSource<'_> {
         part: &str,
         watch: &Watch,
         done: f32,
-    ) -> Result<SheetInput> {
+    ) -> Result<(SheetInput, Settings)> {
         let mut reader = Reader::from_reader(package.stream(part)?);
         let mut buffer = Vec::new();
         let mut input = SheetInput::default();
-        let mut has_kind = vec![false; Axis::Columns.limit() as usize + 1];
+        let digit = self.styles.digit_width();
+        let mut inside = false;
+        // 表の前と後ろの要素。
+        let (mut head, mut tail) = (Vec::new(), Vec::new());
+        let mut found: Option<RowSettings> = None;
         loop {
             buffer.clear();
-            match reader.read_event_into(&mut buffer)? {
-                Event::Start(start) if start.local_name().as_ref() == "sheetData" => {
-                    let rows = Rows::new(&mut reader, false);
-                    self.read_rows(rows, &mut input, watch, done)?;
-                    return Ok(input);
-                }
-                Event::Empty(start) if start.local_name().as_ref() == "sheetData" => {
-                    return Ok(input);
-                }
-                Event::Empty(start) if start.local_name().as_ref() == "col" => {
-                    let number = |name| attribute(&start, name).and_then(|n| n.parse::<u32>().ok());
-                    let format = number("style").and_then(|style| self.styles.format(style));
-                    if let (Some(first), Some(last), Some("@")) =
-                        (number("min"), number("max"), format.map(AsRef::as_ref))
-                    {
-                        // 同じ列を何度も挙げるファイルで、際限なく増えないようにする。
-                        for column in first.max(1)..=last.min(Axis::Columns.limit()) {
-                            if !std::mem::replace(&mut has_kind[column as usize], true) {
-                                input.kinds.push((column, ColumnKind::Text));
-                            }
-                        }
-                    }
-                }
-                Event::Eof => return Err(Error::Damaged(format!("{part} に表がありません"))),
-                _ => {}
+            let event = reader.read_event_into(&mut buffer)?;
+            let (start, empty) = match &event {
+                Event::Start(start) => (start, false),
+                Event::Empty(start) => (start, true),
+                Event::Eof => break,
+                _ => continue,
+            };
+            if !inside {
+                inside = true;
+                continue;
             }
+            if start.local_name().as_ref() == "sheetData" && found.is_none() {
+                let find = |name| head.iter().find(|element: &&Element| element.local() == name);
+                let mut sizes = read_defaults(find("sheetFormatPr"), digit);
+                let columns = read_columns(find("cols"), digit, self.styles, &mut sizes);
+                input.kinds.extend(columns.text.iter().map(|column| (*column, ColumnKind::Text)));
+                let mut settings = RowSettings {
+                    sizes,
+                    hidden: BTreeSet::new(),
+                    usual: self.styles.look(0),
+                    columns: columns.styles,
+                    rows: BTreeMap::new(),
+                    cells: BTreeMap::new(),
+                };
+                if !empty {
+                    let rows = Rows::new(&mut reader, false);
+                    self.read_rows(rows, &mut input, &mut settings, watch, done)?;
+                }
+                found = Some(settings);
+                continue;
+            }
+            let start = start.to_owned();
+            let element = if empty {
+                Element::from_empty(&start)
+            } else {
+                Element::read(&mut reader, &start)?
+            };
+            if found.is_some() { tail.push(element) } else { head.push(element) }
         }
+        let found = found.ok_or_else(|| Error::Damaged(format!("{part} に表がありません")))?;
+        let find = |list: &[Element], name: &str| {
+            list.iter().find(|element| element.local() == name).cloned()
+        };
+        let source = Source {
+            styles: self.styles,
+            tables: self.tables,
+            sheet: self.index,
+            names: self.names,
+        };
+        let mut merges = Merges::new();
+        for area in read_merges(find(&tail, "mergeCells").as_ref()) {
+            // 重なった結合は、Excel でも開けない。先に書いてあるほうだけを使う。
+            let _ = merges.add(area);
+        }
+        let extras = SheetExtras {
+            style: StyleSheet::load(found.usual, found.columns, found.rows, found.cells),
+            merges,
+            filter: None,
+            frozen: read_frozen(find(&head, "sheetViews").as_ref()),
+            conditions: Arc::default(),
+            validations: Arc::new(validation::Rules::default()),
+            sizes: found.sizes,
+        };
+        let filter = find(&tail, "autoFilter").as_ref().and_then(read_filter);
+        let rules = source.read(&tail);
+        Ok((input, Settings { extras, hidden: found.hidden, filter, rules }))
     }
 
     fn read_rows<R: std::io::BufRead>(
         &self,
         mut rows: Rows<R>,
         input: &mut SheetInput,
+        settings: &mut RowSettings,
         watch: &Watch,
         done: f32,
     ) -> Result<()> {
@@ -316,7 +498,25 @@ impl SheetSource<'_> {
                 watch.step(done)?;
             }
             arrays.retain(|(_, area)| area.last.row >= row.number);
+            if row.hidden || row.height == Some(0.) {
+                settings.hidden.insert(row.number);
+            }
+            if let Some(height) = row.height.map(height_px).filter(|height| *height > 0.) {
+                settings.sizes.load_height(row.number, height);
+            }
+            let row_look = row.style.map(|style| self.styles.look(style));
+            if let Some(look) = &row_look {
+                settings.rows.insert(row.number, look.clone());
+            }
             for cell in row.cells {
+                let look = self.styles.look(cell.style);
+                let inherited = row_look
+                    .as_ref()
+                    .or_else(|| settings.columns.get(&cell.at.column))
+                    .unwrap_or(&settings.usual);
+                if !Arc::ptr_eq(&look, inherited) && look != *inherited {
+                    settings.cells.insert(cell.at, look);
+                }
                 let format = self.styles.format(cell.style).cloned();
                 let value = cell.literal(self.strings)?;
                 let formula = cell.formula.as_ref();

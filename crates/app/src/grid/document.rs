@@ -419,7 +419,7 @@ impl Document {
         let path = file.path().map(PathBuf::from);
         let title = files::display_name(path.as_deref(), untitled_number);
         let rev = file.book.revision();
-        Self {
+        let mut document = Self {
             id,
             saved_revision: (!file.is_changed()).then_some(rev),
             file: Arc::new(Mutex::new(file)),
@@ -428,7 +428,9 @@ impl Document {
             active_sheet: 0,
             sheets: vec![SheetView::default(); count],
             revision: rev,
-        }
+        };
+        document.sync_sizes();
+        document
     }
 
     /// 裏の読み書きと計算に渡す。使っている間は、ほかの読み書きができない。
@@ -485,7 +487,16 @@ impl Document {
         let rev = guard.book.revision();
         drop(guard);
         self.revision = rev;
+        self.sync_sizes();
         Some(out)
+    }
+
+    /// 列幅と行高を、ブックにあるものに合わせる。
+    pub fn sync_sizes(&mut self) {
+        let Ok(guard) = self.file.try_lock() else { return };
+        for (sheet, view) in self.sheets.iter_mut().enumerate() {
+            view.sizes.lines = guard.book.sizes(sheet).clone();
+        }
     }
 
     pub fn sheet_view(&self) -> &SheetView {
@@ -509,6 +520,7 @@ impl Document {
         if self.active_sheet >= count {
             self.active_sheet = count - 1;
         }
+        self.sync_sizes();
     }
 }
 

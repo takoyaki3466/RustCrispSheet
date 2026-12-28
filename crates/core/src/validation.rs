@@ -303,6 +303,14 @@ impl Rules {
         self.entries.push(Entry { areas: vec![area], rule });
     }
 
+    /// ファイルから読んだ規則を足す。複数の範囲を、1つの規則のままにする。
+    pub fn load(&mut self, entry: Entry) {
+        for area in &entry.areas {
+            self.clear(*area);
+        }
+        self.entries.push(entry);
+    }
+
     /// 範囲から規則を外す。一部だけ重なるときは、残りの範囲に元の規則を残す。
     pub fn clear(&mut self, area: Area) {
         let Some(cut) = normalize_area(area) else { return };
@@ -725,7 +733,7 @@ fn content_to_value(content: &Content) -> Value {
 }
 
 /// `target` から `cut` を除いた残りの範囲（最大4つの長方形）を `out` に足す。
-pub(crate) fn subtract_area(target: Area, cut: Area, out: &mut Vec<Area>) {
+pub fn subtract_area(target: Area, cut: Area, out: &mut Vec<Area>) {
     let disjoint = target.last.row < cut.first.row
         || target.first.row > cut.last.row
         || target.last.column < cut.first.column

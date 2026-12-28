@@ -16,6 +16,9 @@ pub struct RawRow {
     pub attributes: String,
     /// 行の書式。`customFormat` があるときだけ。
     pub style: Option<u32>,
+    /// 高さ（pt）。
+    pub height: Option<f32>,
+    pub hidden: bool,
     pub cells: Vec<RawCell>,
 }
 
@@ -253,6 +256,8 @@ fn read_row(start: &BytesStart, last: u32) -> Result<RawRow> {
             _ => {
                 match key {
                     "s" => style = attribute.value.parse().ok(),
+                    "ht" => row.height = attribute.value.parse().ok(),
+                    "hidden" => row.hidden = matches!(&*attribute.value, "1" | "true"),
                     "customFormat" => custom = matches!(&*attribute.value, "1" | "true"),
                     _ => {}
                 }

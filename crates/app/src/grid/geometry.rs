@@ -1,17 +1,14 @@
 //! 表の寸法・見える範囲の計算・当たり判定。GPUI に依存せず、100万行でも全行を舐めない。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use table_editor_core::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::{Area, Frozen};
+use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use table_editor_core::{Area, Frozen, Sizes};
 
-pub const DEFAULT_COL_WIDTH: f32 = 96.;
-pub const DEFAULT_ROW_HEIGHT: f32 = 26.;
-const MIN_COL_WIDTH: f32 = 24.;
-const MAX_COL_WIDTH: f32 = 800.;
-const MIN_ROW_HEIGHT: f32 = 18.;
-const MAX_ROW_HEIGHT: f32 = 400.;
+pub use table_editor_core::sizes::{
+    DEFAULT_HEIGHT as DEFAULT_ROW_HEIGHT, DEFAULT_WIDTH as DEFAULT_COL_WIDTH,
+};
 pub const ROW_HEADER_WIDTH: f32 = 52.;
 pub const COL_HEADER_HEIGHT: f32 = 26.;
 pub const SCROLLBAR_SIZE: f32 = 12.;
@@ -140,104 +137,37 @@ pub struct ScrollState {
     pub y: f64,
 }
 
-/// 列幅と行高。既定と違うものだけを疎に持つ。
+/// 列幅と行高。中身はブックが持ち、ここでは画面の上の位置を計算する。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SheetSizes {
-    col_widths: BTreeMap<u32, f32>,
-    row_heights: BTreeMap<u32, f32>,
+    pub lines: Sizes,
 }
 
 impl SheetSizes {
     pub fn col_width(&self, col: u32) -> f32 {
-        self.col_widths.get(&col).copied().unwrap_or(DEFAULT_COL_WIDTH)
+        self.lines.col_width(col)
     }
 
     pub fn row_height(&self, row: u32) -> f32 {
-        self.row_heights.get(&row).copied().unwrap_or(DEFAULT_ROW_HEIGHT)
+        self.lines.row_height(row)
     }
 
     pub fn set_col_width(&mut self, col: u32, width: f32) {
-        if !(1..=MAX_COLUMNS).contains(&col) || !width.is_finite() {
-            return;
-        }
-        let clamped = width.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH).round();
-        if (clamped - DEFAULT_COL_WIDTH).abs() < 0.5 {
-            self.col_widths.remove(&col);
-        } else {
-            self.col_widths.insert(col, clamped);
-        }
+        self.lines.set_col_width(col, width);
     }
 
     pub fn set_row_height(&mut self, row: u32, height: f32) {
-        if !(1..=MAX_ROWS).contains(&row) || !height.is_finite() {
-            return;
-        }
-        let clamped = height.clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT).round();
-        if (clamped - DEFAULT_ROW_HEIGHT).abs() < 0.5 {
-            self.row_heights.remove(&row);
-        } else {
-            self.row_heights.insert(row, clamped);
-        }
-    }
-
-    /// 行または列の挿入に合わせて、変更した幅・高さをずらす。
-    pub fn insert(&mut self, axis: Axis, at: u32, count: u32) {
-        let (map, limit) = match axis {
-            Axis::Rows => (&mut self.row_heights, MAX_ROWS),
-            Axis::Columns => (&mut self.col_widths, MAX_COLUMNS),
-        };
-        *map = std::mem::take(map)
-            .into_iter()
-            .filter_map(|(line, size)| {
-                let next = if line < at { line } else { line.checked_add(count)? };
-                (next <= limit).then_some((next, size))
-            })
-            .collect();
-    }
-
-    /// 行または列の削除に合わせて、変更した幅・高さを詰める。
-    pub fn delete(&mut self, axis: Axis, at: u32, count: u32) {
-        let map = match axis {
-            Axis::Rows => &mut self.row_heights,
-            Axis::Columns => &mut self.col_widths,
-        };
-        let end = at.saturating_add(count);
-        *map = std::mem::take(map)
-            .into_iter()
-            .filter_map(|(line, size)| {
-                if line < at {
-                    Some((line, size))
-                } else if line < end {
-                    None
-                } else {
-                    Some((line - count, size))
-                }
-            })
-            .collect();
+        self.lines.set_row_height(row, height);
     }
 
     /// `col`（1始まり）の左端の座標。変更した列だけを見るため O(変更数)。
     pub fn col_offset(&self, col: u32) -> f64 {
-        let col = col.clamp(1, MAX_COLUMNS + 1);
-        let base = f64::from(col - 1) * f64::from(DEFAULT_COL_WIDTH);
-        let delta: f64 = self
-            .col_widths
-            .range(..col)
-            .map(|(_, &w)| f64::from(w) - f64::from(DEFAULT_COL_WIDTH))
-            .sum();
-        base + delta
+        self.lines.col_offset(col)
     }
 
     /// `row`（1始まり）の上端の座標。変更した行だけを見るため O(変更数)。
     pub fn row_offset(&self, row: u32) -> f64 {
-        let row = row.clamp(1, MAX_ROWS + 1);
-        let base = f64::from(row - 1) * f64::from(DEFAULT_ROW_HEIGHT);
-        let delta: f64 = self
-            .row_heights
-            .range(..row)
-            .map(|(_, &h)| f64::from(h) - f64::from(DEFAULT_ROW_HEIGHT))
-            .sum();
-        base + delta
+        self.lines.row_offset(row)
     }
 
     /// 隠れた行の高さを 0 として数えた、`row` の上端の座標。O(log H + 変更行数)。
@@ -246,15 +176,15 @@ impl SheetSizes {
             return self.row_offset(row);
         }
         let row = row.clamp(1, MAX_ROWS + 1);
-        let hidden_count = hidden.count_before(row);
+        let usual = f64::from(self.lines.default_height());
         let hidden_custom_delta: f64 = self
-            .row_heights
+            .lines
+            .heights()
             .range(..row)
             .filter(|(r, _)| hidden.contains(**r))
-            .map(|(_, &h)| f64::from(h) - f64::from(DEFAULT_ROW_HEIGHT))
+            .map(|(_, &h)| f64::from(h) - usual)
             .sum();
-        let hidden_total =
-            f64::from(hidden_count) * f64::from(DEFAULT_ROW_HEIGHT) + hidden_custom_delta;
+        let hidden_total = f64::from(hidden.count_before(row)) * usual + hidden_custom_delta;
         (self.row_offset(row) - hidden_total).max(0.)
     }
 
@@ -868,6 +798,7 @@ pub fn hit_test_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use table_editor_core::Axis;
 
     #[test]
     fn handles_million_rows_and_custom_sizes() {
@@ -916,14 +847,14 @@ mod tests {
         sizes.set_row_height(5, 48.);
         sizes.set_col_width(4, 150.);
 
-        sizes.insert(Axis::Rows, 3, 2);
+        sizes.lines.insert_lines(Axis::Rows, 3, 2);
         assert_eq!(sizes.row_height(5), DEFAULT_ROW_HEIGHT);
         assert_eq!(sizes.row_height(7), 48.);
 
-        sizes.delete(Axis::Rows, 1, 2);
+        sizes.lines.delete_lines(Axis::Rows, 1, 2);
         assert_eq!(sizes.row_height(5), 48.);
 
-        sizes.delete(Axis::Columns, 4, 1);
+        sizes.lines.delete_lines(Axis::Columns, 4, 1);
         assert_eq!(sizes.col_width(4), DEFAULT_COL_WIDTH);
     }
 

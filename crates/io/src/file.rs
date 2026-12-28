@@ -178,7 +178,7 @@ impl Document {
         let sheets = self.book.sheet_names().count();
         if !kind.is_text() {
             let mut lost = self.template.as_ref().map_or(Ok(Vec::new()), Template::losses)?;
-            lost.extend(self.unwritten());
+            lost.extend(self.template.iter().flat_map(|template| template.unwritable(&self.book)));
             return Ok(lost);
         }
         let mut lost = Vec::new();
@@ -190,30 +190,20 @@ impl Document {
         }) {
             lost.push("数式（結果の値だけが残ります）".to_owned());
         }
-        if self.template.is_some() || self.unwritten().next().is_some() {
+        if self.template.is_some() || self.is_decorated() {
             lost.push("書式・グラフ・条件付き書式など、値以外のすべて".to_owned());
         }
         Ok(lost)
     }
 
-    /// このアプリで加えた内容のうち、まだ xlsx に書き出せないもの。
-    fn unwritten(&self) -> impl Iterator<Item = String> {
-        let book = &self.book;
-        let any = |test: fn(&SheetExtras) -> bool| {
-            (0..book.sheet_names().count()).any(|sheet| test(book.extras(sheet)))
+    /// 値のほかに、書式やグラフなどがあるか。列の幅だけなら数えない。
+    fn is_decorated(&self) -> bool {
+        let plain = |extras: &SheetExtras| {
+            let sizes = Default::default();
+            SheetExtras { sizes, ..extras.clone() }.is_empty()
         };
-        [
-            (any(|e| !e.style().is_empty()), "このアプリで付けた書式"),
-            (any(|e| !e.merges().is_empty()), "このアプリで結合したセル"),
-            (any(|e| e.filter().is_some()), "このアプリで付けたフィルター"),
-            (any(|e| !e.frozen().is_empty()), "このアプリで固定した枠"),
-            (any(|e| !e.conditions().is_empty()), "このアプリで付けた条件付き書式"),
-            (any(|e| !e.validations().entries().is_empty()), "このアプリで付けた入力規則"),
-            (!book.charts().is_empty(), "このアプリで作ったグラフ"),
-        ]
-        .into_iter()
-        .filter(|(lost, _)| *lost)
-        .map(|(_, name)| name.to_owned())
+        let sheets = self.book.sheet_names().count();
+        !self.book.charts().is_empty() || !(0..sheets).all(|sheet| plain(self.book.extras(sheet)))
     }
 
     /// 開いたファイルに上書きする。ほかで変更されていれば、書かずに知らせる。

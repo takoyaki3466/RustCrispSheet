@@ -1,24 +1,34 @@
 //! ブックを xlsx に書く。元のファイルを下敷きにして、変わった所だけを書き直す。
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Seek, Write};
+use std::sync::Arc;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use table_editor_core::book::canonical;
+use table_editor_core::chart::Chart;
 use table_editor_core::format::plain;
 use table_editor_core::load::needs_array;
+use table_editor_core::style::CellStyle;
 use table_editor_core::{
-    Area, Axis, Book, Content, ErrorKind, Layout, Pos, Used, Value, address::column_name,
+    Area, Axis, Book, ChartId, Content, ErrorKind, Layout, Pos, Used, Value, address::column_name,
 };
 use zip::ZipWriter;
 
 use super::adjust::{Adjust, insert_after};
 use super::cells::{RawCell, RawRow, Rows, escape_text, read_strings};
+use super::chart::{
+    Context, DRAWING, Grid, SHEET_DRAWING, change_chart, new_anchor, new_chart, normal,
+    read_anchor, read_chart, same_place, write_anchor,
+};
 use super::formula::{Table, from_file, mentions_table, to_file};
-use super::package::{Changes, Package, options, relations_name};
+use super::package::{Changes, Package, options, relations_name, relations_of};
 use super::read::{Shared, SheetPart, Template};
+use super::sheet::{
+    ColumnStyles, Writer, column_styles, height_points, height_px, on_table, place,
+};
 use super::styles::Styles;
 use super::xml::{Document, Element, Node, raw};
 use crate::error::{Error, Result, Watch};
@@ -29,6 +39,8 @@ const SHEET_TYPE: &str =
 const METADATA_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml";
 const STYLES_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml";
+const DRAWING_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
+const CHART_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 /// 足した部品の名前と、その種類。
@@ -124,7 +136,14 @@ impl Template {
         add("xl/styles.xml", &default_styles())?;
         let bytes = zip.finish()?.into_inner().into();
         let workbook = "xl/workbook.xml".to_owned();
-        Ok(Self { bytes, workbook, sheets, tables: Vec::new(), complete: false })
+        Ok(Self {
+            bytes,
+            workbook,
+            sheets,
+            tables: Vec::new(),
+            charts: Vec::new(),
+            complete: false,
+        })
     }
 
     /// 保存すると失われるもの。
@@ -134,12 +153,40 @@ impl Template {
         Ok(if signed { vec!["デジタル署名".to_owned()] } else { Vec::new() })
     }
 
+    /// Excel の決まりで書けないため、保存すると失われるもの。
+    pub fn unwritable(&self, book: &Book) -> Vec<String> {
+        let tables = tables_now(self.tables.iter().map(|part| &part.table), &book.layout());
+        let any = |test: &dyn Fn(usize) -> bool| (0..book.sheet_names().count()).any(test);
+        let merged =
+            |sheet| book.merges(sheet).all().iter().any(|area| on_table(&tables, sheet, *area));
+        let filtered =
+            |sheet| book.filter(sheet).is_some_and(|f| on_table(&tables, sheet, f.area()));
+        [
+            (any(&merged), "テーブルの中で結合したセル（結合だけを解除します）"),
+            (any(&filtered), "テーブルと重なるフィルター"),
+        ]
+        .into_iter()
+        .filter(|(lost, _)| *lost)
+        .map(|(_, name)| name.to_owned())
+        .collect()
+    }
+
     /// マクロを含むか。含むファイルは `.xlsm` でしか保存できない。
     pub fn has_macros(&self) -> Result<bool> {
         let mut package = Package::open(self.bytes.clone())?;
         let relations = package.relations(&self.workbook)?;
         Ok(relations.iter().any(|relation| relation.kind == "vbaProject"))
     }
+}
+
+/// 今の行・列・シートに合わせたテーブル。消えたものは除く。
+fn tables_now<'a>(tables: impl Iterator<Item = &'a Table>, layout: &Layout) -> Vec<Table> {
+    tables
+        .filter_map(|table| {
+            let area = layout.area(table.sheet, table.area)?;
+            Some(Table { sheet: layout.now(table.sheet)?, area, ..table.clone() })
+        })
+        .collect()
 }
 
 /// テーブルの直し方の結果。
@@ -165,6 +212,11 @@ struct Saver<'a> {
     old_tables: Vec<Table>,
     old_names: Vec<String>,
     tables: TableChanges,
+    /// 直した後のテーブル。シートは今の番号。
+    tables_now: Vec<Table>,
+    names: Vec<String>,
+    /// 図を新しく付けたシート（今の番号）と、そのつながりの番号。
+    drawings: BTreeMap<usize, String>,
     /// 動的配列の印の番号。使ったときに、部品を足す。
     dynamic: DynamicMark,
 }
@@ -212,10 +264,14 @@ fn write<W: Write + Seek>(
         Some(part) => read_strings(package.stream(part)?)?,
         None => Vec::new(),
     };
+    let theme = match part_of(&package, "theme") {
+        Some(part) => package.read(&part).ok(),
+        None => None,
+    };
     let styles_part = part_of(&package, "styles");
     let styles = match &styles_part {
-        Some(part) => Styles::read(Some(&package.read(part)?))?,
-        None => Styles::read(Some(&default_styles()))?,
+        Some(part) => Styles::read(Some(&package.read(part)?), theme.as_deref())?,
+        None => Styles::read(Some(&default_styles()), theme.as_deref())?,
     };
     let metadata_part = part_of(&package, "sheetMetadata");
     let metadata = match &metadata_part {
@@ -226,7 +282,18 @@ fn write<W: Write + Seek>(
     let tables = change_tables(book, template, &layout, &mut package, &mut changes)?;
     watch.step(0.1)?;
 
-    let saver = Saver {
+    let mut current_tables = tables.tables.clone();
+    current_tables.retain_mut(|table| match layout.now(table.sheet) {
+        Some(now) => {
+            table.sheet = now;
+            true
+        }
+        None => false,
+    });
+    let mut saver = Saver {
+        tables_now: current_tables,
+        names: book.sheet_names().map(str::to_owned).collect(),
+        drawings: BTreeMap::new(),
         strict,
         book,
         template,
@@ -243,6 +310,7 @@ fn write<W: Write + Seek>(
     if !saver.layout.is_unchanged() || !saver.tables.renames.is_empty() {
         saver.change_parts(&mut package, &mut changes)?;
     }
+    saver.drawings = saver.change_charts(&mut package, &mut changes, &parts, &mut added)?;
     changes.drop_unreachable(&mut package)?;
     changes.forget_unchanged(&mut package)?;
 
@@ -366,6 +434,12 @@ fn new_name(package: &Package, changes: &Changes, folder: &str, stem: &str) -> S
         .map(|number| format!("{folder}{stem}{number}.xml"))
         .find(|name| !package.has(name) && !changes.parts.contains_key(name))
         .unwrap_or_default()
+}
+
+/// つながりのない部品の、つながりの一覧。
+fn no_relations() -> String {
+    let package = "http://schemas.openxmlformats.org/package/2006/relationships";
+    format!("{HEAD}<Relationships xmlns=\"{package}\"/>")
 }
 
 /// つながりを足し、その番号を返す。
@@ -793,6 +867,107 @@ impl Saver<'_> {
         Ok(())
     }
 
+    /// グラフを今の内容に合わせる。図を新しく付けたシートと、つながりの番号を返す。
+    fn change_charts(
+        &self,
+        package: &mut Package,
+        changes: &mut Changes,
+        parts: &[String],
+        added: &mut Vec<Added>,
+    ) -> Result<BTreeMap<usize, String>> {
+        let folder = self.template.workbook.rsplit_once('/');
+        let folder = folder.map_or(String::new(), |(folder, _)| format!("{folder}/"));
+        let mut new_drawings = BTreeMap::new();
+        for (now, sheet_part) in parts.iter().enumerate() {
+            let first = self.layout.first(now);
+            let olds: Vec<_> =
+                self.template.charts.iter().filter(|chart| Some(chart.sheet) == first).collect();
+            let mut news: BTreeMap<ChartId, &Chart> =
+                self.book.sheet_charts(now).map(|entry| (entry.id, &entry.chart)).collect();
+            if olds.is_empty() && news.is_empty() {
+                continue;
+            }
+            let hidden_rows = self.book.hidden_rows(now);
+            let grid = Grid { sizes: self.book.sizes(now), hidden_rows: &hidden_rows };
+
+            // 図の部品。なければ作り、シートとつなぐ。
+            let sheet_relations = relations_name(sheet_part);
+            let text = changes.read(package, &sheet_relations)?;
+            let mut relations = Document::parse(text.as_deref().unwrap_or(&no_relations()))?;
+            let known = relations_of(sheet_part, &relations.root);
+            let known = known.into_iter().find(|relation| relation.kind == "drawing");
+            let drawing = match known.and_then(|relation| relation.target) {
+                Some(part) => part,
+                None => {
+                    let part = new_name(package, changes, &format!("{folder}drawings/"), "drawing");
+                    new_drawings.insert(now, add_relation(&mut relations, "drawing", &part));
+                    changes.parts.insert(sheet_relations, relations.write());
+                    let text = format!(
+                        "{HEAD}<xdr:wsDr xmlns:xdr=\"{SHEET_DRAWING}\" xmlns:a=\"{DRAWING}\"/>"
+                    );
+                    changes.parts.insert(part.clone(), text);
+                    added.push((part.clone(), DRAWING_TYPE));
+                    part
+                }
+            };
+            let text = changes.read(package, &drawing)?;
+            let mut document = Document::parse(&text.unwrap_or_default())?;
+            let drawing_relations = relations_name(&drawing);
+            let text = changes.read(package, &drawing_relations)?;
+            let mut relations = Document::parse(text.as_deref().unwrap_or(&no_relations()))?;
+
+            let styles = self.styles.borrow();
+            let context = Context { names: &self.names, sheet: now, palette: &styles.palette };
+            let mut gone = Vec::new();
+            for old in olds {
+                let Some(new) = news.remove(&old.id) else {
+                    gone.push(old);
+                    continue;
+                };
+                let anchor = document.root.elements_mut().nth(old.anchor);
+                if let Some(anchor) = anchor
+                    && read_anchor(anchor, &grid).is_none_or(|at| !same_place(&at, &new.placement))
+                {
+                    write_anchor(anchor, &new.placement, &grid);
+                }
+                let text = changes.read(package, &old.part)?.unwrap_or_default();
+                let mut chart = Document::parse(&text)?;
+                let Some(before) = read_chart(&chart.root, &context) else { continue };
+                let (before, wanted) = (normal(&before), normal(new));
+                if before != wanted {
+                    change_chart(&mut chart.root, &before, &wanted, &self.names);
+                    changes.parts.insert(old.part.clone(), chart.write());
+                }
+            }
+            let mut index = 0;
+            document.root.children.retain(|child| {
+                if !matches!(child, Node::Element(_)) {
+                    return true;
+                }
+                index += 1;
+                !gone.iter().any(|old| old.anchor + 1 == index)
+            });
+            relations.root.retain(|relation| {
+                relation.attr("Id").is_none_or(|id| !gone.iter().any(|old| old.relation == id))
+            });
+            for new in news.values() {
+                let part = new_name(package, changes, &format!("{folder}charts/"), "chart");
+                let id = add_relation(&mut relations, "chart", &part);
+                let anchor = new_anchor(&document.root, &new.placement, &grid, &id);
+                document.root.children.push(Node::Element(anchor));
+                let mut text = HEAD.to_owned();
+                new_chart(&normal(new), &self.names).write(&mut text);
+                changes.parts.insert(part.clone(), text);
+                added.push((part, CHART_TYPE));
+            }
+            changes.parts.insert(drawing, document.write());
+            if relations.root.has_elements() || package.has(&drawing_relations) {
+                changes.parts.insert(drawing_relations, relations.write());
+            }
+        }
+        Ok(new_drawings)
+    }
+
     fn write_sheet<R: BufRead, W: Write>(
         &self,
         now: usize,
@@ -805,25 +980,42 @@ impl Saver<'_> {
         let adjust = self.adjust();
         let mut reader = Reader::from_reader(input);
         let mut buffer = Vec::new();
+        let mut writer = Writer {
+            book: self.book,
+            sheet: now,
+            names: &self.names,
+            styles: &self.styles,
+            tables: &self.tables_now,
+            strict: self.strict,
+            prefix: String::new(),
+        };
+        // 表の前と後ろの要素は、集めてから今の内容に合わせる。
         let mut text = String::new();
-        let mut depth = 0;
-        let mut columns = BTreeMap::new();
+        let mut inside = false;
         let mut found = false;
+        let mut around = Vec::new();
         loop {
             buffer.clear();
             let event = reader.read_event_into(&mut buffer)?;
             match &event {
                 Event::Start(start) | Event::Empty(start) => {
                     let empty = matches!(event, Event::Empty(_));
-                    if depth == 0 {
+                    if !inside {
                         text += &format!("<{}{}>", start.name().as_ref(), start.attributes_raw());
-                        depth = 1;
+                        if let Some((prefix, _)) = start.name().as_ref().split_once(':') {
+                            writer.prefix = format!("{prefix}:");
+                        }
+                        inside = true;
                         continue;
                     }
                     let start = start.to_owned();
                     let name = start.name().as_ref().to_owned();
-                    if start.local_name().as_ref() == "sheetData" {
+                    if start.local_name().as_ref() == "sheetData" && !found {
                         found = true;
+                        let mut head = std::mem::take(&mut around);
+                        writer.change_head(&mut head);
+                        head.iter().for_each(|element| element.write(&mut text));
+                        let columns = column_styles(head.iter().find(|e| e.local() == "cols"));
                         text += &format!("<{name}>");
                         out.write_all(text.as_bytes())?;
                         text.clear();
@@ -849,27 +1041,23 @@ impl Saver<'_> {
                         }
                         _ => true,
                     };
-                    if !keep {
-                        continue;
+                    if keep {
+                        around.push(element);
                     }
-                    if element.local() == "cols" {
-                        for column in element.elements() {
-                            let number =
-                                |name| column.attr(name).and_then(|n| n.parse::<u32>().ok());
-                            if let (Some(a), Some(b), Some(style)) =
-                                (number("min"), number("max"), number("style"))
-                            {
-                                columns.insert(a, (b, style));
-                            }
-                        }
-                    }
-                    element.write(&mut text);
                 }
                 Event::End(end) => {
+                    writer.change_tail(&mut around)?;
+                    if let Some(id) = self.drawings.get(&now) {
+                        let drawing = Element::new(&format!("{}drawing", writer.prefix));
+                        let drawing = drawing.with("xmlns:r", RELATION).with("r:id", id);
+                        place(&mut around, drawing);
+                    }
+                    around.drain(..).for_each(|element| element.write(&mut text));
                     text += &format!("</{}>", end.name().as_ref());
                 }
                 Event::Eof => break,
-                other => text.extend(raw(other)),
+                other if !inside => text.extend(raw(other)),
+                _ => {}
             }
         }
         if !found {
@@ -906,7 +1094,7 @@ impl Saver<'_> {
         now: usize,
         first: Option<usize>,
         rows: Option<Rows<R>>,
-        columns: &BTreeMap<u32, (u32, u32)>,
+        columns: &ColumnStyles,
         out: &mut W,
         watch: &Watch,
         done: f32,
@@ -920,7 +1108,13 @@ impl Saver<'_> {
             spills: self.book.spill_areas(now),
             shared: Shared::default(),
             text: String::new(),
+            hidden: self.book.hidden_rows(now),
         };
+        // 値がなくても、書式や高さのために書く行。
+        let mut bare = self.book.style(now).styled_rows();
+        bare.extend(self.book.sizes(now).heights().keys());
+        bare.extend(&sheet.hidden);
+        let mut bare = bare.into_iter().peekable();
         // 見出しに書く文字のうち、まだ書いていないもの。
         let mut headers: BTreeMap<Pos, &String> = self
             .tables
@@ -956,9 +1150,8 @@ impl Saver<'_> {
                     cells = &patched;
                 }
                 headers = headers.split_off(&Pos::new(row + 1, 0));
-                while let Some((at, original)) = originals.before(row, &mut sheet.shared)? {
-                    sheet.row(at, Some(original), &[])?;
-                }
+                write_between(&mut sheet, &mut originals, &mut bare, row, out)?;
+                bare.next_if_eq(&row);
                 let original = originals.at(row, &mut sheet.shared)?;
                 sheet.row(row, original, cells)?;
                 if sheet.text.len() > 1 << 16 {
@@ -970,11 +1163,31 @@ impl Saver<'_> {
             result.is_ok()
         });
         result?;
-        while let Some((at, original)) = originals.before(u32::MAX, &mut sheet.shared)? {
-            sheet.row(at, Some(original), &[])?;
-        }
+        write_between(&mut sheet, &mut originals, &mut bare, u32::MAX, out)?;
         out.write_all(sheet.text.as_bytes())?;
         Ok(())
+    }
+}
+
+/// `limit` の行より前にある、値のない行を書く。
+fn write_between<R: BufRead, W: Write>(
+    sheet: &mut SheetWriter,
+    originals: &mut Originals<R>,
+    bare: &mut std::iter::Peekable<impl Iterator<Item = u32>>,
+    limit: u32,
+    out: &mut W,
+) -> Result<()> {
+    loop {
+        let old = originals.peek(&mut sheet.shared)?;
+        let next = old.into_iter().chain(bare.peek().copied()).min();
+        let Some(row) = next.filter(|row| *row < limit) else { return Ok(()) };
+        bare.next_if_eq(&row);
+        let original = originals.at(row, &mut sheet.shared)?;
+        sheet.row(row, original, &[])?;
+        if sheet.text.len() > 1 << 16 {
+            out.write_all(sheet.text.as_bytes())?;
+            sheet.text.clear();
+        }
     }
 }
 
@@ -1010,9 +1223,10 @@ impl<R: BufRead> Originals<'_, '_, R> {
         Ok(())
     }
 
-    fn before(&mut self, row: u32, shared: &mut Shared) -> Result<Option<(u32, RawRow)>> {
+    /// 次の行の番号。
+    fn peek(&mut self, shared: &mut Shared) -> Result<Option<u32>> {
         self.fill(shared)?;
-        Ok(self.next.take_if(|(at, _)| *at < row))
+        Ok(self.next.as_ref().map(|(at, _)| *at))
     }
 
     fn at(&mut self, row: u32, shared: &mut Shared) -> Result<Option<RawRow>> {
@@ -1026,38 +1240,94 @@ struct SheetWriter<'a> {
     now: usize,
     first: Option<usize>,
     /// 列の書式。左端の列から、右端の列と書式の番号を引く。
-    columns: &'a BTreeMap<u32, (u32, u32)>,
+    columns: &'a ColumnStyles,
     spills: BTreeMap<Pos, Area>,
     shared: Shared,
     text: String,
+    /// 隠れている行。
+    hidden: BTreeSet<u32>,
+}
+
+/// 1つのセルの書式を決めるもの。
+struct Look<'a> {
+    /// 元のセルがないときの、行か列の書式の番号。
+    inherited: u32,
+    /// 画面で見えている書式。
+    look: &'a Arc<CellStyle>,
 }
 
 impl SheetWriter<'_> {
     fn row(&mut self, row: u32, original: Option<RawRow>, cells: &[Used]) -> Result<()> {
+        let saver = self.saver;
         let original = original.unwrap_or_default();
+        let sheet = saver.book.style(self.now);
+        let row_look = sheet.row_style(row);
+        let row_style = row_look.map(|look| {
+            let mut styles = saver.styles.borrow_mut();
+            let base = original.style.unwrap_or(0);
+            let format = styles.format(base).cloned();
+            styles.with(base, look, format.as_ref())
+        });
+        let attributes = self.row_attributes(row, &original, row_style);
         let start = self.text.len();
-        self.text += &format!("<row r=\"{row}\"{}>", original.attributes);
+        self.text += &format!("<row r=\"{row}\"{attributes}>");
         let empty = self.text.len();
+
+        let usual = sheet.default_style();
         let mut cells = cells.iter().peekable();
-        for old in original.cells {
-            let place = self
-                .first
-                .and_then(|first| self.saver.layout.span(first, Axis::Columns, [old.at.column; 2]));
-            let Some([column, _]) = place else { continue };
-            while let Some(new) = cells.next_if(|used| used.column < column) {
-                self.new_cell(row, new, original.style)?;
-            }
+        let mut styled = sheet.cells_in_row(row).peekable();
+        let layout = &saver.layout;
+        let first = self.first;
+        let mut olds = original
+            .cells
+            .iter()
+            .filter_map(|old| {
+                let [column, _] = layout.span(first?, Axis::Columns, [old.at.column; 2])?;
+                Some((column, old))
+            })
+            .peekable();
+        loop {
+            let next = [
+                olds.peek().map(|(column, _)| *column),
+                cells.peek().map(|used| used.column),
+                styled.peek().map(|(column, _)| *column),
+            ];
+            let Some(column) = next.into_iter().flatten().min() else { break };
             let at = Pos::new(row, column);
-            match cells.next_if(|used| used.column == column) {
-                Some(used) => self.old_cell(at, &old, used)?,
-                None => self.blank(at, old.style),
+            let old = olds.next_if(|(at, _)| *at == column).map(|(_, old)| old);
+            let used = cells.next_if(|used| used.column == column);
+            let own = styled.next_if(|(at, _)| *at == column).map(|(_, look)| look);
+            let look = Look {
+                inherited: row_style.unwrap_or_else(|| {
+                    let found = self.columns.range(..=column).next_back();
+                    found.filter(|(_, (last, _))| *last >= column).map_or(0, |(_, (_, s))| *s)
+                }),
+                look: own.or(row_look).or_else(|| sheet.column_style(column)).unwrap_or(&usual),
+            };
+            match (old, used) {
+                (Some(old), Some(used)) => self.old_cell(at, old, used, look)?,
+                (None, Some(used)) => {
+                    // 表示形式は、画面で見えていたとおりにする。
+                    let format = used.cell.format.as_ref();
+                    let style = saver.styles.borrow_mut().with(look.inherited, look.look, format);
+                    self.cell(at, style, used)?;
+                }
+                (Some(old), None) => {
+                    let style = saver.styles.borrow_mut().with(old.style, look.look, None);
+                    if style != 0 || look.inherited != 0 {
+                        self.blank(at, style);
+                    }
+                }
+                (None, None) => {
+                    let style = saver.styles.borrow_mut().with(look.inherited, look.look, None);
+                    if style != look.inherited {
+                        self.blank(at, style);
+                    }
+                }
             }
-        }
-        for new in cells {
-            self.new_cell(row, new, original.style)?;
         }
         if self.text.len() == empty {
-            if original.attributes.is_empty() {
+            if attributes.is_empty() {
                 self.text.truncate(start);
             } else {
                 self.text.truncate(empty - 1);
@@ -1069,26 +1339,44 @@ impl SheetWriter<'_> {
         Ok(())
     }
 
-    fn blank(&mut self, at: Pos, style: u32) {
-        if style != 0 {
-            self.text += &format!("<c r=\"{at}\" s=\"{style}\"/>");
+    /// 行の属性。高さ・隠すか・書式が元のままなら、書いてあるとおりに残す。
+    fn row_attributes(&self, row: u32, original: &RawRow, style: Option<u32>) -> String {
+        let sizes = self.saver.book.sizes(self.now);
+        let usual = sizes.default_height();
+        let height = sizes.heights().get(&row).copied().unwrap_or(usual);
+        let old = original.height.map(height_px).filter(|height| *height > 0.).unwrap_or(usual);
+        let hidden = self.hidden.contains(&row);
+        let was_hidden = original.hidden || original.height == Some(0.);
+        if height == old && hidden == was_hidden && style == original.style {
+            return original.attributes.clone();
         }
+        let mut element = Element::with_attributes("row", &original.attributes);
+        if height != old || (!hidden && original.height == Some(0.)) {
+            let points = (height != usual).then(|| height_points(height).to_string());
+            element.set_attr("customHeight", points.as_ref().map(|_| "1"));
+            element.set_attr("ht", points.as_deref());
+        }
+        if hidden != was_hidden {
+            element.set_attr("hidden", hidden.then_some("1"));
+        }
+        if style != original.style {
+            element.set_attr("s", style.map(|style| style.to_string()).as_deref());
+            element.set_attr("customFormat", style.map(|_| "1"));
+        }
+        let start = element.start();
+        let text = start.attributes_raw();
+        if text.is_empty() || text.starts_with(' ') { text.to_owned() } else { format!(" {text}") }
     }
 
-    fn new_cell(&mut self, row: u32, used: &Used, row_style: Option<u32>) -> Result<()> {
-        let at = Pos::new(row, used.column);
-        let column = self.columns.range(..=used.column).next_back();
-        let column = column.filter(|(_, (last, _))| *last >= used.column).map(|(_, (_, s))| *s);
-        // 色や枠は行や列に合わせ、表示形式は、画面で見えていたとおりにする。
-        let style = row_style.or(column).unwrap_or(0);
-        let style = self.saver.styles.borrow_mut().with_format(style, used.cell.format.as_ref());
-        self.cell(at, style, used)
+    fn blank(&mut self, at: Pos, style: u32) {
+        self.text += &format!("<c r=\"{at}\" s=\"{style}\"/>");
     }
 
     /// 元のファイルにもあるセル。中身が同じなら、書いてあるとおりに残す。
-    fn old_cell(&mut self, at: Pos, old: &RawCell, used: &Used) -> Result<()> {
+    fn old_cell(&mut self, at: Pos, old: &RawCell, used: &Used, look: Look) -> Result<()> {
         let saver = self.saver;
-        let style = saver.styles.borrow_mut().with_format(old.style, used.cell.format.as_ref());
+        let format = used.cell.format.as_ref();
+        let style = saver.styles.borrow_mut().with(old.style, look.look, format);
         let value = old.literal(&saver.strings)?;
         let formula = old.formula.as_ref().filter(|f| f.kind != "dataTable" && !f.text.is_empty());
         let same = match (&used.cell.content, formula) {
@@ -1152,12 +1440,7 @@ impl SheetWriter<'_> {
         let mut moved = saver.adjust().formula(text, Some(first));
         // テーブルの形が変わったときは、直した書き方が今の数式と同じ意味かを確かめる。
         if mentions_table(text, &saver.old_names) {
-            let tables = &saver.tables.tables;
-            let mut tables_now = tables.clone();
-            for table in &mut tables_now {
-                table.sheet = saver.layout.now(table.sheet).unwrap_or(usize::MAX);
-            }
-            let again = from_file(&moved, &tables_now, self.now, at);
+            let again = from_file(&moved, &saver.tables_now, self.now, at);
             if canonical(&again) != canonical(&current) {
                 moved = to_file(&current);
             }

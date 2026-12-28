@@ -131,8 +131,8 @@ fn a_table_without_its_header_becomes_plain_cells() {
     assert!(!part(&bytes, "[Content_Types].xml").contains("table1"));
     assert!(!part(&bytes, "xl/worksheets/sheet1.xml").contains("tablePart"));
     assert!(!part(&bytes, "xl/worksheets/sheet2.xml").contains("品目"));
-    // 固定した行に、固定した枠の中身が重ならない。
-    assert!(part(&bytes, "xl/worksheets/sheet1.xml").contains("topLeftCell=\"A2\""));
+    // 固定した行を消すと、画面でも固定が外れる。
+    assert!(!part(&bytes, "xl/worksheets/sheet1.xml").contains("<pane"));
 }
 
 /// Excel は、固定した枠の左上や、スパークラインの参照がおかしいファイルを開かない。
@@ -193,7 +193,7 @@ fn undoing_everything_writes_the_same_cells() {
     });
     let cells = |bytes: &[u8]| {
         let sheet = part(bytes, "xl/worksheets/sheet1.xml");
-        sheet[sheet.find("<mergeCells").unwrap()..].to_owned()
+        sheet[sheet.find("<mergeCells").unwrap()..].replace('\n', "")
     };
     assert_eq!(cells(&bytes), cells(&sample()));
     let table = |bytes: &[u8]| part(bytes, "xl/tables/table1.xml").replace('\n', "");
