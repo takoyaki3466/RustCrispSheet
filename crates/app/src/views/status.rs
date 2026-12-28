@@ -5,7 +5,8 @@ use table_editor_core::{Value, format};
 
 use crate::grid::state::SummaryState;
 use crate::views::Root;
-use crate::widgets::{glyph, icon, link, progress_bar};
+use crate::views::rules::separator_name;
+use crate::widgets::{glyph, icon, link, progress_bar, tip};
 
 impl Root {
     pub(crate) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -174,6 +175,15 @@ impl Root {
             }
         }
 
+        let csv = self.workspace.doc().csv_style().map(|style| {
+            let name = format!("{}、{}", style.charset.name(), separator_name(style.separator));
+            link("csv-style", name, &theme)
+                .flex_none()
+                .text_size(px(12.))
+                .tooltip(tip("文字コードと区切りを選び直す", theme))
+                .on_click(cx.listener(|this, _, _, cx| this.open_csv_panel(cx)))
+        });
+
         div()
             .h(px(30.))
             .px(px(10.))
@@ -184,6 +194,7 @@ impl Root {
             .gap(px(16.))
             .child(div().flex_1().min_w_0().child(left))
             .children(filter_indicator)
+            .children(csv)
             .child(
                 div()
                     .flex()

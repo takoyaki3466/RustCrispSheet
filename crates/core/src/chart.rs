@@ -1,6 +1,8 @@
 //! グラフの内容と、目盛りなどの計算。
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
 use crate::book::{Book, Used};
@@ -296,8 +298,9 @@ pub fn suggest(book: &Book, sheet: usize, area: Area, kind: ChartKind) -> Chart 
                 cols,
                 has_header_row,
                 has_header_col,
-                true,
             );
+            keep_numeric_series(&mut chart, &cells);
+            chart.series.truncate(1);
             chart.legend = LegendPosition::Right;
         }
         ChartKind::Column(_) | ChartKind::Bar(_) | ChartKind::Line => {
@@ -309,8 +312,8 @@ pub fn suggest(book: &Book, sheet: usize, area: Area, kind: ChartKind) -> Chart 
                 cols,
                 has_header_row,
                 has_header_col,
-                false,
             );
+            keep_numeric_series(&mut chart, &cells);
             chart.legend =
                 if chart.series.len() > 1 { LegendPosition::Bottom } else { LegendPosition::None };
         }
@@ -467,14 +470,12 @@ fn build_category_suggestion(
     cols: u32,
     has_header_row: bool,
     has_header_col: bool,
-    single_series_only: bool,
 ) {
     let (r0, r1, c0, c1) = (used.first.row, used.last.row, used.first.column, used.last.column);
 
     if has_header_row && has_header_col {
         let cat_area = Area { first: Pos::new(r0 + 1, c0), last: Pos::new(r1, c0) };
-        let last_col = if single_series_only { (c0 + 1).min(c1) } else { c1 };
-        for c in (c0 + 1)..=last_col {
+        for c in (c0 + 1)..=c1 {
             chart.series.push(Series {
                 name: Some(SeriesName::Cell(sheet, Pos::new(r0, c))),
                 categories: Some((sheet, cat_area)),
@@ -484,8 +485,7 @@ fn build_category_suggestion(
             });
         }
     } else if has_header_row {
-        let last_col = if single_series_only { c0 } else { c1 };
-        for c in c0..=last_col {
+        for c in c0..=c1 {
             chart.series.push(Series {
                 name: Some(SeriesName::Cell(sheet, Pos::new(r0, c))),
                 categories: None,
@@ -498,8 +498,7 @@ fn build_category_suggestion(
         // 2列または縦長の表は左列を項目、右列を値にする。横長の3列以上は行ごとの系列にする。
         if cols == 2 || rows >= cols {
             let cat_area = Area { first: Pos::new(r0, c0), last: Pos::new(r1, c0) };
-            let last_col = if single_series_only { (c0 + 1).min(c1) } else { c1 };
-            for c in (c0 + 1)..=last_col {
+            for c in (c0 + 1)..=c1 {
                 chart.series.push(Series {
                     name: None,
                     categories: Some((sheet, cat_area)),
@@ -509,8 +508,7 @@ fn build_category_suggestion(
                 });
             }
         } else {
-            let last_row = if single_series_only { r0 } else { r1 };
-            for r in r0..=last_row {
+            for r in r0..=r1 {
                 chart.series.push(Series {
                     name: Some(SeriesName::Cell(sheet, Pos::new(r, c0))),
                     categories: None,
@@ -524,8 +522,7 @@ fn build_category_suggestion(
             }
         }
     } else if rows >= cols {
-        let last_col = if single_series_only { c0 } else { c1 };
-        for c in c0..=last_col {
+        for c in c0..=c1 {
             chart.series.push(Series {
                 name: None,
                 categories: None,
@@ -535,8 +532,7 @@ fn build_category_suggestion(
             });
         }
     } else {
-        let last_row = if single_series_only { r0 } else { r1 };
-        for r in r0..=last_row {
+        for r in r0..=r1 {
             chart.series.push(Series {
                 name: None,
                 categories: None,
@@ -545,6 +541,18 @@ fn build_category_suggestion(
                 color: None,
             });
         }
+    }
+}
+
+/// 数が1つもない系列（名前や日付の列）を外す。どの系列にもなければ、そのまま残す。
+fn keep_numeric_series(chart: &mut Chart, cells: &[(u32, u32, Value)]) {
+    let has_number = |series: &Series| {
+        series.values.is_some_and(|(_, area)| {
+            cells.iter().any(|(r, c, v)| is_finite_number(v) && area.contains(Pos::new(*r, *c)))
+        })
+    };
+    if chart.series.iter().any(has_number) {
+        chart.series.retain(has_number);
     }
 }
 
@@ -709,6 +717,7 @@ impl Chart {
         horizontal: bool,
         max_points: usize,
     ) -> ChartData {
+        let hidden = HiddenLines::new(book);
         let value_spec = if horizontal { &self.x_axis } else { &self.y_axis };
         if self.series.is_empty() {
             let scale = compute_axis_scale(None, None, value_spec, true);
@@ -752,14 +761,14 @@ impl Chart {
         }
 
         let cat_ref = self.series.iter().find_map(|s| s.categories);
-        let raw_cats = cat_ref.map(|(s, a)| read_series_labels(book, s, a));
+        let raw_cats = cat_ref.map(|(s, a)| read_series_labels(&hidden, s, a));
         let mut raw_series = Vec::with_capacity(self.series.len());
         let mut total_len = raw_cats.as_ref().map_or(0, |c| c.len);
 
         for (idx, series) in self.series.iter().enumerate() {
             let name = resolve_series_name(book, &series.name, idx);
             let values = match series.values {
-                Some((s, a)) => read_series_numbers(book, s, a),
+                Some((s, a)) => read_series_numbers(&hidden, s, a),
                 None => SparseNumbers::default(),
             };
             total_len = total_len.max(values.len);
@@ -829,6 +838,7 @@ impl Chart {
     }
 
     fn resolve_line(&self, book: &Book, max_points: usize) -> ChartData {
+        let hidden = HiddenLines::new(book);
         if self.series.is_empty() {
             let scale = compute_axis_scale(None, None, &self.y_axis, false);
             return self.base_data(
@@ -857,14 +867,14 @@ impl Chart {
         }
 
         let cat_ref = self.series.iter().find_map(|s| s.categories);
-        let raw_cats = cat_ref.map(|(s, a)| read_series_labels(book, s, a));
+        let raw_cats = cat_ref.map(|(s, a)| read_series_labels(&hidden, s, a));
         let mut raw_series = Vec::with_capacity(self.series.len());
         let mut total_len = raw_cats.as_ref().map_or(0, |c| c.len);
 
         for (idx, series) in self.series.iter().enumerate() {
             let name = resolve_series_name(book, &series.name, idx);
             let values = match series.values {
-                Some((s, a)) => read_series_numbers(book, s, a),
+                Some((s, a)) => read_series_numbers(&hidden, s, a),
                 None => SparseNumbers::default(),
             };
             total_len = total_len.max(values.len);
@@ -912,6 +922,7 @@ impl Chart {
     }
 
     fn resolve_pie(&self, book: &Book, max_points: usize) -> ChartData {
+        let hidden = HiddenLines::new(book);
         let Some(first) = self.series.first() else {
             let pie = PieData {
                 slices: Vec::new(),
@@ -935,14 +946,15 @@ impl Chart {
             return self.base_data(ChartPayload::Pie(pie), false, reason);
         };
 
-        let raw_cats = first.categories.map(|(s, a)| read_series_labels(book, s, a));
-        let raw_vals = read_series_numbers(book, val_sheet, val_area);
+        let raw_cats = first.categories.map(|(s, a)| read_series_labels(&hidden, s, a));
+        let raw_vals = read_series_numbers(&hidden, val_sheet, val_area);
         let (pie, decimated) = compute_pie_data(&raw_vals.entries, raw_cats.as_ref(), max_points);
         let reason = pie.empty_reason.clone();
         self.base_data(ChartPayload::Pie(pie), decimated, reason)
     }
 
     fn resolve_scatter(&self, book: &Book, max_points: usize) -> ChartData {
+        let hidden = HiddenLines::new(book);
         if self.series.is_empty() {
             let x_scale = compute_axis_scale(None, None, &self.x_axis, false);
             let y_scale = compute_axis_scale(None, None, &self.y_axis, false);
@@ -972,12 +984,12 @@ impl Chart {
         for (idx, series) in self.series.iter().enumerate() {
             let name = resolve_series_name(book, &series.name, idx);
             let y_vals = match series.values {
-                Some((s, a)) => read_series_numbers(book, s, a),
+                Some((s, a)) => read_series_numbers(&hidden, s, a),
                 None => SparseNumbers::default(),
             };
             let pairs = match series.x_values {
                 Some((xs, xa)) => {
-                    let x_vals = read_series_numbers(book, xs, xa);
+                    let x_vals = read_series_numbers(&hidden, xs, xa);
                     pair_xy(&x_vals.entries, &y_vals.entries)
                 }
                 None => y_vals.entries.into_iter().map(|(i, y)| ((i + 1) as f64, y)).collect(),
@@ -1653,18 +1665,66 @@ fn is_huge_or_full_axis(area: Area, declared_len: usize) -> bool {
         || declared_len > LARGE_RANGE_LIMIT
 }
 
-fn read_series_numbers(book: &Book, sheet: usize, area: Area) -> SparseNumbers {
+/// 隠れた行と列。Excel と同じく、グラフには出さない。
+struct HiddenLines<'a> {
+    book: &'a Book,
+    /// フィルターの計算を含むので、使うシートだけを1度ずつ調べる。
+    found: RefCell<BTreeMap<usize, Rc<Lines>>>,
+}
+
+#[derive(Default)]
+struct Lines {
+    rows: Vec<u32>,
+    columns: Vec<u32>,
+}
+
+impl<'a> HiddenLines<'a> {
+    fn new(book: &'a Book) -> Self {
+        Self { book, found: RefCell::default() }
+    }
+
+    fn of(&self, sheet: usize) -> Rc<Lines> {
+        let mut found = self.found.borrow_mut();
+        let lines = found.entry(sheet).or_insert_with(|| {
+            Rc::new(Lines {
+                rows: self.book.hidden_rows(sheet).into_iter().collect(),
+                columns: self.book.sizes(sheet).hidden_columns().iter().copied().collect(),
+            })
+        });
+        Rc::clone(lines)
+    }
+}
+
+impl Lines {
+    fn contains(&self, row: u32, column: u32) -> bool {
+        self.rows.binary_search(&row).is_ok() || self.columns.binary_search(&column).is_ok()
+    }
+
+    /// `first` から `last` までの、見えている数。
+    fn visible(&self, axis: Axis, first: u32, last: u32) -> usize {
+        let hidden = if axis == Axis::Rows { &self.rows } else { &self.columns };
+        let before = |line: u32| hidden.partition_point(|&at| at < line);
+        (last - first + 1) as usize - (before(last + 1) - before(first))
+    }
+}
+
+fn read_series_numbers(hidden: &HiddenLines, sheet: usize, area: Area) -> SparseNumbers {
     let Some(norm) = normalize_area(area) else {
         return SparseNumbers::default();
     };
-    let width = (norm.last.column - norm.first.column + 1) as usize;
-    let height = (norm.last.row - norm.first.row + 1) as usize;
+    let lines = hidden.of(sheet);
+    let width = lines.visible(Axis::Columns, norm.first.column, norm.last.column);
+    let height = lines.visible(Axis::Rows, norm.first.row, norm.last.row);
     let declared_len = height.saturating_mul(width);
-    let cells = read_non_empty_in_area(book, sheet, norm);
+    let cells = read_non_empty_in_area(hidden.book, sheet, norm);
     let mut entries = Vec::with_capacity(cells.len());
     let mut last_idx = None;
     for (r, c, value) in cells {
-        let idx = (r - norm.first.row) as usize * width + (c - norm.first.column) as usize;
+        if lines.contains(r, c) {
+            continue;
+        }
+        let idx = (lines.visible(Axis::Rows, norm.first.row, r) - 1) * width
+            + (lines.visible(Axis::Columns, norm.first.column, c) - 1);
         last_idx = Some(last_idx.map_or(idx, |m: usize| m.max(idx)));
         if let Value::Number(x) = value
             && x.is_finite()
@@ -1680,18 +1740,23 @@ fn read_series_numbers(book: &Book, sheet: usize, area: Area) -> SparseNumbers {
     SparseNumbers { len, entries }
 }
 
-fn read_series_labels(book: &Book, sheet: usize, area: Area) -> SparseLabels {
+fn read_series_labels(hidden: &HiddenLines, sheet: usize, area: Area) -> SparseLabels {
     let Some(norm) = normalize_area(area) else {
         return SparseLabels { len: 0, entries: Vec::new() };
     };
-    let width = (norm.last.column - norm.first.column + 1) as usize;
-    let height = (norm.last.row - norm.first.row + 1) as usize;
+    let lines = hidden.of(sheet);
+    let width = lines.visible(Axis::Columns, norm.first.column, norm.last.column);
+    let height = lines.visible(Axis::Rows, norm.first.row, norm.last.row);
     let declared_len = height.saturating_mul(width);
-    let cells = read_non_empty_in_area(book, sheet, norm);
+    let cells = read_non_empty_in_area(hidden.book, sheet, norm);
     let mut entries = Vec::with_capacity(cells.len());
     let mut last_idx = None;
     for (r, c, value) in cells {
-        let idx = (r - norm.first.row) as usize * width + (c - norm.first.column) as usize;
+        if lines.contains(r, c) {
+            continue;
+        }
+        let idx = (lines.visible(Axis::Rows, norm.first.row, r) - 1) * width
+            + (lines.visible(Axis::Columns, norm.first.column, c) - 1);
         last_idx = Some(last_idx.map_or(idx, |m: usize| m.max(idx)));
         let label = format_category_value(&value);
         if !label.is_empty() {
@@ -2004,6 +2069,49 @@ mod tests {
         // 逆向きの範囲でも同じ結果になる。
         let reversed = Area { first: Pos::new(3, 3), last: Pos::new(1, 1) };
         assert_eq!(suggest(&book, 0, reversed, ChartKind::Column(StackMode::Clustered)), chart);
+    }
+
+    #[test]
+    fn suggest_skips_columns_without_numbers() {
+        let text = |t: &str| Content::Text(t.into());
+        let book = make_book(&[
+            (1, 1, text("日付")),
+            (1, 2, text("品名")),
+            (1, 3, text("数量")),
+            (2, 1, text("2026/1/5")),
+            (2, 2, text("りんご")),
+            (2, 3, Content::Number(3.0)),
+        ]);
+        let area = Area { first: Pos::new(1, 1), last: Pos::new(2, 3) };
+        for kind in [ChartKind::Column(StackMode::Clustered), ChartKind::Pie] {
+            let chart = suggest(&book, 0, area, kind);
+            assert_eq!(chart.series.len(), 1);
+            assert_eq!(chart.series[0].name, Some(SeriesName::Cell(0, Pos::new(1, 3))));
+        }
+    }
+
+    #[test]
+    fn hidden_rows_and_columns_are_left_out() {
+        let mut book = make_book(&[
+            (1, 1, Content::Text("月".into())),
+            (1, 2, Content::Text("売上".into())),
+            (2, 1, Content::Text("1月".into())),
+            (2, 2, Content::Number(1.0)),
+            (3, 1, Content::Text("2月".into())),
+            (3, 2, Content::Number(2.0)),
+            (4, 1, Content::Text("3月".into())),
+            (4, 2, Content::Number(3.0)),
+        ]);
+        let area = Area { first: Pos::new(1, 1), last: Pos::new(4, 2) };
+        let chart = suggest(&book, 0, area, ChartKind::Column(StackMode::Clustered));
+        let mut sizes = book.sizes(0).clone();
+        sizes.set_hidden(Axis::Rows, 3, 3, true);
+        book.set_sizes(0, "行を隠す", sizes).unwrap();
+        let ChartPayload::Column { categories, series, .. } = chart.resolve(&book).payload else {
+            panic!("縦棒でない");
+        };
+        assert_eq!(categories, ["1月", "3月"]);
+        assert_eq!(series[0].segments.len(), 2);
     }
 
     #[test]

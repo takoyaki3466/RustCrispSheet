@@ -4,6 +4,7 @@ use gpui::{
     AnimationExt as _, AnyElement, ClickEvent, Context, Focusable, MouseButton, Role, Window, div,
     prelude::*, px,
 };
+use table_editor_core::chart::{ChartKind, StackMode};
 use table_editor_core::style::{Horizontal, StylePatch};
 use table_editor_core::{Axis, sort};
 
@@ -242,6 +243,62 @@ impl Root {
             }
             CommandId::DeleteCols => {
                 self.workspace.delete_lines(Axis::Columns).err().map(|e| e.to_string())
+            }
+            CommandId::HideRows => {
+                self.workspace.set_lines_hidden(Axis::Rows, true).err().map(|e| e.to_string())
+            }
+            CommandId::ShowRows => {
+                self.workspace.set_lines_hidden(Axis::Rows, false).err().map(|e| e.to_string())
+            }
+            CommandId::HideCols => {
+                self.workspace.set_lines_hidden(Axis::Columns, true).err().map(|e| e.to_string())
+            }
+            CommandId::ShowCols => {
+                self.workspace.set_lines_hidden(Axis::Columns, false).err().map(|e| e.to_string())
+            }
+            CommandId::OpenConditions => {
+                self.workspace.side_panel = None;
+                self.open_conditions(window, cx);
+                None
+            }
+            CommandId::OpenValidation => {
+                self.workspace.side_panel = None;
+                self.open_validation(window, cx);
+                None
+            }
+            CommandId::OpenList => {
+                self.toggle_list(cx);
+                None
+            }
+            CommandId::ChartColumn => {
+                self.insert_chart(ChartKind::Column(StackMode::Clustered), window, cx);
+                window.focus(&self.grid_focus, cx);
+                return;
+            }
+            CommandId::ChartBar => {
+                self.insert_chart(ChartKind::Bar(StackMode::Clustered), window, cx);
+                window.focus(&self.grid_focus, cx);
+                return;
+            }
+            CommandId::ChartLine => {
+                self.insert_chart(ChartKind::Line, window, cx);
+                window.focus(&self.grid_focus, cx);
+                return;
+            }
+            CommandId::ChartPie => {
+                self.insert_chart(ChartKind::Pie, window, cx);
+                window.focus(&self.grid_focus, cx);
+                return;
+            }
+            CommandId::ChartScatter => {
+                self.insert_chart(ChartKind::Scatter, window, cx);
+                window.focus(&self.grid_focus, cx);
+                return;
+            }
+            CommandId::OpenCsv => {
+                self.workspace.side_panel = None;
+                self.open_csv_panel(cx);
+                None
             }
             CommandId::AddSheet => self.workspace.add_sheet().err().map(|e| e.to_string()),
             CommandId::NewBook => self.workspace.new_book().err().map(|e| e.to_string()),

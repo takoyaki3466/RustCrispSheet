@@ -57,7 +57,7 @@ fn f2_edit_vs_overwrite_arrow_and_invalid_formula_recovery() {
     assert_eq!(ws.active_cell(), Pos::new(1, 2));
 
     let initial = ws.start_edit(EditOrigin::InCell);
-    assert_eq!(initial, "");
+    assert_eq!(initial.as_deref(), Some(""));
     ws.on_input_changed("=A1+".into(), false, false);
     assert_eq!(ws.handle_edit_key(EditKey::Arrow(MoveDir::Left)), EditKeyOutcome::PassToInput);
     assert_eq!(ws.handle_edit_key(EditKey::Enter { shift: false }), EditKeyOutcome::InvalidFormula);

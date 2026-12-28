@@ -21,6 +21,11 @@ pub enum SidePanel {
     Sort,
     Filter,
     FindReplace,
+    Conditions,
+    Validation,
+    Chart,
+    /// CSV の文字コードと区切り。
+    Csv,
 }
 
 /// 隠れた行キャッシュの鍵。ブック・シート・版が一致する間は再計算しない。

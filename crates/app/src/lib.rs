@@ -1,5 +1,6 @@
 //! TableEditor の画面。
 
+pub mod backups;
 pub mod charts;
 pub mod editor;
 pub mod files;

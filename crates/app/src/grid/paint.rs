@@ -9,18 +9,19 @@ use gpui::{
     Window, fill, outline, point, px, size,
 };
 use table_editor_core::address::{Pos, column_name};
+use table_editor_core::condition::Bar;
 use table_editor_core::style::{Border, BorderKind, CellStyle, Color, Horizontal, Vertical};
 use table_editor_core::{Area, Book, Frozen};
 
-use crate::grid::document::{CellKind, Selection, VisibleCache};
+use crate::grid::document::{CellKind, Selection, VisibleCache, style_color};
 use crate::grid::geometry::{
     COL_HEADER_HEIGHT, ColLayoutItem, FILL_HANDLE_SIZE, FILTER_BUTTON_SIZE, HiddenIndex,
     ROW_HEADER_WIDTH, RowLayoutItem, SCROLLBAR_SIZE, ScrollState, SheetSizes, scroll_extent_view,
     scrollbar_thumb,
 };
 use crate::grid::style_ui::{
-    center_across_span, font_size_px, overflow_hashes, resolve_cell_text_color,
-    resolve_font_family, text_spill_last_col, wrap_text_lines,
+    center_across_span, font_size_px, overflow_hashes, readable_text_on, resolve_cell_text_color,
+    resolve_font_family, rounded_to_fit, text_spill_last_col, wrap_text_lines,
 };
 use crate::input::TextInput;
 use crate::theme::{Theme, alpha};
@@ -370,6 +371,10 @@ fn paint_pane(
                     );
                     window.paint_quad(fill(rect, core_to_rgba(fill_color)));
                 }
+                if let Some(bar) = cache.bars.get(&pos) {
+                    let (x, y) = (pane.origin_x + c.x, pane.origin_y + r.y);
+                    paint_data_bar(bar, x, y, c.width, r.height, theme, window);
+                }
             }
         }
     }
@@ -477,6 +482,7 @@ fn paint_pane(
                 paint_cell_text(
                     raw,
                     kind,
+                    cache.and_then(|ca| general_number(pos, ca, ctx.pending)),
                     st,
                     effective_horiz,
                     draw_x,
@@ -500,6 +506,11 @@ fn paint_pane(
             let st = ca.style_at(merge.first);
             let bg = st.fill.map_or(theme.card, core_to_rgba);
             window.paint_quad(fill(rect, bg));
+            if let Some(bar) = ca.bars.get(&merge.first) {
+                let (x, y) = (rect.origin.x.as_f32(), rect.origin.y.as_f32());
+                let (w, h) = (rect.size.width.as_f32(), rect.size.height.as_f32());
+                paint_data_bar(bar, x, y, w, h, theme, window);
+            }
 
             // 結合セルの外周罫線（上端・下端・左端・右端はそれぞれ結合の端のセルから取る）。
             let mx = rect.origin.x.as_f32();
@@ -548,7 +559,21 @@ fn paint_pane(
             );
 
             if let Some((raw, kind)) = drawn_cell(merge.first, Some(ca), ctx.pending) {
-                paint_cell_text(raw, kind, st, st.horizontal, mx, my, mw, mh, theme, window, cx);
+                let general = general_number(merge.first, ca, ctx.pending);
+                paint_cell_text(
+                    raw,
+                    kind,
+                    general,
+                    st,
+                    st.horizontal,
+                    mx,
+                    my,
+                    mw,
+                    mh,
+                    theme,
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -597,9 +622,16 @@ fn paint_pane(
     }
 
     // 7. 選択範囲・アクティブセル・フィルつまみ・プレビュー・コピー枠。
+    let active_area = cache
+        .and_then(|ca| ca.merges.iter().copied().find(|m| m.contains(ctx.selection.active)))
+        .unwrap_or_else(|| Area::cell(ctx.selection.active));
+    let active_bounds = pane.area_bounds(active_area, ctx.sizes, ctx.scroll, ctx.hidden);
     if let Some(sel_bounds) = pane.area_bounds(sel_area, ctx.sizes, ctx.scroll, ctx.hidden) {
-        if sel_area.first != sel_area.last {
-            window.paint_quad(fill(sel_bounds, theme.selection));
+        if sel_area != active_area {
+            // アクティブセルは塗らずに残す。上から塗り直すと、文字まで薄くなる。
+            for part in around(sel_bounds, active_bounds) {
+                window.paint_quad(fill(part, theme.selection));
+            }
         }
         let mut border = outline(sel_bounds, theme.accent, BorderStyle::Solid);
         border.border_widths = px(1.5).into();
@@ -618,13 +650,7 @@ fn paint_pane(
         }
     }
 
-    let active_area = cache
-        .and_then(|ca| ca.merges.iter().copied().find(|m| m.contains(ctx.selection.active)))
-        .unwrap_or_else(|| Area::cell(ctx.selection.active));
-    if let Some(active_bounds) = pane.area_bounds(active_area, ctx.sizes, ctx.scroll, ctx.hidden) {
-        if sel_area != active_area {
-            window.paint_quad(fill(active_bounds, alpha(theme.card, 0.72)));
-        }
+    if let Some(active_bounds) = active_bounds {
         let mut active_border = outline(active_bounds, theme.accent, BorderStyle::Solid);
         active_border.border_widths = px(2.).into();
         window.paint_quad(active_border);
@@ -647,6 +673,49 @@ fn paint_pane(
     }
 }
 
+/// `outer` から `hole` を除いた、重ならない四角。
+fn around(outer: Bounds<Pixels>, hole: Option<Bounds<Pixels>>) -> Vec<Bounds<Pixels>> {
+    let Some(hole) = hole.map(|hole| hole.intersect(&outer)).filter(|hole| !hole.is_empty()) else {
+        return vec![outer];
+    };
+    let part =
+        |left, top, right, bottom| Bounds::from_corners(point(left, top), point(right, bottom));
+    [
+        part(outer.left(), outer.top(), outer.right(), hole.top()),
+        part(outer.left(), hole.bottom(), outer.right(), outer.bottom()),
+        part(outer.left(), hole.top(), hole.left(), hole.bottom()),
+        part(hole.right(), hole.top(), outer.right(), hole.bottom()),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect()
+}
+
+/// 条件付き書式のデータバー。数字が読めるように、色を薄める。
+fn paint_data_bar(
+    bar: &Bar,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    theme: Theme,
+    window: &mut Window,
+) {
+    // 罫線にかからないように、内側に描く。
+    let (x, y) = (x + 2., y + 2.);
+    let (width, height) = ((width - 5.).max(0.), (height - 5.).max(0.));
+    let color = alpha(core_to_rgba(style_color(bar.color)), if theme.dark { 0.55 } else { 0.6 });
+    let body = Bounds::new(
+        point(px(x + width * bar.start as f32), px(y)),
+        size(px(width * bar.length as f32), px(height)),
+    );
+    window.paint_quad(fill(body, color));
+    if bar.axis > 0. && bar.axis < 1. {
+        let axis = point(px(x + width * bar.axis as f32), px(y));
+        window.paint_quad(fill(Bounds::new(axis, size(px(1.), px(height))), theme.ink(0.35)));
+    }
+}
+
 fn drawn_cell<'a>(
     pos: Pos,
     cache: Option<&'a VisibleCache>,
@@ -658,10 +727,16 @@ fn drawn_cell<'a>(
     cache.and_then(|ca| ca.cells.get(&pos)).map(|c| (c.text.as_str(), c.kind))
 }
 
+/// 表示形式のない数。まだ入れていない入力には使わない。
+fn general_number(pos: Pos, cache: &VisibleCache, pending: &BTreeMap<Pos, String>) -> Option<f64> {
+    if pending.contains_key(&pos) { None } else { cache.cells.get(&pos)?.general }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_cell_text(
     raw: &str,
     kind: CellKind,
+    general: Option<f64>,
     style: &CellStyle,
     effective_horiz: Horizontal,
     x: f32,
@@ -683,6 +758,11 @@ fn paint_cell_text(
     };
     let ink_core =
         resolve_cell_text_color(style, kind, rgba_to_core(theme.text), rgba_to_core(theme.danger));
+    let ink_core = if style.fill.is_none() && style.text_color.is_some() {
+        readable_text_on(ink_core, rgba_to_core(theme.card))
+    } else {
+        ink_core
+    };
     let ink = core_to_rgba(ink_core);
     let underline = style.underline.then(|| UnderlineStyle {
         thickness: px(1.),
@@ -768,6 +848,22 @@ fn paint_cell_text(
     let run = make_run(single.len());
     let mut shaped = window.text_system().shape_line(single.into(), px(font_px), &[run], None);
     let mut tw = shaped.width.as_f32();
+
+    // 小数を丸めれば入る数は、丸めて見せる。
+    if tw > avail_w + 0.5
+        && let Some(number) = general
+    {
+        let width = |text: &str| {
+            let run = make_run(text.len());
+            let system = window.text_system();
+            system.shape_line(text.to_owned().into(), px(font_px), &[run], None).width.as_f32()
+        };
+        if let Some(text) = rounded_to_fit(number, |text| width(text) <= avail_w + 0.5) {
+            let run = make_run(text.len());
+            shaped = window.text_system().shape_line(text.into(), px(font_px), &[run], None);
+            tw = shaped.width.as_f32();
+        }
+    }
 
     // 数値・日付が列幅に収まらないときは ### を表示する。
     if kind == CellKind::Number && tw > avail_w + 0.5 {

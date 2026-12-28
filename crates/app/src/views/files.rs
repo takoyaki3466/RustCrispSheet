@@ -8,8 +8,9 @@ use std::time::Duration;
 use gpui::{ClipboardItem, Context, PathPromptOptions, Window};
 
 use table_editor_io::csv::CsvChoice;
-use table_editor_io::{Document as FileDocument, Error};
+use table_editor_io::{Document as FileDocument, Error, Watch};
 
+use crate::backups;
 use crate::files::{self, FileJob, JobKind, SaveConsent, SaveOutcome, SaveQuestion};
 use crate::grid::batch::{
     LARGE_PASTE_CELLS, PasteBuilder, PasteControl, SYNC_SUMMARY_CELLS,
@@ -30,6 +31,7 @@ impl Root {
             return false;
         }
         if !self.workspace.has_any_dirty() {
+            self.end_backups();
             return true;
         }
         self.options_open = false;
@@ -56,6 +58,7 @@ impl Root {
             return;
         }
         let _ = self.workspace.close_book_by_id(doc_id, false);
+        self.keeper.close(doc_id);
         self.sync_inputs(window, cx);
         window.focus(&self.grid_focus, cx);
         cx.notify();
@@ -102,11 +105,13 @@ impl Root {
         match target {
             CloseTarget::Book(doc_id) => {
                 let _ = self.workspace.close_book_by_id(doc_id, true);
+                self.keeper.close(doc_id);
                 self.sync_inputs(window, cx);
                 window.focus(&self.grid_focus, cx);
             }
             CloseTarget::Window => {
                 self.force_close = true;
+                self.end_backups();
                 window.remove_window();
             }
         }
@@ -182,6 +187,162 @@ impl Root {
                     }
                     Err(err) => root.workspace.set_error(err.to_string()),
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// CSV を、選んだ文字コードと区切りで読み直す。
+    pub(crate) fn reopen_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(csv) = self.workspace.csv_panel.clone() else { return };
+        let Some(index) = self.workspace.doc_index_by_id(csv.doc_id) else { return };
+        let Some(path) = self.workspace.docs[index].path.clone() else { return };
+        if self.file_job.is_some() || self.workspace.commit_before_action().is_err() {
+            return;
+        }
+        let job = FileJob::new(JobKind::Open, path.clone());
+        let watch = job.watch.clone();
+        self.file_job = Some(job);
+        self.workspace.clear_notice();
+        cx.notify();
+        let choice =
+            CsvChoice { charset: Some(csv.style.charset), separator: Some(csv.style.separator) };
+        let task = cx
+            .background_executor()
+            .spawn(async move { FileDocument::open(&path, choice, &watch) });
+        self.poll_progress(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |root, window, cx| {
+                root.file_job = None;
+                match result {
+                    // 読んでいる間に編集されたものは、置き換えない。
+                    Ok(_) if root.workspace.is_doc_dirty_by_id(csv.doc_id) => {
+                        root.workspace
+                            .set_error("読み直す間に変更されたので、開き直しませんでした");
+                    }
+                    Ok(file) => {
+                        let notes = file.notes.join("\n");
+                        root.workspace.replace_book(csv.doc_id, file);
+                        root.keeper.close(csv.doc_id);
+                        root.workspace.side_panel = None;
+                        root.sync_inputs(window, cx);
+                        if !notes.is_empty() {
+                            root.workspace.set_info(notes);
+                        }
+                    }
+                    Err(err) => root.workspace.set_error(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- 控えと復元 ----
+
+    /// 控えを、一定の間隔で取り続ける。
+    pub(crate) fn start_backups(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let keeper = self.keeper.clone();
+        let task = cx.background_executor().spawn(async move { keeper.find() });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |root, cx| {
+                root.found_backups = found;
+                cx.notify();
+            });
+            loop {
+                cx.background_executor().timer(backups::INTERVAL).await;
+                let alive = this.update_in(cx, |root, window, cx| root.write_backups(window, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 変わったブックの控えを、裏で順に取る。
+    pub(crate) fn write_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backing_up || self.file_job.is_some() {
+            return;
+        }
+        self.backing_up = true;
+        let books: Vec<_> =
+            self.workspace.docs.iter().map(|doc| (doc.id, doc.shared_file())).collect();
+        cx.spawn_in(window, async move |this, cx| {
+            for (doc_id, shared) in books {
+                let ready = this.update(cx, |root, _| {
+                    let watch = Arc::new(Watch::default());
+                    root.workspace.backup = root.keeper.may_yield(doc_id).then(|| watch.clone());
+                    (root.keeper.clone(), watch)
+                });
+                let Ok((keeper, watch)) = ready else { return };
+                let task = cx.background_executor().spawn(async move {
+                    // 保存などで使っている間は、次の回に回す。
+                    let Ok(file) = shared.try_lock() else { return Ok(false) };
+                    keeper.write(doc_id, &file, &watch)
+                });
+                let done = task.await;
+                let _ = this.update(cx, |root, cx| {
+                    root.workspace.backup = None;
+                    match done {
+                        Ok(_) => root.backup_failed = false,
+                        Err(Error::Cancelled) => {}
+                        // 同じ知らせを、繰り返し出さない。
+                        Err(error) if !root.backup_failed => {
+                            root.backup_failed = true;
+                            root.workspace.set_error(format!("控えを取れませんでした。{error}"));
+                        }
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                });
+            }
+            let _ = this.update(cx, |root, _| root.backing_up = false);
+        })
+        .detach();
+    }
+
+    /// 正しく終わるので、控えをすべて消す。
+    fn end_backups(&self) {
+        if let Some(watch) = &self.workspace.backup {
+            watch.cancel();
+        }
+        self.keeper.close_all();
+    }
+
+    /// 前の起動が残した控えを、すべて開く。
+    pub(crate) fn restore_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let found = std::mem::take(&mut self.found_backups);
+        let Some(first) = found.first() else { return };
+        let job = FileJob::new(JobKind::Open, first.path.clone().unwrap_or_default());
+        let watch = job.watch.clone();
+        self.file_job = Some(job);
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            found.into_iter().map(|found| found.open(&watch)).collect::<Vec<_>>()
+        });
+        self.poll_progress(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = task.await;
+            let _ = this.update_in(cx, |root, window, cx| {
+                root.file_job = None;
+                for result in opened {
+                    match result {
+                        Ok((file, slot)) => match root.workspace.open_book(file) {
+                            Ok(index) => {
+                                let id = root.workspace.docs[index].id;
+                                root.keeper.adopt(id, slot);
+                            }
+                            Err(err) => root.workspace.set_error(err.to_string()),
+                        },
+                        Err(err) => root.workspace.set_error(err.to_string()),
+                    }
+                }
+                root.sync_inputs(window, cx);
+                window.focus(&root.grid_focus, cx);
                 cx.notify();
             });
         })
@@ -332,6 +493,8 @@ impl Root {
                         } else {
                             root.workspace.set_info("保存しました");
                         }
+                        // 保存した内容の控えは、もう要らない。
+                        root.write_backups(window, cx);
                     }
                     Err(err) => {
                         // 1冊でも失敗したら閉じない。

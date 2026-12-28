@@ -179,6 +179,44 @@ pub fn overflow_hashes(
     Some("#".repeat(count))
 }
 
+/// 塗りのないセルの文字色。下地に沈む色は、読める所まで下地と逆の側へ寄せる。
+/// 黒と決めてある文字も、ダークでは見えるようにする。
+pub fn readable_text_on(color: Color, ground: Color) -> Color {
+    let ink = readable_ink_on(ground);
+    let mix = |from: u8, to: u8, part: f32| {
+        (f32::from(from) + (f32::from(to) - f32::from(from)) * part).round() as u8
+    };
+    (0..=10)
+        .map(|step| step as f32 / 10.)
+        .map(|part| {
+            Color::new(
+                mix(color.r, ink.r, part),
+                mix(color.g, ink.g, part),
+                mix(color.b, ink.b, part),
+            )
+        })
+        .find(|mixed| contrast_ratio(*mixed, ground) >= 3.)
+        .unwrap_or(ink)
+}
+
+/// 表示形式のない数を、`fits` に収まるまで小数を丸めた文字。整数の部分が収まらなければ `None`。
+pub fn rounded_to_fit(number: f64, fits: impl Fn(&str) -> bool) -> Option<String> {
+    if !number.is_finite() || number.abs() >= 1e15 {
+        return None;
+    }
+    (0..=9)
+        .rev()
+        .map(|digits| {
+            // Excel と同じく、5 は大きい方へ丸める。
+            let unit = 10f64.powi(digits as i32);
+            let text = format!("{:.digits$}", (number * unit).round() / unit);
+            let text =
+                if digits > 0 { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+            if text == "-0" { "0".to_owned() } else { text.to_owned() }
+        })
+        .find(|text| fits(text))
+}
+
 /// 文字の折り返し（`wrap == true`）用に行分割する。
 /// 改行コードで分けたうえで、`measure` が `max_width` を超える位置で折る。
 pub fn wrap_text_lines(
@@ -382,6 +420,21 @@ mod tests {
     use table_editor_core::style::StylePatch;
 
     #[test]
+    fn dark_text_becomes_readable_and_numbers_round_to_fit() {
+        let dark = Color::new(36, 36, 40);
+        assert!(contrast_ratio(readable_text_on(Color::BLACK, dark), dark) >= 3.);
+        let red = readable_text_on(Color::new(192, 0, 0), dark);
+        assert!(red.r > red.g && contrast_ratio(red, dark) >= 3.);
+        assert_eq!(readable_text_on(Color::BLACK, Color::WHITE), Color::BLACK);
+
+        let fit = |number, most: usize| rounded_to_fit(number, |text| text.len() <= most);
+        assert_eq!(fit(2.055_555_555, 6).as_deref(), Some("2.0556"));
+        assert_eq!(fit(-0.004, 3).as_deref(), Some("0"));
+        assert_eq!(fit(1234.5, 4).as_deref(), Some("1235"));
+        assert_eq!(fit(123_456., 4), None);
+    }
+
+    #[test]
     fn dark_theme_uses_theme_color_only_for_unspecified_and_keeps_fill_readable() {
         let dark_text = Color::new(245, 245, 247);
         let dark_danger = Color::new(255, 107, 99);
@@ -448,11 +501,16 @@ mod tests {
         let mut cells = BTreeMap::new();
         cells.insert(
             Pos::new(1, 1),
-            CachedCell { text: "長い文字".into(), kind: CellKind::Text, is_date: false },
+            CachedCell {
+                text: "長い文字".into(),
+                kind: CellKind::Text,
+                is_date: false,
+                general: None,
+            },
         );
         cells.insert(
             Pos::new(1, 4),
-            CachedCell { text: "壁".into(), kind: CellKind::Text, is_date: false },
+            CachedCell { text: "壁".into(), kind: CellKind::Text, is_date: false, general: None },
         );
         let last = text_spill_last_col(
             1,

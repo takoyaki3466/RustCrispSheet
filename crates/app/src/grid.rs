@@ -6,6 +6,8 @@ pub mod document;
 pub mod fill;
 pub mod geometry;
 pub mod m4;
+pub mod m5;
+pub mod m6;
 mod paint;
 pub mod state;
 mod state_m4;
@@ -17,12 +19,12 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, CursorStyle, Div, Entity, FocusHandle, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent, actions, canvas, div,
-    prelude::*, px,
+    AnyElement, App, Bounds, CursorStyle, Div, Entity, FocusHandle, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent, actions,
+    canvas, div, prelude::*, px,
 };
 use table_editor_core::address::Pos;
-use table_editor_core::{Area, Axis};
+use table_editor_core::{Area, Axis, ChartId};
 
 use crate::grid::document::VisibleCache;
 use crate::grid::fill::autofill_target;
@@ -30,6 +32,7 @@ use crate::grid::geometry::{
     COL_HEADER_HEIGHT, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, HitTarget, ROW_HEADER_WIDTH,
     SCROLLBAR_SIZE, hit_test_view, scroll_extent_view, scrollbar_thumb,
 };
+use crate::grid::m6::{ChartBox, ChartCache, Grip};
 use crate::grid::paint::{PaintContext, paint_grid};
 use crate::grid::state::{EditOrigin, WorkspaceState};
 use crate::input::TextInput;
@@ -76,6 +79,7 @@ actions!(
         Paste,
         FillDown,
         FillRight,
+        OpenList,
         Undo,
         Redo,
         SelectAll,
@@ -142,6 +146,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-v", Paste, grid),
         KeyBinding::new("ctrl-d", FillDown, grid),
         KeyBinding::new("ctrl-r", FillRight, grid),
+        KeyBinding::new("alt-down", OpenList, grid),
         KeyBinding::new("ctrl-z", Undo, grid),
         KeyBinding::new("ctrl-y", Redo, grid),
         KeyBinding::new("ctrl-shift-z", Redo, grid),
@@ -185,6 +190,13 @@ pub enum DragMode {
         source: Area,
         target: Area,
     },
+    Chart {
+        id: ChartId,
+        grip: Grip,
+        from: ChartBox,
+        start_x: f32,
+        start_y: f32,
+    },
     VScrollbar {
         start_y: f32,
         start_scroll: f64,
@@ -203,12 +215,15 @@ pub enum GridMouseOutcome {
     DoubleClickCell,
     SelectionChanged,
     FilterButton(u32),
+    Chart,
+    DoubleClickChart,
 }
 
 /// 表の画面操作の状態（描画枠・ドラッグ・カーソル・保存中用の直前キャッシュ）。
 pub struct GridInteraction {
     pub bounds: Rc<StdCell<Bounds<Pixels>>>,
     pub visible_cache: Rc<RefCell<VisibleCache>>,
+    pub charts: Rc<RefCell<ChartCache>>,
     pub drag: DragMode,
     pub cursor: CursorStyle,
 }
@@ -218,6 +233,7 @@ impl Default for GridInteraction {
         Self {
             bounds: Rc::new(StdCell::new(Bounds::default())),
             visible_cache: Rc::new(RefCell::new(VisibleCache::default())),
+            charts: Rc::default(),
             drag: DragMode::None,
             cursor: CursorStyle::Arrow,
         }
@@ -274,6 +290,30 @@ impl GridInteraction {
         (x, y, b.size.width.as_f32(), b.size.height.as_f32())
     }
 
+    /// その場所にあるグラフ。重なっていれば、手前のもの。
+    fn chart_at(&self, ws: &WorkspaceState, x: f32, y: f32) -> Option<(ChartId, Grip, ChartBox)> {
+        let (w, h) = self.content_size();
+        let view = ws.doc().sheet_view();
+        let frozen = ws.current_frozen();
+        let hidden = ws.hidden_index();
+        let (_, fw) = view.sizes.frozen_cols_layout(frozen, w);
+        let (_, fh) = view.sizes.frozen_rows_layout(frozen, hidden, h);
+        let (local_x, local_y) = (x - ROW_HEADER_WIDTH, y - COL_HEADER_HEIGHT);
+        if !(0. ..w).contains(&local_x) || !(0. ..h).contains(&local_y) {
+            return None;
+        }
+        self.charts.borrow().items.iter().rev().find_map(|(id, chart, _)| {
+            let place = ChartBox::of(&chart.placement, &view.sizes, hidden);
+            let (left, top, fixed) = place.on_screen(&view.sizes, view.scroll, frozen, hidden);
+            let (width, height) = (place.width as f32, place.height as f32);
+            // 固定した枠の下に隠れた部分は、つかめない。
+            let covered = (!fixed.0 && local_x < fw) || (!fixed.1 && local_y < fh);
+            let inside =
+                (left..left + width).contains(&x) && (top..top + height).contains(&y) && !covered;
+            inside.then(|| (*id, Grip::at(x - left, y - top, width, height), place))
+        })
+    }
+
     pub fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -283,6 +323,16 @@ impl GridInteraction {
             return GridMouseOutcome::None;
         }
         let (x, y, gw, gh) = self.local_xy(event.position);
+        if let Some((id, grip, from)) = self.chart_at(ws, x, y) {
+            ws.select_chart(Some(id));
+            if event.click_count >= 2 {
+                self.drag = DragMode::None;
+                return GridMouseOutcome::DoubleClickChart;
+            }
+            self.drag = DragMode::Chart { id, grip, from, start_x: x, start_y: y };
+            return GridMouseOutcome::Chart;
+        }
+        ws.select_chart(None);
         let shift = event.modifiers.shift;
         let first_visible = self.first_visible_pos(ws);
         let frozen = ws.current_frozen();
@@ -435,7 +485,19 @@ impl GridInteraction {
                 x,
                 y,
             );
+            let on_chart = self.chart_at(ws, x, y).map(|(_, grip, _)| match grip {
+                Grip { left: true, top: true, .. } | Grip { right: true, bottom: true, .. } => {
+                    CursorStyle::ResizeUpLeftDownRight
+                }
+                Grip { left: true, bottom: true, .. } | Grip { right: true, top: true, .. } => {
+                    CursorStyle::ResizeUpRightDownLeft
+                }
+                Grip { left: true, .. } | Grip { right: true, .. } => CursorStyle::ResizeLeftRight,
+                Grip { top: true, .. } | Grip { bottom: true, .. } => CursorStyle::ResizeUpDown,
+                _ => CursorStyle::PointingHand,
+            });
             let next_cursor = match hit {
+                _ if on_chart.is_some() => on_chart.unwrap_or(CursorStyle::Arrow),
                 HitTarget::ColResize(_) => CursorStyle::ResizeLeftRight,
                 HitTarget::RowResize(_) => CursorStyle::ResizeUpDown,
                 HitTarget::FillHandle => CursorStyle::Crosshair,
@@ -450,6 +512,7 @@ impl GridInteraction {
         }
         if !event.dragging() {
             self.drag = DragMode::None;
+            ws.chart_preview = None;
             return true;
         }
 
@@ -519,6 +582,15 @@ impl GridInteraction {
                 self.drag = DragMode::FillHandle { source, target };
                 true
             }
+            DragMode::Chart { id, grip, from, start_x, start_y } => {
+                let (dx, dy) = (f64::from(x - start_x), f64::from(y - start_y));
+                // 選ぶだけのときに、わずかに動かさない。
+                if ws.chart_preview.is_none() && dx.abs().max(dy.abs()) < 3. {
+                    return false;
+                }
+                ws.chart_preview = Some((id, from.dragged(grip, dx, dy)));
+                true
+            }
             DragMode::VScrollbar { start_y, start_scroll } => {
                 let doc = ws.doc();
                 let (ur, uc) = doc.read_book(|b| b.size(doc.active_sheet)).unwrap_or((1, 1));
@@ -572,6 +644,11 @@ impl GridInteraction {
         {
             ws.set_error(err.to_string());
         }
+        if matches!(drag, DragMode::Chart { .. })
+            && let Err(err) = ws.drop_chart()
+        {
+            ws.set_error(err.to_string());
+        }
         let axis = match drag {
             DragMode::ResizeCol { .. } => Some(Axis::Columns),
             DragMode::ResizeRow { .. } => Some(Axis::Rows),
@@ -622,6 +699,7 @@ pub fn render_grid_canvas(
     grid_focus: &FocusHandle,
     cell_input: &Entity<TextInput>,
     theme: Theme,
+    charts: Vec<AnyElement>,
     cx: &mut App,
 ) -> Div {
     let doc = ws.doc();
@@ -668,8 +746,12 @@ pub fn render_grid_canvas(
     let hidden_for_paint = hidden.clone();
 
     let grid_canvas = canvas(
-        move |bounds, _, _| {
-            bounds_cell.set(bounds);
+        move |bounds, window, _| {
+            let before = bounds_cell.replace(bounds);
+            // グラフと入力欄の位置は、前に測った大きさで決めてある。変わったら描き直す。
+            if before.size != bounds.size {
+                window.on_next_frame(|window, _| window.refresh());
+            }
             bounds
         },
         move |bounds, _, window, cx| {
@@ -717,6 +799,11 @@ pub fn render_grid_canvas(
             .left(px(rect.x.max(ROW_HEADER_WIDTH)))
             .top(px(rect.y.max(COL_HEADER_HEIGHT)))
             .min_w(px(rect.width.max(120.)))
+            // 右端のセルでは、理由の文が切れないように左へ寄せる。
+            .when(error_tip.is_some(), |d| {
+                d.left(px(rect.x.min(ROW_HEADER_WIDTH + cw - 240.).max(ROW_HEADER_WIDTH)))
+                    .min_w(px(rect.width.max(240.)))
+            })
             .child(
                 div()
                     .h(px(rect.height.max(26.)))
@@ -754,5 +841,6 @@ pub fn render_grid_canvas(
         .overflow_hidden()
         .cursor(interaction.cursor)
         .child(grid_canvas)
+        .children(charts)
         .children(editor_overlay)
 }

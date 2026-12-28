@@ -2,6 +2,7 @@
 
 use gpui::{AnyElement, ClickEvent, Context, div, prelude::*, px};
 
+use crate::backups;
 use crate::files::SaveQuestion;
 use crate::grid::state::CloseTarget;
 use crate::settings::ThemeMode;
@@ -67,6 +68,52 @@ impl Root {
                 .gap(px(8.))
                 .child(theme_row)
                 .child(glass_row),
+        )
+    }
+
+    /// 前の起動が残した控えを、復元するか破棄するか。
+    pub(crate) fn restore_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let close = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.found_backups.clear();
+            cx.notify();
+        });
+        let rows = self.found_backups.iter().map(|found| {
+            let name = found.path.as_deref().and_then(|path| path.file_name());
+            let name = name.map_or_else(
+                || "名前のないブック".to_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            div()
+                .min_h(px(34.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(div().flex_none().text_color(theme.sub).child(backups::ago(found.written)))
+        });
+        centered(
+            "restore",
+            sheet("restore-card", "保存していないブックがあります", &theme, close)
+                .gap(px(16.))
+                .child(div().flex().flex_col().children(rows))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(button("restore-discard", "破棄", false, &theme).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                for found in std::mem::take(&mut this.found_backups) {
+                                    let _ = found.discard();
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button("restore-open", "復元", true, &theme).on_click(
+                            cx.listener(|this, _, window, cx| this.restore_backups(window, cx)),
+                        )),
+                ),
         )
     }
 

@@ -4,8 +4,10 @@ mod dialogs;
 mod files;
 mod filter_find;
 mod header;
+mod overlay;
 mod palette;
 mod panels;
+mod rules;
 mod sidebar;
 mod status;
 
@@ -15,15 +17,20 @@ use std::sync::atomic::AtomicBool;
 
 use gpui::{
     AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Stateful,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, KeystrokeEvent, MouseButton, Pixels, Point,
+    Role, ScrollHandle, SharedString, Stateful, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
+use table_editor_core::chart::ChartKind;
 use table_editor_core::style::BorderKind;
+use table_editor_io::backup::Found;
 
+use crate::backups::Keeper;
 use crate::files::{FileJob, SaveConsent, SaveQuestion};
 use crate::grid::batch::{MoveDir, PasteControl};
 use crate::grid::commands::search_commands;
 use crate::grid::m4::{FilterCondKind, SidePanel};
+use crate::grid::m5::{CheckPanel, CondEdit, FIELDS};
 use crate::grid::state::{
     ClosePlan, CloseTarget, EditKey, EditKeyOutcome, EditOrigin, WorkspaceState,
 };
@@ -43,7 +50,7 @@ pub(crate) const HEADER: f32 = 64.;
 pub(crate) const ROW: f32 = 34.;
 
 pub fn open(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+    let bounds = Bounds::centered(None, size(px(1360.), px(850.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -110,6 +117,17 @@ pub struct Root {
     /// 保存する前に確かめていること。
     pub(crate) confirm_save: Option<PendingSave>,
     pub(crate) force_close: bool,
+    /// 右側のポップアップで使い回す入力欄。
+    pub(crate) field_inputs: [Entity<TextInput>; FIELDS],
+    pub(crate) suggest_scroll: ScrollHandle,
+    /// グラフの種類を選ぶ画面を出した場所。
+    pub(crate) chart_menu: Option<Point<Pixels>>,
+    pub(crate) keeper: Keeper,
+    pub(crate) found_backups: Vec<Found>,
+    pub(crate) backing_up: bool,
+    pub(crate) backup_failed: bool,
+    /// 裏の処理のために読めず、数式バーを合わせられなかった。
+    inputs_stale: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -140,7 +158,36 @@ impl Root {
 
         window.focus(&grid_focus, cx);
 
-        Self {
+        let field_inputs = std::array::from_fn(|_| cx.new(|cx| TextInput::new("", cx)));
+        let mut subscriptions = vec![
+            sub_cell,
+            sub_formula,
+            sub_palette,
+            sub_find,
+            sub_replace,
+            sub_fsearch,
+            sub_fv1,
+            sub_fv2,
+        ];
+        for (index, input) in field_inputs.iter().enumerate() {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, input: &Entity<TextInput>, _: &Changed, _, cx| {
+                    let text = input.read(cx).text().to_owned();
+                    this.workspace.change_field(index, text);
+                    cx.notify();
+                },
+            ));
+        }
+        // 表と入力欄の割り当てより先に、候補の一覧と編集中の矢印を扱う。
+        let weak = cx.entity().downgrade();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.on_keystroke(event, window, cx));
+        }));
+
+        let folder = Settings::file_path().map(|path| path.with_file_name("backups"));
+        let this = Self {
             settings,
             theme,
             workspace: WorkspaceState::new(),
@@ -168,17 +215,23 @@ impl Root {
             close_plan: None,
             confirm_save: None,
             force_close: false,
-            _subscriptions: vec![
-                sub_cell,
-                sub_formula,
-                sub_palette,
-                sub_find,
-                sub_replace,
-                sub_fsearch,
-                sub_fv1,
-                sub_fv2,
-            ],
+            field_inputs,
+            suggest_scroll: ScrollHandle::new(),
+            chart_menu: None,
+            keeper: Keeper::new(folder),
+            found_backups: Vec::new(),
+            backing_up: false,
+            backup_failed: false,
+            inputs_stale: false,
+            _subscriptions: subscriptions,
+        };
+        this.start_backups(window, cx);
+        // 「プログラムから開く」などで渡されたファイル。
+        let given = std::env::args_os().nth(1).map(PathBuf::from);
+        if let Some(path) = given.and_then(|path| std::path::absolute(path).ok()) {
+            cx.defer_in(window, |this, window, cx| this.open_path(path, window, cx));
         }
+        this
     }
 
     /// 答えるまで、ほかの操作を受け付けない画面を出しているか。
@@ -187,6 +240,7 @@ impl Root {
             || self.confirm_close.is_some()
             || self.confirm_save.is_some()
             || self.workspace.merge_prompt.is_some()
+            || !self.found_backups.is_empty()
     }
 
     /// 確認の画面を出したときと閉じたときに、入力先を移す。
@@ -214,6 +268,7 @@ impl Root {
         self.confirm_close = None;
         self.options_open = false;
         self.workspace.merge_prompt = None;
+        self.found_backups.clear();
         cx.notify();
     }
 
@@ -232,6 +287,7 @@ impl Root {
         };
         let was_editing = self.workspace.is_editing();
         self.workspace.on_input_changed(text.clone(), composing, false);
+        self.suggest_functions(input, cx);
         self.formula_input.update(cx, |f, cx| f.set_text_silent(&text, true, window, cx));
         if !was_editing {
             // 選択中のセルで打ち始めた直後にセル内入力欄へ移し、変換を途切れさせない。
@@ -253,6 +309,7 @@ impl Root {
             (view.text().to_owned(), view.is_composing())
         };
         self.workspace.on_input_changed(text.clone(), composing, true);
+        self.suggest_functions(input, cx);
         self.cell_input.update(cx, |c, cx| c.set_text_silent(&text, true, window, cx));
         cx.notify();
     }
@@ -343,7 +400,98 @@ impl Root {
         cx.notify();
     }
 
+    /// 打ちかけの関数名の候補を出す。
+    fn suggest_functions(&mut self, input: &Entity<TextInput>, cx: &App) {
+        let input = input.read(cx);
+        if input.is_composing() {
+            self.workspace.suggest = None;
+        } else {
+            self.workspace.update_functions(input.text(), input.cursor_offset());
+            self.show_suggest();
+        }
+    }
+
+    /// ポップアップを開いたときの内容を、入力欄に写す。
+    pub(crate) fn sync_fields(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.workspace.fields_loaded) {
+            for (input, text) in self.field_inputs.iter().zip(&self.workspace.fields) {
+                input.update(cx, |input, cx| input.set_text_silent(text, true, window, cx));
+            }
+        }
+    }
+
+    /// 候補の一覧を出している間と、セルの編集中のキー。ほかの割り当てより先に受け取る。
+    fn on_keystroke(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_modal() || self.workspace.palette.open || self.is_any_editor_composing(cx) {
+            return;
+        }
+        let in_cell = self.cell_input.focus_handle(cx).is_focused(window);
+        let in_bar = self.formula_input.focus_handle(cx).is_focused(window);
+        let in_grid = self.grid_focus.is_focused(window);
+        if !in_cell && !in_bar && !in_grid {
+            return;
+        }
+        let m = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        let plain = !m.control && !m.alt && !m.platform && !m.shift;
+        if plain && self.workspace.suggest.is_some() {
+            let list = !self.workspace.is_editing();
+            let taken = match key {
+                "up" => self.workspace.move_suggest(-1),
+                "down" => self.workspace.move_suggest(1),
+                "escape" => self.workspace.suggest.take().is_some(),
+                "tab" => {
+                    self.accept_suggest(None, window, cx);
+                    true
+                }
+                "enter" if list => {
+                    self.accept_suggest(None, window, cx);
+                    true
+                }
+                _ => false,
+            };
+            if taken {
+                self.show_suggest();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        if !in_cell || !self.workspace.is_editing() {
+            return;
+        }
+        let dir = match key {
+            "up" => MoveDir::Up,
+            "down" => MoveDir::Down,
+            "left" => MoveDir::Left,
+            "right" => MoveDir::Right,
+            // 編集中に、表の割り当てで選択だけを動かさない。
+            "pageup" | "pagedown" => return cx.stop_propagation(),
+            "home" | "end" | "d" | "r" if m.control => return cx.stop_propagation(),
+            _ => return,
+        };
+        let sideways = matches!(dir, MoveDir::Left | MoveDir::Right);
+        let overwrite =
+            self.workspace.editing.as_ref().is_some_and(|e| e.origin == EditOrigin::Overwrite);
+        if plain && overwrite {
+            cx.stop_propagation();
+            if self.workspace.handle_edit_key(EditKey::Arrow(dir)) == EditKeyOutcome::Committed {
+                self.finish_edit_and_focus_grid(window, cx);
+            } else {
+                cx.notify();
+            }
+        } else if !sideways || m.control {
+            cx.stop_propagation();
+        }
+    }
+
     pub(crate) fn sync_inputs(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.inputs_stale = self.workspace.doc().read_book(|_| ()).is_none();
         let text = self.workspace.active_cell_edit_text();
         self.formula_input.update(cx, |f, cx| f.set_text_silent(&text, true, window, cx));
         self.cell_input.update(cx, |c, cx| c.clear_silent(window, cx));
@@ -373,7 +521,17 @@ impl Root {
     }
 
     fn begin_in_cell_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.workspace.start_edit(EditOrigin::InCell);
+        // 打っている途中なら、打った文字を残して、矢印で中を動けるようにする。
+        if let Some(edit) = &mut self.workspace.editing {
+            if edit.origin == EditOrigin::Overwrite {
+                edit.origin = EditOrigin::InCell;
+            }
+            return;
+        }
+        let Some(text) = self.workspace.start_edit(EditOrigin::InCell) else {
+            cx.notify();
+            return;
+        };
         self.cell_input.update(cx, |c, cx| c.set_text_silent(&text, true, window, cx));
         self.formula_input.update(cx, |f, cx| f.set_text_silent(&text, true, window, cx));
         let focus = self.cell_input.focus_handle(cx);
@@ -410,6 +568,7 @@ impl Root {
             || self.filter_search_input.read(cx).is_composing()
             || self.filter_val1_input.read(cx).is_composing()
             || self.filter_val2_input.read(cx).is_composing()
+            || self.field_inputs.iter().any(|input| input.read(cx).is_composing())
     }
 
     fn handle_text_action(&mut self, key: EditKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -490,6 +649,14 @@ impl Root {
                     cx.notify();
                 }
                 _ => {}
+            }
+            return;
+        }
+        if let Some(index) =
+            self.field_inputs.iter().position(|i| i.focus_handle(cx).is_focused(window))
+        {
+            if !self.field_inputs[index].read(cx).is_composing() {
+                self.on_field_key(index, key, window, cx);
             }
             return;
         }
@@ -586,33 +753,63 @@ impl Root {
         }
     }
 
-    fn on_editor_key_down(
+    /// ポップアップの入力欄のキー。Enter で適用し、Tab で次の欄へ移る。
+    fn on_field_key(
         &mut self,
-        event: &KeyDownEvent,
+        index: usize,
+        key: EditKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(edit) = &self.workspace.editing else { return };
-        if edit.origin != EditOrigin::Overwrite || self.is_any_editor_composing(cx) {
-            return;
+        match key {
+            EditKey::Escape => {
+                self.workspace.side_panel = None;
+                window.focus(&self.grid_focus, cx);
+            }
+            EditKey::Enter { .. } => {
+                // 直せるように、断られたときは欄に残す。理由はポップアップに出る。
+                let done = match self.workspace.side_panel {
+                    Some(SidePanel::Conditions) => self.workspace.apply_condition(),
+                    Some(SidePanel::Validation) => self.workspace.apply_validation(),
+                    Some(SidePanel::Chart) => self.workspace.apply_chart(),
+                    _ => Ok(()),
+                };
+                self.sync_fields(window, cx);
+                if done.is_ok() {
+                    window.focus(&self.grid_focus, cx);
+                }
+            }
+            EditKey::Tab { shift } => {
+                let shown = self.shown_fields();
+                if let Some(at) = shown.iter().position(|&field| field == index) {
+                    let step = if shift { shown.len() - 1 } else { 1 };
+                    let input = &self.field_inputs[shown[(at + step) % shown.len()]];
+                    input.update(cx, |input, cx| input.select_whole(window, cx));
+                    let focus = input.focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+            }
+            EditKey::Arrow(_) => {}
         }
-        let m = event.keystroke.modifiers;
-        if m.control || m.alt || m.platform || m.shift {
-            return;
-        }
-        let dir = match event.keystroke.key.as_str() {
-            "up" => MoveDir::Up,
-            "down" => MoveDir::Down,
-            "left" => MoveDir::Left,
-            "right" => MoveDir::Right,
-            _ => return,
-        };
-        cx.stop_propagation();
-        if matches!(self.workspace.handle_edit_key(EditKey::Arrow(dir)), EditKeyOutcome::Committed)
-        {
-            self.finish_edit_and_focus_grid(window, cx);
-        } else {
-            cx.notify();
+        cx.notify();
+    }
+
+    /// 今のポップアップに出ている入力欄を、上から順に。
+    fn shown_fields(&self) -> Vec<usize> {
+        let ws = &self.workspace;
+        match ws.side_panel {
+            Some(SidePanel::Conditions) => {
+                let edit = ws.condition_panel.as_ref().and_then(|panel| panel.edit.as_ref());
+                edit.map(CondEdit::shown_fields).unwrap_or_default()
+            }
+            Some(SidePanel::Validation) => {
+                ws.check_panel.as_ref().map(CheckPanel::shown_fields).unwrap_or_default()
+            }
+            Some(SidePanel::Chart) => {
+                let pie = ws.selected_chart().is_some_and(|chart| chart.kind == ChartKind::Pie);
+                (0..if pie { 2 } else { FIELDS }).collect()
+            }
+            _ => Vec::new(),
         }
     }
 }
@@ -637,6 +834,14 @@ impl Render for Root {
         if !self.workspace.pending_commits.is_empty() {
             let _ = self.flush_pending_inputs(window, cx);
         }
+        if self.inputs_stale
+            && !self.workspace.is_editing()
+            && self.workspace.doc().read_book(|_| ()).is_some()
+        {
+            self.sync_inputs(window, cx);
+        }
+        self.workspace.close_stale_panels();
+        self.sync_fields(window, cx);
         self.update_modal_focus(window, cx);
         self.refresh_hidden_rows_if_needed(window, cx);
         self.refresh_summary_if_needed(window, cx);
@@ -647,6 +852,7 @@ impl Render for Root {
             &self.grid_focus,
             &self.cell_input,
             theme,
+            self.chart_layer(),
             cx,
         );
 
@@ -656,11 +862,11 @@ impl Render for Root {
             .track_focus(&self.grid_focus)
             .flex_1()
             .min_h_0()
+            .relative()
             .rounded(px(12.))
             .border_1()
             .border_color(theme.line)
             .overflow_hidden()
-            .on_key_down(cx.listener(Self::on_editor_key_down))
             .on_scroll(cx.listener(|this, event, _, cx| {
                 this.grid.on_scroll(event, &mut this.workspace);
                 cx.notify();
@@ -683,7 +889,13 @@ impl Render for Root {
                             window.focus(&this.grid_focus, cx);
                             cx.notify();
                         }
-                        GridMouseOutcome::FocusGrid => {
+                        GridMouseOutcome::DoubleClickChart => {
+                            this.workspace.open_chart_panel();
+                            this.sync_fields(window, cx);
+                            window.focus(&this.grid_focus, cx);
+                            cx.notify();
+                        }
+                        GridMouseOutcome::FocusGrid | GridMouseOutcome::Chart => {
                             window.focus(&this.grid_focus, cx);
                             cx.notify();
                         }
@@ -752,7 +964,12 @@ impl Render for Root {
         )
         .on_action(cx.listener(|this, _: &grid::EditCell, w, cx| this.begin_in_cell_edit(w, cx)))
         .on_action(cx.listener(|this, _: &grid::ClearCells, w, cx| {
-            if let Err(err) = this.workspace.clear_selection() {
+            let removed = this.workspace.remove_chart();
+            let cleared = match removed {
+                Ok(false) => this.workspace.clear_selection(),
+                other => other.map(|_| ()),
+            };
+            if let Err(err) = cleared {
                 this.workspace.set_error(err.to_string());
             } else {
                 this.sync_inputs(w, cx);
@@ -760,12 +977,7 @@ impl Render for Root {
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &grid::Cancel, _, cx| {
-            if this.workspace.side_panel.is_some() {
-                this.workspace.side_panel = None;
-                this.workspace.filter_panel = None;
-            } else {
-                this.workspace.clipboard = None;
-            }
+            this.escape_grid();
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &grid::Copy, _, cx| this.do_copy(false, cx)))
@@ -787,6 +999,7 @@ impl Render for Root {
             }
             cx.notify();
         }))
+        .on_action(cx.listener(|this, _: &grid::OpenList, _, cx| this.toggle_list(cx)))
         .on_action(cx.listener(|this, _: &grid::Undo, w, cx| {
             if let Err(err) = this.workspace.undo() {
                 this.workspace.set_error(err.to_string());
@@ -809,7 +1022,8 @@ impl Render for Root {
             this.sync_inputs(w, cx);
             cx.notify();
         }))
-        .child(grid_canvas);
+        .child(grid_canvas)
+        .children(self.cell_overlay(cx));
 
         div()
             .id("root")
@@ -932,9 +1146,11 @@ impl Render for Root {
             .child(self.header(window, cx))
             .child(self.sidebar(cx))
             .children(self.render_side_panel(cx))
+            .children(self.chart_menu(cx))
             .when(self.workspace.palette.open, |d| d.child(self.command_palette_overlay(cx)))
             .children(self.merge_dialog(cx))
             .when(self.options_open && self.confirm_close.is_none(), |d| d.child(self.options(cx)))
+            .when(!self.found_backups.is_empty(), |d| d.child(self.restore_dialog(cx)))
             .when_some(self.confirm_close, |d, target| d.child(self.close_dialog(target, cx)))
             .when_some(self.confirm_save.clone(), |d, save| d.child(self.save_dialog(save, cx)))
     }

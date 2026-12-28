@@ -652,6 +652,8 @@ impl WorkspaceState {
             has_filter_conditions,
             frozen,
             active_cell,
+            is_csv: self.doc().csv_style().is_some(),
+            has_list: self.active_has_list(),
             is_busy,
         }
     }

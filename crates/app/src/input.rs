@@ -133,6 +133,20 @@ impl TextInput {
         cx.notify();
     }
 
+    /// `Changed` を送らずに内容を差し替え、カーソルを `cursor` に置く。
+    pub fn set_text_at(
+        &mut self,
+        text: &str,
+        cursor: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_text_silent(text, true, window, cx);
+        if self.content.is_char_boundary(cursor) {
+            self.move_to(cursor, window, cx);
+        }
+    }
+
     /// `Changed` を送らずに空にする。
     pub fn clear_silent(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.set_text_silent("", true, window, cx);
@@ -276,7 +290,7 @@ impl TextInput {
         cx.notify();
     }
 
-    fn cursor_offset(&self) -> usize {
+    pub fn cursor_offset(&self) -> usize {
         if self.selection_reversed { self.selected_range.start } else { self.selected_range.end }
     }
 

@@ -77,7 +77,7 @@ pub(crate) fn section_title(label: &'static str, theme: &Theme) -> Div {
     div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.sub).child(label)
 }
 
-fn chip(
+pub(crate) fn chip(
     id: impl Into<gpui::ElementId>,
     label: impl Into<gpui::SharedString>,
     on: bool,
@@ -135,6 +135,10 @@ impl Root {
             SidePanel::Sort => Some(self.sort_panel(cx)),
             SidePanel::Filter => self.filter_panel(cx),
             SidePanel::FindReplace => Some(self.find_replace_panel(cx)),
+            SidePanel::Conditions => self.conditions_panel(cx),
+            SidePanel::Validation => self.validation_panel(cx),
+            SidePanel::Chart => self.chart_panel(cx),
+            SidePanel::Csv => self.csv_panel(cx),
         }
     }
 

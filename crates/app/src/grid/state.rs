@@ -1,11 +1,13 @@
 //! 表の画面の状態と操作。GPUI に依存せず、単体テスト・結合テストで直接検証できる。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use table_editor_core::address::{Axis, MAX_COLUMNS, Pos};
 use table_editor_core::explain::{Explanation, explain};
-use table_editor_core::{Area, Book, Cell, Content, EditError, MoveError, Sizes};
-use table_editor_io::Document as FileDocument;
+use table_editor_core::{Area, Book, Cell, ChartId, Content, EditError, MoveError, Sizes};
+use table_editor_io::csv::CsvStyle;
+use table_editor_io::{Document as FileDocument, Watch};
 
 use crate::files::same_file;
 use crate::grid::batch::{
@@ -22,6 +24,8 @@ use crate::grid::m4::{
     FilterPanelState, FindReplaceState, HiddenRowsCache, HiddenRowsKey, MergePromptState,
     SidePanel, SortPanelState,
 };
+use crate::grid::m5::{CheckPanel, ConditionPanel, FIELDS, Suggest, enter_text};
+use crate::grid::m6::ChartBox;
 use crate::grid::style_ui::{
     next_visible_row, selection_extended_for_merges, selection_for_cell, step_arrow_target,
 };
@@ -138,6 +142,8 @@ pub struct EditState {
     pub text: String,
     pub composing: bool,
     pub error: Option<String>,
+    /// 入力規則に合わないことを確かめた文字。もう一度確定すれば、そのまま入れる。
+    pub warned: Option<String>,
 }
 
 /// 編集中に押されたキーの結果。
@@ -190,6 +196,29 @@ pub struct WorkspaceState {
     pub find_replace: FindReplaceState,
     pub merge_prompt: Option<MergePromptState>,
     pub palette: PaletteState,
+    /// 右側のポップアップの入力欄。意味はポップアップごとに決める。
+    pub fields: [String; FIELDS],
+    /// `fields` を入れ替えた。画面の入力欄に写したら `false` に戻す。
+    pub fields_loaded: bool,
+    pub condition_panel: Option<ConditionPanel>,
+    pub check_panel: Option<CheckPanel>,
+    pub csv_panel: Option<CsvPanel>,
+    pub suggest: Option<Suggest>,
+    pub selected_chart: Option<ChartId>,
+    /// 動かしている間のグラフの場所。
+    pub chart_preview: Option<(ChartId, ChartBox)>,
+    pub chart_error: Option<String>,
+    /// 直前に見ていたブックとシート。
+    pub home: (u64, usize),
+    /// 編集のために中止してよい、裏の控え。
+    pub backup: Option<Arc<Watch>>,
+}
+
+/// CSV の文字コードと区切りを選び直すポップアップ。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsvPanel {
+    pub doc_id: u64,
+    pub style: CsvStyle,
 }
 
 impl Default for WorkspaceState {
@@ -219,6 +248,17 @@ impl WorkspaceState {
             find_replace: FindReplaceState::default(),
             merge_prompt: None,
             palette: PaletteState::default(),
+            fields: Default::default(),
+            fields_loaded: false,
+            condition_panel: None,
+            check_panel: None,
+            csv_panel: None,
+            suggest: None,
+            selected_chart: None,
+            chart_preview: None,
+            chart_error: None,
+            home: (0, 0),
+            backup: None,
         }
     }
 
@@ -278,6 +318,12 @@ impl WorkspaceState {
     /// 裏の計算（合計・隠れた行）がブックを使っている間だけ、短く待つ。
     /// 保存のように長くかかるときは、待つのをやめて呼び出し側に任せる。
     fn wait_for_background(&self) {
+        // 控えは後で取り直せるので、編集を優先する。
+        if self.doc().read_book(|_| ()).is_none()
+            && let Some(backup) = &self.backup
+        {
+            backup.cancel();
+        }
         let until = std::time::Instant::now() + BACKGROUND_WAIT;
         while self.doc().read_book(|_| ()).is_none() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -377,6 +423,18 @@ impl WorkspaceState {
         self.active_doc = self.docs.len() - 1;
         self.hidden_cache.invalidate();
         Ok(self.active_doc)
+    }
+
+    /// `doc_id` のブックを、読み直したものに入れ替える。
+    pub fn replace_book(&mut self, doc_id: u64, file: FileDocument) {
+        let Some(index) = self.doc_index_by_id(doc_id) else { return };
+        self.editing = None;
+        self.pending_commits.retain(|p| p.doc_id != doc_id);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.docs[index] = Document::new(id, file, 1);
+        self.active_doc = index;
+        self.hidden_cache.invalidate();
     }
 
     pub fn switch_book(&mut self, index: usize) -> Result<(), EditError> {
@@ -530,6 +588,8 @@ impl WorkspaceState {
                 s
             });
         self.doc_mut().sheet_view_mut().selection = next;
+        self.suggest = None;
+        self.select_chart(None);
     }
 
     pub fn pending_display(&self, doc_id: u64, sheet: usize, pos: Pos) -> Option<&str> {
@@ -572,7 +632,22 @@ impl WorkspaceState {
                     }
                 })
         };
+        let target = self.skip_hidden_columns(target, base, dir);
         self.select_cell(target, shift);
+    }
+
+    /// 横に動くときに、隠した列を飛ばす。先がすべて隠れていれば、動かない。
+    fn skip_hidden_columns(&self, target: Pos, base: Pos, dir: MoveDir) -> Pos {
+        let hidden = self.doc().sheet_view().sizes.lines.hidden_columns();
+        let mut column = target.column;
+        while hidden.contains(&column) {
+            column = match dir {
+                MoveDir::Left if column > 1 => column - 1,
+                MoveDir::Right if column < MAX_COLUMNS => column + 1,
+                _ => return base,
+            };
+        }
+        Pos::new(target.row, column)
     }
 
     /// 隠れた行と結合セルを考慮した Enter / Shift+Enter 移動。
@@ -594,13 +669,14 @@ impl WorkspaceState {
             self.move_arrow(dir, false, false);
             return;
         }
+        let columns = self.doc().sheet_view().sizes.lines.hidden_columns().clone();
         let sel = &mut self.doc_mut().sheet_view_mut().selection;
         let max_tries = (area.last.row - area.first.row + 1)
             .saturating_mul(area.last.column - area.first.column + 1)
             .min(1024);
         for _ in 0..max_tries {
             sel.step_enter(backward);
-            if !hidden.contains(&sel.active.row) {
+            if !hidden.contains(&sel.active.row) && !columns.contains(&sel.active.column) {
                 break;
             }
         }
@@ -625,13 +701,14 @@ impl WorkspaceState {
             self.move_arrow(dir, false, false);
             return;
         }
+        let columns = self.doc().sheet_view().sizes.lines.hidden_columns().clone();
         let sel = &mut self.doc_mut().sheet_view_mut().selection;
         let max_tries = (area.last.row - area.first.row + 1)
             .saturating_mul(area.last.column - area.first.column + 1)
             .min(1024);
         for _ in 0..max_tries {
             sel.step_tab(backward);
-            if !hidden.contains(&sel.active.row) {
+            if !hidden.contains(&sel.active.row) && !columns.contains(&sel.active.column) {
                 break;
             }
         }
@@ -693,7 +770,13 @@ impl WorkspaceState {
     }
 
     /// F2・ダブルクリック・数式バーで既存の値を編集し始める。結合セルは左上を編集する。
-    pub fn start_edit(&mut self, origin: EditOrigin) -> String {
+    /// 裏でブックを使っていて中身を読めないときは、空の内容で上書きしないように `None` を返す。
+    pub fn start_edit(&mut self, origin: EditOrigin) -> Option<String> {
+        self.wait_for_background();
+        if self.doc().read_book(|_| ()).is_none() {
+            self.set_info("裏の処理が終わるまで、お待ちください");
+            return None;
+        }
         let text = self.active_cell_edit_text();
         let cell = self.edit_target_cell();
         let doc = self.doc();
@@ -705,8 +788,11 @@ impl WorkspaceState {
             text: text.clone(),
             composing: false,
             error: None,
+            warned: None,
         });
-        text
+        self.suggest = None;
+        self.selected_chart = None;
+        Some(text)
     }
 
     /// 選択中のセルで打ち始めた（日本語の変換開始も含む）。最初の文字を落とさない。
@@ -717,6 +803,8 @@ impl WorkspaceState {
             edit.error = None;
             return;
         }
+        self.select_chart(None);
+        self.suggest = None;
         let cell = self.edit_target_cell();
         let doc = self.doc();
         self.editing = Some(EditState {
@@ -727,6 +815,7 @@ impl WorkspaceState {
             text,
             composing,
             error: None,
+            warned: None,
         });
     }
 
@@ -783,6 +872,8 @@ impl WorkspaceState {
             self.editing = None;
             return Ok(());
         };
+        self.suggest = None;
+        self.wait_for_background();
         // 古い保留を先に反映する。残っているなら、順番が入れ替わらないように後ろへ並べる。
         if !self.pending_commits.is_empty() {
             let _ = self.flush_pending_commits();
@@ -790,7 +881,9 @@ impl WorkspaceState {
         let result = if self.pending_commits.iter().any(|p| p.doc_id == edit.doc_id) {
             None
         } else {
-            self.docs[doc_index].write_book(|b| b.type_text(edit.sheet, edit.cell, &edit.text))
+            let accepted = edit.warned.as_ref() == Some(&edit.text);
+            self.docs[doc_index]
+                .write_book(|b| enter_text(b, edit.sheet, edit.cell, &edit.text, accepted))
         };
         match result {
             None => {
@@ -805,15 +898,19 @@ impl WorkspaceState {
                 self.set_info("裏の処理が終わりしだい反映します");
                 Ok(())
             }
-            Some(Ok(())) => {
+            Some(Ok(info)) => {
                 self.editing = None;
                 self.clear_notice();
+                if let Some(info) = info {
+                    self.set_info(info);
+                }
                 Ok(())
             }
-            Some(Err(err)) => {
-                let msg = err.to_string();
+            Some(Err(refusal)) => {
+                let msg = refusal.message;
                 if let Some(cur) = &mut self.editing {
                     cur.error = Some(msg.clone());
+                    cur.warned = refusal.can_continue.then_some(edit.text);
                 }
                 self.set_error(msg.clone());
                 Err(msg)
@@ -834,15 +931,15 @@ impl WorkspaceState {
                 self.pending_commits.push(item);
                 continue;
             }
-            let res =
-                self.docs[doc_index].write_book(|b| b.type_text(item.sheet, item.cell, &item.text));
+            let res = self.docs[doc_index]
+                .write_book(|b| enter_text(b, item.sheet, item.cell, &item.text, false));
             match res {
                 None => self.pending_commits.push(item),
-                Some(Ok(())) => {
+                Some(Ok(_)) => {
                     applied += 1;
                 }
                 Some(Err(err)) => {
-                    let mut msg = err.to_string();
+                    let mut msg = err.message;
                     if self.editing.is_none() {
                         self.editing = Some(EditState {
                             doc_id: item.doc_id,
@@ -852,6 +949,7 @@ impl WorkspaceState {
                             text: item.text,
                             composing: false,
                             error: Some(msg.clone()),
+                            warned: None,
                         });
                     } else {
                         // ほかのセルを編集中なので割り込まず、打った内容を知らせに残す。
@@ -873,7 +971,11 @@ impl WorkspaceState {
     }
 
     pub fn cancel_edit(&mut self) {
-        self.editing = None;
+        self.suggest = None;
+        // 断った理由は、入力をやめたら要らない。
+        if self.editing.take().is_some_and(|edit| edit.error.is_some()) {
+            self.clear_notice();
+        }
     }
 
     // ---- 消去・コピー・貼り付け・フィル・行と列の操作（フィルター中の可視行のみ対象） ----

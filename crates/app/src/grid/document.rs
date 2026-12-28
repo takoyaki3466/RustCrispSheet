@@ -2,12 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::style::CellStyle;
+use table_editor_core::condition::{self, Bar, Evaluator, Resolved};
+use table_editor_core::style::{CellStyle, Color};
 use table_editor_core::{Area, Book, Content, Frozen, Value, format};
 use table_editor_io::Document as FileDocument;
+use table_editor_io::csv::CsvStyle;
 
 use crate::files;
 use crate::grid::geometry::{ScrollState, SheetSizes};
@@ -189,6 +192,8 @@ pub struct CachedCell {
     pub text: String,
     pub kind: CellKind,
     pub is_date: bool,
+    /// 表示形式のない数。列に入らなければ、小数を丸めて見せる。
+    pub general: Option<f64>,
 }
 
 impl CachedCell {
@@ -205,7 +210,13 @@ impl CachedCell {
         if text.is_empty() {
             return None;
         }
-        Some(Self { text, kind, is_date })
+        let general = match value {
+            Value::Number(n) if format_str.is_none_or(|f| f.eq_ignore_ascii_case("general")) => {
+                Some(*n)
+            }
+            _ => None,
+        };
+        Some(Self { text, kind, is_date, general })
     }
 }
 
@@ -235,6 +246,10 @@ pub struct VisibleCache {
     pub merges: Vec<Area>,
     pub filter_area: Option<Area>,
     pub filter_active_cols: BTreeSet<u32>,
+    /// 条件付き書式のデータバー。塗りと文字は `styles` に混ぜてある。
+    pub bars: BTreeMap<Pos, Bar>,
+    /// 範囲の集計を含むので、版が同じ間は使い回す。
+    evaluator: Option<(u64, usize, u64, Rc<Evaluator>)>,
 }
 
 impl Default for VisibleCache {
@@ -253,6 +268,8 @@ impl Default for VisibleCache {
             merges: Vec::new(),
             filter_area: None,
             filter_active_cols: BTreeSet::new(),
+            bars: BTreeMap::new(),
+            evaluator: None,
         }
     }
 }
@@ -318,6 +335,16 @@ impl VisibleCache {
         self.cells.clear();
         self.styles.clear();
         self.merges.clear();
+        self.bars.clear();
+        let rules = book.conditions(sheet);
+        let evaluator = match &self.evaluator {
+            _ if rules.is_empty() => None,
+            Some((doc, at, seen, made)) if (*doc, *at, *seen) == (doc_id, sheet, rev) => {
+                Some(made.clone())
+            }
+            _ => Some(Rc::new(Evaluator::new(book, sheet, rules))),
+        };
+        self.evaluator = evaluator.clone().map(|made| (doc_id, sheet, rev, made));
 
         if let Some(filter) = book.filter(sheet) {
             let area = filter.area();
@@ -357,7 +384,13 @@ impl VisibleCache {
         extra_cols.dedup();
 
         let mut fetch_cell = |pos: Pos| {
-            let st = style_sheet.get(pos);
+            let mut st = style_sheet.get(pos);
+            if let Some(found) = evaluator.as_ref().and_then(|e| e.evaluate(book, sheet, pos)) {
+                st = Arc::new(conditional_style(&st, &found));
+                if let Some(bar) = found.bar {
+                    self.bars.insert(pos, bar);
+                }
+            }
             if !Arc::ptr_eq(&st, &self.default_style) && st != self.default_style {
                 self.styles.insert(pos, st);
             }
@@ -387,6 +420,23 @@ impl VisibleCache {
             fetch_cell(Pos::new(merge.first.row, merge.last.column));
             fetch_cell(Pos::new(merge.last.row, merge.first.column));
         }
+    }
+}
+
+pub fn style_color(color: condition::Color) -> Color {
+    Color::new(color.r, color.g, color.b)
+}
+
+/// 条件付き書式を重ねた書式。
+fn conditional_style(style: &CellStyle, found: &Resolved) -> CellStyle {
+    CellStyle {
+        text_color: found.text.map(style_color).or(style.text_color),
+        fill: found.background().map(style_color).or(style.fill),
+        bold: found.bold.unwrap_or(style.bold),
+        italic: found.italic.unwrap_or(style.italic),
+        underline: found.underline.unwrap_or(style.underline),
+        strikethrough: found.strike.unwrap_or(style.strikethrough),
+        ..style.clone()
     }
 }
 
@@ -436,6 +486,16 @@ impl Document {
     /// 裏の読み書きと計算に渡す。使っている間は、ほかの読み書きができない。
     pub fn shared_file(&self) -> Arc<Mutex<FileDocument>> {
         self.file.clone()
+    }
+
+    /// CSV と TSV のときの書き方。ほかの形式なら `None`。
+    pub fn csv_style(&self) -> Option<CsvStyle> {
+        self.file.try_lock().ok()?.csv_style().cloned()
+    }
+
+    /// 次の保存で使う書き方を変える。使っている間は変えられず、`false` を返す。
+    pub fn set_csv_style(&self, style: CsvStyle) -> bool {
+        self.file.try_lock().map(|mut file| file.set_csv_style(style)).is_ok()
     }
 
     /// 現在の `Book::revision()`。保存中（ロック中）は直前の版を返す。

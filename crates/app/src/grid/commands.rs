@@ -51,6 +51,19 @@ pub enum CommandId {
     DeleteRows,
     InsertCols,
     DeleteCols,
+    HideRows,
+    ShowRows,
+    HideCols,
+    ShowCols,
+    OpenConditions,
+    OpenValidation,
+    OpenList,
+    ChartColumn,
+    ChartBar,
+    ChartLine,
+    ChartPie,
+    ChartScatter,
+    OpenCsv,
     AddSheet,
     NewBook,
     OpenBook,
@@ -87,6 +100,8 @@ pub struct CommandContext {
     pub has_filter_conditions: bool,
     pub frozen: Frozen,
     pub active_cell: Pos,
+    pub is_csv: bool,
+    pub has_list: bool,
     pub is_busy: bool,
 }
 
@@ -101,6 +116,8 @@ impl Default for CommandContext {
             has_filter_conditions: false,
             frozen: Frozen::default(),
             active_cell: Pos::new(1, 1),
+            is_csv: false,
+            has_list: false,
             is_busy: false,
         }
     }
@@ -429,6 +446,103 @@ pub const ALL_COMMANDS: &[CommandEntry] = &[
         aliases: &["れつをさくじょ", "delete col"],
     },
     CommandEntry {
+        id: CommandId::HideRows,
+        name: "行を隠す",
+        category: "表示",
+        shortcut: None,
+        aliases: &["ぎょうをかくす", "ひひょうじ", "かくす", "hide row"],
+    },
+    CommandEntry {
+        id: CommandId::ShowRows,
+        name: "隠した行を再び表示",
+        category: "表示",
+        shortcut: None,
+        aliases: &["ぎょうをひょうじ", "さいひょうじ", "unhide row"],
+    },
+    CommandEntry {
+        id: CommandId::HideCols,
+        name: "列を隠す",
+        category: "表示",
+        shortcut: None,
+        aliases: &["れつをかくす", "ひひょうじ", "かくす", "hide column"],
+    },
+    CommandEntry {
+        id: CommandId::ShowCols,
+        name: "隠した列を再び表示",
+        category: "表示",
+        shortcut: None,
+        aliases: &["れつをひょうじ", "さいひょうじ", "unhide column"],
+    },
+    CommandEntry {
+        id: CommandId::OpenConditions,
+        name: "条件付き書式",
+        category: "データ",
+        shortcut: None,
+        aliases: &[
+            "じょうけんつきしょしき",
+            "からーすけーる",
+            "でーたばー",
+            "いろわけ",
+            "conditional",
+        ],
+    },
+    CommandEntry {
+        id: CommandId::OpenValidation,
+        name: "入力規則",
+        category: "データ",
+        shortcut: None,
+        aliases: &["にゅうりょくきそく", "どろっぷだうん", "りすと", "いちらん", "validation"],
+    },
+    CommandEntry {
+        id: CommandId::OpenList,
+        name: "候補から選ぶ",
+        category: "データ",
+        shortcut: Some("Alt+↓"),
+        aliases: &["こうほ", "りすと", "いちらん", "どろっぷだうん", "list"],
+    },
+    CommandEntry {
+        id: CommandId::ChartColumn,
+        name: "縦棒グラフを追加",
+        category: "グラフ",
+        shortcut: None,
+        aliases: &["たてぼう", "ぼうぐらふ", "ぐらふ", "chart", "column"],
+    },
+    CommandEntry {
+        id: CommandId::ChartBar,
+        name: "横棒グラフを追加",
+        category: "グラフ",
+        shortcut: None,
+        aliases: &["よこぼう", "ぼうぐらふ", "ぐらふ", "chart", "bar"],
+    },
+    CommandEntry {
+        id: CommandId::ChartLine,
+        name: "折れ線グラフを追加",
+        category: "グラフ",
+        shortcut: None,
+        aliases: &["おれせん", "ぐらふ", "chart", "line"],
+    },
+    CommandEntry {
+        id: CommandId::ChartPie,
+        name: "円グラフを追加",
+        category: "グラフ",
+        shortcut: None,
+        aliases: &["えんぐらふ", "ぐらふ", "chart", "pie"],
+    },
+    CommandEntry {
+        id: CommandId::ChartScatter,
+        name: "散布図を追加",
+        category: "グラフ",
+        shortcut: None,
+        aliases: &["さんぷず", "ぐらふ", "chart", "scatter"],
+    },
+    CommandEntry {
+        id: CommandId::OpenCsv,
+        name: "CSV の文字コードと区切り",
+        category: "ファイル",
+        shortcut: None,
+        aliases: &["もじこーど", "もじばけ", "くぎり", "しふとじす", "csv", "encoding"],
+    },
+    CommandEntry {
         id: CommandId::AddSheet,
         name: "シートを追加",
         category: "シート",
@@ -496,6 +610,10 @@ pub fn disabled_reason(id: CommandId, ctx: &CommandContext) -> Option<String> {
         }
         CommandId::ClearFilter if !ctx.has_filter => {
             Some("フィルターが設定されていません".to_owned())
+        }
+        CommandId::OpenCsv if !ctx.is_csv => Some("CSV のブックで使えます".to_owned()),
+        CommandId::OpenList if !ctx.has_list => {
+            Some("このセルには、選べる候補がありません".to_owned())
         }
         CommandId::Unfreeze if ctx.frozen.is_empty() => Some("枠は固定されていません".to_owned()),
         CommandId::FreezeAtActive if ctx.active_cell == Pos::new(1, 1) => {

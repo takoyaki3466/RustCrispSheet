@@ -1,8 +1,8 @@
 //! 上部の浮いた操作バー（リボンなし・少数の操作と Ctrl+K コマンド検索）と、表の上の数式バー。
 
 use gpui::{
-    Context, Div, FontWeight, MouseButton, Role, Toggled, Window, WindowControlArea, div,
-    prelude::*, px,
+    ClickEvent, Context, Div, FontWeight, MouseButton, Role, Toggled, Window, WindowControlArea,
+    div, prelude::*, px,
 };
 use table_editor_core::Axis;
 
@@ -62,6 +62,10 @@ impl Root {
         let style = self.workspace.active_style();
         let filter_on = self.workspace.filter_status().has_filter;
         let panel = self.workspace.side_panel;
+        // 幅が足りなければ、「操作を探す」から使えるものを先にしまう。窓を動かす所も残す。
+        let width = window.viewport_size().width.as_f32();
+        let (full, wide, roomy, filter) =
+            (width >= 1340., width >= 1290., width >= 1060., width >= 900.);
 
         div()
             .absolute()
@@ -145,7 +149,7 @@ impl Root {
                 capsule(&theme)
                     .px(px(6.))
                     .gap(px(2.))
-                    .child(
+                    .children(roomy.then(|| {
                         pill_btn("fmt-bold", "B", "太字（Ctrl+B）", style.bold)
                             .font_weight(FontWeight::BOLD)
                             .on_click(cx.listener(|this, _, w, cx| {
@@ -155,42 +159,50 @@ impl Root {
                                     this.sync_inputs(w, cx);
                                 }
                                 cx.notify();
-                            })),
+                            }))
+                    }))
+                    .children(roomy.then(|| {
+                        pill_btn("fmt-italic", "I", "斜体（Ctrl+I）", style.italic).on_click(
+                            cx.listener(|this, _, w, cx| {
+                                if let Err(err) = this.workspace.toggle_italic() {
+                                    this.workspace.set_error(err.to_string());
+                                } else {
+                                    this.sync_inputs(w, cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                    }))
+                    .children(roomy.then(|| {
+                        pill_btn("fmt-under", "U", "下線（Ctrl+U）", style.underline).on_click(
+                            cx.listener(|this, _, w, cx| {
+                                if let Err(err) = this.workspace.toggle_underline() {
+                                    this.workspace.set_error(err.to_string());
+                                } else {
+                                    this.sync_inputs(w, cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                    }))
+                    .children(full.then(|| {
+                        pill_btn("fmt-grid-border", "格子", "格子の罫線", false).on_click(
+                            cx.listener(|this, _, w, cx| {
+                                if let Err(err) = this
+                                    .workspace
+                                    .set_grid_borders(WorkspaceState::default_thin_border())
+                                {
+                                    this.workspace.set_error(err.to_string());
+                                } else {
+                                    this.sync_inputs(w, cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                    }))
+                    .children(
+                        roomy.then(|| div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme.ink(0.10))),
                     )
-                    .child(pill_btn("fmt-italic", "I", "斜体（Ctrl+I）", style.italic).on_click(
-                        cx.listener(|this, _, w, cx| {
-                            if let Err(err) = this.workspace.toggle_italic() {
-                                this.workspace.set_error(err.to_string());
-                            } else {
-                                this.sync_inputs(w, cx);
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(pill_btn("fmt-under", "U", "下線（Ctrl+U）", style.underline).on_click(
-                        cx.listener(|this, _, w, cx| {
-                            if let Err(err) = this.workspace.toggle_underline() {
-                                this.workspace.set_error(err.to_string());
-                            } else {
-                                this.sync_inputs(w, cx);
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(pill_btn("fmt-grid-border", "格子", "格子の罫線", false).on_click(
-                        cx.listener(|this, _, w, cx| {
-                            if let Err(err) = this
-                                .workspace
-                                .set_grid_borders(WorkspaceState::default_thin_border())
-                            {
-                                this.workspace.set_error(err.to_string());
-                            } else {
-                                this.sync_inputs(w, cx);
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme.ink(0.10)))
                     .child(
                         pill_btn(
                             "open-format",
@@ -202,7 +214,7 @@ impl Root {
                             this.toggle_side_panel(SidePanel::Format, cx);
                         })),
                     )
-                    .child(
+                    .children(roomy.then(|| {
                         pill_btn(
                             "open-sort",
                             "並べ替え",
@@ -216,9 +228,9 @@ impl Root {
                                 this.workspace.set_error(err.to_string());
                             }
                             cx.notify();
-                        })),
-                    )
-                    .child(
+                        }))
+                    }))
+                    .children(filter.then(|| {
                         pill_btn(
                             "toggle-filter",
                             "フィルター",
@@ -230,8 +242,43 @@ impl Root {
                                 this.workspace.set_error(err.to_string());
                             }
                             cx.notify();
-                        })),
-                    )
+                        }))
+                    }))
+                    .children(wide.then(|| {
+                        pill_btn(
+                            "open-conditions",
+                            "条件付き書式",
+                            "値に合わせて色を付ける",
+                            panel == Some(SidePanel::Conditions),
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.open_conditions(w, cx)))
+                    }))
+                    .children(wide.then(|| {
+                        pill_btn(
+                            "open-validation",
+                            "入力規則",
+                            "入力できる値を決める",
+                            panel == Some(SidePanel::Validation),
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.open_validation(w, cx)))
+                    }))
+                    .children(wide.then(|| {
+                        pill_btn(
+                            "add-chart",
+                            "グラフ",
+                            "選んだ範囲からグラフを追加",
+                            self.chart_menu.is_some() || panel == Some(SidePanel::Chart),
+                        )
+                        .on_click(cx.listener(
+                            |this, event: &ClickEvent, _, cx| {
+                                this.chart_menu = match this.chart_menu {
+                                    Some(_) => None,
+                                    None => Some(event.position()),
+                                };
+                                cx.notify();
+                            },
+                        ))
+                    }))
                     .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme.ink(0.10)))
                     .child(
                         icon_button(
@@ -336,7 +383,7 @@ impl Root {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             if !this.workspace.is_editing() {
-                                this.workspace.start_edit(EditOrigin::FormulaBar);
+                                let _ = this.workspace.start_edit(EditOrigin::FormulaBar);
                                 cx.notify();
                             }
                         }),
