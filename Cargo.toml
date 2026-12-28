@@ -39,6 +39,32 @@ codegen-units = 1
 strip = true
 panic = "unwind"
 
+# 速さに関わらない依存は、小さくする。
+[profile.release.package."*"]
+opt-level = "s"
+
+# 計算エンジンも小さくすると 3 MB 減るが、行の挿入と削除が 25〜30% 遅くなる。
+[profile.release.package]
+formualizer.opt-level = 3
+formualizer-common.opt-level = 3
+formualizer-eval.opt-level = 3
+formualizer-parse.opt-level = 3
+formualizer-workbook.opt-level = 3
+arrow-array.opt-level = 3
+arrow-buffer.opt-level = 3
+arrow-data.opt-level = 3
+arrow-select.opt-level = 3
+hashbrown.opt-level = 3
+flate2.opt-level = 3
+zlib-rs.opt-level = 3
+miniz_oxide.opt-level = 3
+quick-xml.opt-level = 3
+zip.opt-level = 3
+encoding_rs.opt-level = 3
+memchr.opt-level = 3
+crc32fast.opt-level = 3
+rustc-hash.opt-level = 3
+
 # 速さの計測用。配布用の release は、LTO のためビルドに約10分かかる。
 [profile.speed]
 inherits = "release"

@@ -14,6 +14,9 @@ use crate::value::Value;
 /// 計算エンジンに自前で登録して補う関数。
 const EXTRA_NAMES: [&str; 4] = ["JIS", "LENB", "PHONETIC", "TEXT"];
 
+/// 計算エンジンに名前はあるが、`SUM` などを渡すふつうの使い方で計算できない関数。
+const BROKEN_NAMES: [&str; 2] = ["GROUPBY", "PIVOTBY"];
+
 /// 打ち始めの文字に合う関数の名前。前から一致するものだけを、名前の順で返す。
 pub fn starting_with(prefix: &str, limit: usize) -> Vec<&'static str> {
     let prefix = prefix.to_ascii_uppercase();
@@ -48,6 +51,7 @@ fn names() -> impl Iterator<Item = &'static str> {
     builtin_catalog()
         .iter()
         .flat_map(|f| std::iter::once(f.name).chain(f.aliases.iter().copied()))
+        .filter(|name| !BROKEN_NAMES.contains(name))
         .chain(EXTRA_NAMES)
 }
 

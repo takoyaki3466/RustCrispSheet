@@ -1,4 +1,4 @@
-//! 中核の速さを測る。`cargo run --profile speed -p table_editor_core --example speed`
+//! 中核の速さを測る。`cargo run --profile speed --example speed`
 
 use std::time::Instant;
 
