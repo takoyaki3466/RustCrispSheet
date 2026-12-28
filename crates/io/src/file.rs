@@ -371,8 +371,21 @@ pub(crate) fn replace(path: &Path, write: impl FnOnce(&File) -> Result<()>) -> R
     };
     write(&file)?;
     file.sync_all()?;
+    let length = file.metadata()?.len();
     drop(file);
-    put(&temporary.0, path)?;
+    // ウイルス対策などが、書いたばかりのファイルを少しの間つかむことがある。待ってやり直す。
+    let mut tries = 0;
+    while let Err(error) = put(&temporary.0, path) {
+        tries += 1;
+        if tries > 5 || !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+            return Err(error.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100 * tries));
+    }
+    // 成功と返っても、置き換えが止められていることがある。
+    if temporary.0.exists() || fs::metadata(path)?.len() != length {
+        return Err(Error::Blocked);
+    }
     Ok(())
 }
 

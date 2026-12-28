@@ -7,6 +7,7 @@ pub mod files;
 pub mod glass;
 pub mod grid;
 pub mod input;
+pub mod log;
 pub mod settings;
 pub mod system;
 pub mod theme;
@@ -14,6 +15,7 @@ pub mod views;
 pub mod widgets;
 
 pub fn run() {
+    log::watch_panics();
     gpui_platform::application().run(|cx| {
         cx.set_reduce_motion(!system::animations_enabled());
         input::bind_keys(cx);

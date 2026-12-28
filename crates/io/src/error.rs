@@ -27,6 +27,8 @@ pub enum Error {
     /// 開いた後に、ほかで変更された。
     ChangedOutside,
     ReadOnly,
+    /// 置き換えが、ウイルス対策などに止められた。
+    Blocked,
     Cancelled,
     Edit(EditError),
 }
@@ -63,8 +65,36 @@ impl fmt::Display for Error {
             Error::ReadOnly => {
                 f.write_str("読み取り専用のファイルです。別の名前で保存してください")
             }
+            Error::Blocked => f.write_str(
+                "ほかのアプリ（ウイルス対策など）に止められて、保存できませんでした。\
+                 別のフォルダに保存してください",
+            ),
             Error::Cancelled => f.write_str("中止しました"),
             Error::Edit(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error {
+    /// 記録に残すための種類。セルの内容が入りうる説明は含めない。
+    pub fn code(&self) -> String {
+        match self {
+            Error::Io(error) => match error.raw_os_error() {
+                Some(code) => format!("Io({:?}, {code})", error.kind()),
+                None => format!("Io({:?})", error.kind()),
+            },
+            Error::Damaged(_) => "Damaged".to_owned(),
+            Error::Unsupported(_) => "Unsupported".to_owned(),
+            Error::TooBig(_) => "TooBig".to_owned(),
+            Error::Unencodable { encoding, count, .. } => {
+                format!("Unencodable({encoding}, {count})")
+            }
+            Error::Unwritable(_) => "Unwritable".to_owned(),
+            Error::ChangedOutside => "ChangedOutside".to_owned(),
+            Error::ReadOnly => "ReadOnly".to_owned(),
+            Error::Blocked => "Blocked".to_owned(),
+            Error::Cancelled => "Cancelled".to_owned(),
+            Error::Edit(_) => "Edit".to_owned(),
         }
     }
 }

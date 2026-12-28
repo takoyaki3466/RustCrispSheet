@@ -18,6 +18,7 @@ use crate::grid::batch::{
 };
 use crate::grid::m4::SYNC_FILTER_ROWS;
 use crate::grid::state::{CloseAction, ClosePlan, CloseTarget};
+use crate::log;
 use crate::views::{PendingSave, Root};
 
 impl Root {
@@ -185,7 +186,10 @@ impl Root {
                             }
                         }
                     }
-                    Err(err) => root.workspace.set_error(err.to_string()),
+                    Err(err) => {
+                        log::failed("開く", &err);
+                        root.workspace.set_error(err.to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -232,7 +236,10 @@ impl Root {
                             root.workspace.set_info(notes);
                         }
                     }
-                    Err(err) => root.workspace.set_error(err.to_string()),
+                    Err(err) => {
+                        log::failed("開く", &err);
+                        root.workspace.set_error(err.to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -293,6 +300,7 @@ impl Root {
                         // 同じ知らせを、繰り返し出さない。
                         Err(error) if !root.backup_failed => {
                             root.backup_failed = true;
+                            log::failed("控え", &error);
                             root.workspace.set_error(format!("控えを取れませんでした。{error}"));
                         }
                         Err(_) => {}
@@ -338,7 +346,10 @@ impl Root {
                             }
                             Err(err) => root.workspace.set_error(err.to_string()),
                         },
-                        Err(err) => root.workspace.set_error(err.to_string()),
+                        Err(err) => {
+                            log::failed("復元", &err);
+                            root.workspace.set_error(err.to_string());
+                        }
                     }
                 }
                 root.sync_inputs(window, cx);
@@ -497,6 +508,7 @@ impl Root {
                         root.write_backups(window, cx);
                     }
                     Err(err) => {
+                        log::failed("保存", &err);
                         // 1冊でも失敗したら閉じない。
                         root.close_plan = None;
                         let _ = root.flush_pending_inputs(window, cx);
