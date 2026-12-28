@@ -94,12 +94,12 @@ pub struct ChartEntry {
 /// 履歴が前後の姿を持てるよう、複製は `Arc` の参照数だけで済む。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SheetExtras {
-    style: StyleSheet,
-    merges: Merges,
-    filter: Option<Arc<Filter>>,
-    frozen: Frozen,
-    conditions: Arc<Vec<condition::Rule>>,
-    validations: Arc<validation::Rules>,
+    pub(crate) style: StyleSheet,
+    pub(crate) merges: Merges,
+    pub(crate) filter: Option<Arc<Filter>>,
+    pub(crate) frozen: Frozen,
+    pub(crate) conditions: Arc<Vec<condition::Rule>>,
+    pub(crate) validations: Arc<validation::Rules>,
 }
 
 impl SheetExtras {
@@ -227,7 +227,7 @@ impl BookExtras {
         }
     }
 
-    fn snapshot(&self) -> BookSnapshot {
+    pub(crate) fn snapshot(&self) -> BookSnapshot {
         BookSnapshot { sheets: Arc::clone(&self.sheets), charts: Arc::clone(&self.charts) }
     }
 
@@ -747,7 +747,7 @@ impl Book {
         self.perform_many(label, vec![edit])
     }
 
-    fn perform_many(&mut self, label: &'static str, edits: Vec<Edit>) -> Result<()> {
+    pub(crate) fn perform_many(&mut self, label: &'static str, edits: Vec<Edit>) -> Result<()> {
         let has_cells = edits.iter().any(|edit| matches!(edit, Edit::Cells { .. }));
         for (index, edit) in edits.iter().enumerate() {
             if let Err(error) = self.apply(edit) {
@@ -764,7 +764,11 @@ impl Book {
         if has_cells { self.recalculate() } else { Ok(()) }
     }
 
-    fn validated_changes(&self, sheet: usize, cells: Vec<(Pos, Cell)>) -> Result<Vec<Change>> {
+    pub(crate) fn validated_changes(
+        &self,
+        sheet: usize,
+        cells: Vec<(Pos, Cell)>,
+    ) -> Result<Vec<Change>> {
         self.data(sheet)?;
         for (at, cell) in &cells {
             if !at.is_valid() {

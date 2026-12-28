@@ -5,12 +5,17 @@ use crate::value::Value;
 
 /// 値を、表示形式に従って文字にする。形式がないか「標準」なら、桁を落とさずに書く。
 pub fn display(value: &Value, format: Option<&str>) -> String {
+    display_strict(value, format).unwrap_or_else(|| "#".repeat(8))
+}
+
+/// 値を表示形式に従って文字にする。日付の範囲外などで表現できないときは `None`。
+pub(crate) fn display_strict(value: &Value, format: Option<&str>) -> Option<String> {
     let format = format.filter(|format| !is_general(format));
     match (value, format) {
         (Value::Number(number), Some(format)) => number_text(*number, format),
-        (Value::Number(number), None) => plain(*number),
-        (Value::Text(text), Some(format)) => text_section(text, format),
-        _ => value.to_string(),
+        (Value::Number(number), None) => Some(plain(*number)),
+        (Value::Text(text), Some(format)) => Some(text_section(text, format)),
+        _ => Some(value.to_string()),
     }
 }
 
@@ -203,18 +208,18 @@ fn text_section(text: &str, format: &str) -> String {
         .collect()
 }
 
-fn number_text(number: f64, format: &str) -> String {
+fn number_text(number: f64, format: &str) -> Option<String> {
+    if !number.is_finite() {
+        return None;
+    }
     let mut all = sections(format);
     if all.len() == 4 || (all.len() > 1 && tokens(all[all.len() - 1]).contains(&Token::Text)) {
         all.pop();
     }
     let conditional = all.iter().any(|section| condition(section, number).is_some());
     let (section, signed) = if conditional {
-        let found = all.iter().find(|section| condition(section, number) != Some(false));
-        match found {
-            Some(section) => (*section, true),
-            None => return "#".repeat(8),
-        }
+        let found = all.iter().find(|section| condition(section, number) != Some(false))?;
+        (*found, true)
     } else {
         match all.len() {
             2 if number < 0. => (all[1], false),
@@ -225,21 +230,23 @@ fn number_text(number: f64, format: &str) -> String {
     };
     let tokens = tokens(section);
     if tokens.iter().any(|token| matches!(token, Token::Date(..) | Token::Elapsed(..))) {
-        return date_text(number, &tokens).unwrap_or_else(|| "#".repeat(8));
+        return date_text(number, &tokens);
     }
     let size = if signed { number } else { number.abs() };
     if tokens.contains(&Token::General) {
-        return tokens
-            .iter()
-            .map(|token| match token {
-                Token::Literal(text) => text.clone(),
-                Token::General => plain(size),
-                Token::Percent => "%".to_owned(),
-                _ => String::new(),
-            })
-            .collect();
+        return Some(
+            tokens
+                .iter()
+                .map(|token| match token {
+                    Token::Literal(text) => text.clone(),
+                    Token::General => plain(size),
+                    Token::Percent => "%".to_owned(),
+                    _ => String::new(),
+                })
+                .collect(),
+        );
     }
-    if tokens.iter().any(|token| matches!(token, Token::Digit(_))) {
+    Some(if tokens.iter().any(|token| matches!(token, Token::Digit(_))) {
         digits_text(size, &tokens)
     } else {
         // 数字の場所がない形式（`"済"` など）は、文字だけを見せる。
@@ -253,7 +260,7 @@ fn number_text(number: f64, format: &str) -> String {
                 _ => String::new(),
             })
             .collect()
-    }
+    })
 }
 
 /// 15桁の10進数として四捨五入した、整数部と小数部の数字。

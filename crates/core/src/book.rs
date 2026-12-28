@@ -141,6 +141,7 @@ impl Book {
 
     pub(crate) fn with_sheets(names: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut engine = Workbook::new_with_config(WorkbookConfig::ephemeral());
+        crate::functions::register(&mut engine)?;
         let first_names: Vec<String> = names.into_iter().collect();
         // エンジンは、初めから「Sheet1」を持つことがある。
         for name in &first_names {
@@ -639,6 +640,10 @@ impl Book {
     }
 
     // ---- 内部 ----
+
+    pub(crate) fn journal_len(&self) -> usize {
+        self.journal.len()
+    }
 
     pub(crate) fn data(&self, sheet: usize) -> Result<&Sheet> {
         self.sheets.get(sheet).ok_or(EditError::NoSuchSheet)

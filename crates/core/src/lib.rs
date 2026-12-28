@@ -19,6 +19,7 @@ pub mod load;
 pub mod refs;
 pub mod sort;
 pub mod style;
+pub mod transfer;
 pub mod validation;
 pub mod value;
 
@@ -27,4 +28,5 @@ pub use book::{Book, Cell, EditError, Used};
 pub use extras::{ChartEntry, ChartId, Frozen, MergeCellsError, SheetExtras, SortExecError};
 pub use input::ColumnKind;
 pub use layout::{Area, Layout, Structure};
+pub use transfer::MoveError;
 pub use value::{Content, ErrorKind, Kept, Value};

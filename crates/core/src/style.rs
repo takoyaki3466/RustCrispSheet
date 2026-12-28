@@ -569,7 +569,324 @@ impl StyleSheet {
         }
     }
 
+    /// `self` の `src_area` にある書式を、同じシート内の `dst_area` へ移す。
+    /// 元の範囲で重ならない部分は標準書式に戻す。
+    pub(crate) fn move_area_within(&mut self, src_area: Area, dst_area: Area) {
+        if self.is_empty() || src_area == dst_area {
+            return;
+        }
+        let snap = self.clone();
+        self.clear_area(src_area);
+        self.copy_area_from(&snap, src_area, dst_area);
+    }
+
+    /// `src` の `src_area` にある書式を `dst` の `dst_area` へ移す。
+    /// 元の範囲は標準書式に戻す。
+    pub(crate) fn move_area_between(
+        src: &mut Self,
+        src_area: Area,
+        dst: &mut Self,
+        dst_area: Area,
+    ) {
+        if src.is_empty() && dst.is_empty() {
+            return;
+        }
+        let snap = src.clone();
+        src.clear_area(src_area);
+        dst.copy_area_from(&snap, src_area, dst_area);
+    }
+
     // ---- 内部 ----
+
+    fn set_cell_exact(&mut self, pos: Pos, style: Arc<CellStyle>) {
+        let interned = self.intern((*style).clone());
+        let same_as_fallback = interned.same(self.fallback(pos));
+        let cells = Arc::make_mut(&mut self.cells);
+        if same_as_fallback {
+            cells.remove(&pos);
+        } else {
+            cells.insert(pos, interned);
+        }
+    }
+
+    fn clear_area(&mut self, area: Area) {
+        if self.is_empty() {
+            return;
+        }
+        let Some(area) = normalize_area(area) else { return };
+        let (r1, r2) = (area.first.row, area.last.row);
+        let (c1, c2) = (area.first.column, area.last.column);
+        let full_rows = c1 == 1 && c2 == MAX_COLUMNS;
+        let full_cols = r1 == 1 && r2 == MAX_ROWS;
+        let clean = CellStyle::default();
+        let default_is_clean = self.default.same(&clean);
+
+        if full_rows && full_cols {
+            *self = Self::new();
+            return;
+        }
+        if full_rows && default_is_clean && self.cols.is_empty() {
+            let rows = Arc::make_mut(&mut self.rows);
+            let remove_rows: Vec<u32> = rows.range(r1..=r2).map(|(&r, _)| r).collect();
+            for row in remove_rows {
+                rows.remove(&row);
+            }
+            let cells = Arc::make_mut(&mut self.cells);
+            let remove_cells: Vec<Pos> = cells
+                .range(Pos::new(r1, 1)..=Pos::new(r2, MAX_COLUMNS))
+                .map(|(&pos, _)| pos)
+                .collect();
+            for pos in remove_cells {
+                cells.remove(&pos);
+            }
+            return;
+        }
+        if full_cols && default_is_clean && self.rows.is_empty() {
+            let cols = Arc::make_mut(&mut self.cols);
+            let remove_cols: Vec<u32> = cols.range(c1..=c2).map(|(&c, _)| c).collect();
+            for col in remove_cols {
+                cols.remove(&col);
+            }
+            let cells = Arc::make_mut(&mut self.cells);
+            cells.retain(|pos, _| !(c1..=c2).contains(&pos.column));
+            return;
+        }
+        if !full_rows
+            && !full_cols
+            && default_is_clean
+            && self.rows.range(r1..=r2).next().is_none()
+            && self.cols.range(c1..=c2).next().is_none()
+        {
+            let cells = Arc::make_mut(&mut self.cells);
+            let remove_cells: Vec<Pos> = cells
+                .range(Pos::new(r1, 1)..=Pos::new(r2, MAX_COLUMNS))
+                .filter(|(pos, _)| (c1..=c2).contains(&pos.column))
+                .map(|(&pos, _)| pos)
+                .collect();
+            for pos in remove_cells {
+                cells.remove(&pos);
+            }
+            return;
+        }
+        let reset = full_patch(&clean);
+        self.apply(area, &reset);
+    }
+
+    fn copy_area_from(&mut self, src: &Self, src_area: Area, dst_area: Area) {
+        let (Some(src_area), Some(dst_area)) = (normalize_area(src_area), normalize_area(dst_area))
+        else {
+            return;
+        };
+        let (r1, r2) = (src_area.first.row, src_area.last.row);
+        let (c1, c2) = (src_area.first.column, src_area.last.column);
+        let (dr1, dr2) = (dst_area.first.row, dst_area.last.row);
+        let (dc1, dc2) = (dst_area.first.column, dst_area.last.column);
+        let drow = i64::from(dr1) - i64::from(r1);
+        let dcol = i64::from(dc1) - i64::from(c1);
+        let full_rows = c1 == 1 && c2 == MAX_COLUMNS;
+        let full_cols = r1 == 1 && r2 == MAX_ROWS;
+
+        if full_rows && full_cols {
+            *self = src.clone();
+            return;
+        }
+
+        self.clear_area(dst_area);
+        if src.is_empty() {
+            return;
+        }
+
+        let clean = CellStyle::default();
+        if full_cols {
+            let mut col_updates = Vec::with_capacity((c2 - c1 + 1) as usize);
+            for c in c1..=c2 {
+                let dc = (i64::from(c) + dcol) as u32;
+                let base = src.cols.get(&c).unwrap_or(&src.default);
+                col_updates.push((dc, self.intern((**base).clone())));
+            }
+            {
+                let cols_map = Arc::make_mut(&mut self.cols);
+                for (dc, style) in col_updates {
+                    if style.same(&self.default) {
+                        cols_map.remove(&dc);
+                    } else {
+                        cols_map.insert(dc, style);
+                    }
+                }
+            }
+            let affected_rows: Vec<u32> = {
+                let mut rows: Vec<u32> = src.rows.keys().chain(self.rows.keys()).copied().collect();
+                rows.sort_unstable();
+                rows.dedup();
+                rows
+            };
+            for row in affected_rows {
+                for c in c1..=c2 {
+                    let dc = (i64::from(c) + dcol) as u32;
+                    let wanted = src.get(Pos::new(row, c));
+                    self.set_cell_exact(Pos::new(row, dc), wanted);
+                }
+            }
+            for (&pos, style) in src.cells.iter() {
+                if (c1..=c2).contains(&pos.column) {
+                    let dc = (i64::from(pos.column) + dcol) as u32;
+                    self.set_cell_exact(Pos::new(pos.row, dc), Arc::clone(style));
+                }
+            }
+            return;
+        }
+
+        if full_rows {
+            let span = r2 - r1 + 1;
+            if src.default.same(&clean) && src.cols.is_empty() {
+                let row_items: Vec<(u32, Arc<CellStyle>)> = src
+                    .rows
+                    .range(r1..=r2)
+                    .map(|(&r, s)| ((i64::from(r) + drow) as u32, Arc::clone(s)))
+                    .collect();
+                let mut interned_rows = Vec::with_capacity(row_items.len());
+                for (dr, style) in row_items {
+                    interned_rows.push((dr, self.intern((*style).clone())));
+                }
+                let no_cols = self.cols.is_empty();
+                {
+                    let rows_map = Arc::make_mut(&mut self.rows);
+                    for (dr, style) in interned_rows {
+                        if no_cols && style.same(&self.default) {
+                            rows_map.remove(&dr);
+                        } else {
+                            rows_map.insert(dr, style);
+                        }
+                    }
+                }
+                for (&pos, style) in src.cells.range(Pos::new(r1, 1)..=Pos::new(r2, MAX_COLUMNS)) {
+                    let dr = (i64::from(pos.row) + drow) as u32;
+                    self.set_cell_exact(Pos::new(dr, pos.column), Arc::clone(style));
+                }
+                return;
+            }
+            let outside = MAX_ROWS - span;
+            if outside <= COMPLEMENT_LIMIT && outside < span {
+                self.freeze_rows((1..dr1).chain(dr2 + 1..=MAX_ROWS));
+                self.default = Arc::new((*src.default).clone());
+                let mut new_cols = BTreeMap::new();
+                for (&c, style) in src.cols.iter() {
+                    let interned = self.intern((**style).clone());
+                    if !interned.same(&self.default) {
+                        new_cols.insert(c, interned);
+                    }
+                }
+                self.cols = Arc::new(new_cols);
+                {
+                    let rows_map = Arc::make_mut(&mut self.rows);
+                    let in_dst: Vec<u32> = rows_map.range(dr1..=dr2).map(|(&r, _)| r).collect();
+                    for dr in in_dst {
+                        rows_map.remove(&dr);
+                    }
+                }
+                let src_rows: Vec<(u32, Arc<CellStyle>)> = src
+                    .rows
+                    .range(r1..=r2)
+                    .map(|(&r, s)| ((i64::from(r) + drow) as u32, Arc::clone(s)))
+                    .collect();
+                for (dr, style) in src_rows {
+                    let interned = self.intern((*style).clone());
+                    Arc::make_mut(&mut self.rows).insert(dr, interned);
+                }
+                for (&pos, style) in src.cells.range(Pos::new(r1, 1)..=Pos::new(r2, MAX_COLUMNS)) {
+                    let dr = (i64::from(pos.row) + drow) as u32;
+                    self.set_cell_exact(Pos::new(dr, pos.column), Arc::clone(style));
+                }
+                return;
+            }
+            for r in r1..=r2 {
+                let dr = (i64::from(r) + drow) as u32;
+                let has_row = src.rows.contains_key(&r);
+                let base = src.rows.get(&r).unwrap_or(&src.default);
+                let interned = self.intern((**base).clone());
+                let no_cols = self.cols.is_empty();
+                {
+                    let rows_map = Arc::make_mut(&mut self.rows);
+                    if no_cols && interned.same(&self.default) {
+                        rows_map.remove(&dr);
+                    } else {
+                        rows_map.insert(dr, interned);
+                    }
+                }
+                if !has_row {
+                    for (&c, style) in src.cols.iter() {
+                        self.set_cell_exact(Pos::new(dr, c), Arc::clone(style));
+                    }
+                }
+            }
+            for (&pos, style) in src.cells.range(Pos::new(r1, 1)..=Pos::new(r2, MAX_COLUMNS)) {
+                let dr = (i64::from(pos.row) + drow) as u32;
+                self.set_cell_exact(Pos::new(dr, pos.column), Arc::clone(style));
+            }
+            return;
+        }
+
+        // 部分矩形。
+        if src.default.same(&clean)
+            && src.rows.range(r1..=r2).next().is_none()
+            && src.cols.range(c1..=c2).next().is_none()
+        {
+            for (&pos, style) in src.cells.range(Pos::new(r1, 1)..=Pos::new(r2, MAX_COLUMNS)) {
+                if (c1..=c2).contains(&pos.column) {
+                    let target = Pos::new(
+                        (i64::from(pos.row) + drow) as u32,
+                        (i64::from(pos.column) + dcol) as u32,
+                    );
+                    self.set_cell_exact(target, Arc::clone(style));
+                }
+            }
+            return;
+        }
+
+        let rect_cells = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+        if rect_cells <= 100_000 {
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    let style = src.get(Pos::new(r, c));
+                    if !style.same(&clean) {
+                        let target =
+                            Pos::new((i64::from(r) + drow) as u32, (i64::from(c) + dcol) as u32);
+                        self.set_cell_exact(target, style);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 巨大矩形では、列既定・行既定・セルの順に持っている要素だけを移す。
+        for c in c1..=c2 {
+            let base = src.cols.get(&c).unwrap_or(&src.default);
+            if !base.same(&clean) {
+                let dc = (i64::from(c) + dcol) as u32;
+                self.apply_rect(
+                    Area { first: Pos::new(dr1, dc), last: Pos::new(dr2, dc) },
+                    &full_patch(base),
+                );
+            }
+        }
+        for (&r, row_style) in src.rows.range(r1..=r2) {
+            let dr = (i64::from(r) + drow) as u32;
+            for c in c1..=c2 {
+                let dc = (i64::from(c) + dcol) as u32;
+                self.set_cell_exact(Pos::new(dr, dc), Arc::clone(row_style));
+            }
+        }
+        for (&pos, style) in src.cells.range(Pos::new(r1, 1)..=Pos::new(r2, MAX_COLUMNS)) {
+            if (c1..=c2).contains(&pos.column) {
+                let target = Pos::new(
+                    (i64::from(pos.row) + drow) as u32,
+                    (i64::from(pos.column) + dcol) as u32,
+                );
+                self.set_cell_exact(target, Arc::clone(style));
+            }
+        }
+        let _ = (dc1, dc2);
+    }
 
     fn intern(&mut self, style: CellStyle) -> Arc<CellStyle> {
         if style.same(&self.default) {
@@ -1049,6 +1366,27 @@ impl Merges {
     }
 }
 
+fn full_patch(style: &CellStyle) -> StylePatch {
+    StylePatch {
+        font_name: Some(Arc::clone(&style.font_name)),
+        font_size: Some(style.font_size),
+        bold: Some(style.bold),
+        italic: Some(style.italic),
+        underline: Some(style.underline),
+        strikethrough: Some(style.strikethrough),
+        text_color: Some(style.text_color),
+        fill: Some(style.fill),
+        border_top: Some(style.borders.top),
+        border_bottom: Some(style.borders.bottom),
+        border_left: Some(style.borders.left),
+        border_right: Some(style.borders.right),
+        horizontal: Some(style.horizontal),
+        vertical: Some(style.vertical),
+        wrap: Some(style.wrap),
+        indent: Some(style.indent),
+    }
+}
+
 pub(crate) fn normalize_area(area: Area) -> Option<Area> {
     let first =
         Pos::new(area.first.row.min(area.last.row), area.first.column.min(area.last.column));
@@ -1056,7 +1394,7 @@ pub(crate) fn normalize_area(area: Area) -> Option<Area> {
     (first.is_valid() && last.is_valid()).then_some(Area { first, last })
 }
 
-fn overlaps(a: Area, b: Area) -> bool {
+pub(crate) fn overlaps(a: Area, b: Area) -> bool {
     a.first.row <= b.last.row
         && b.first.row <= a.last.row
         && a.first.column <= b.last.column

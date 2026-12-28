@@ -725,7 +725,7 @@ fn content_to_value(content: &Content) -> Value {
 }
 
 /// `target` から `cut` を除いた残りの範囲（最大4つの長方形）を `out` に足す。
-fn subtract_area(target: Area, cut: Area, out: &mut Vec<Area>) {
+pub(crate) fn subtract_area(target: Area, cut: Area, out: &mut Vec<Area>) {
     let disjoint = target.last.row < cut.first.row
         || target.first.row > cut.last.row
         || target.last.column < cut.first.column
