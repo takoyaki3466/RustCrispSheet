@@ -378,6 +378,30 @@ pub fn plan_paste_visible(
     internal: Option<&InternalClipboard>,
     hidden: &BTreeSet<u32>,
 ) -> Result<PasteBatch, EditError> {
+    let (writes, area) = plan_cells(book, doc_id, sheet, target, clipboard_text, internal, hidden)?;
+    // 結合の左上のほかに書くと、値が隠れて見えなくなる。
+    let merges = book.merges(sheet);
+    if !merges.intersecting(area).is_empty()
+        && writes
+            .iter()
+            .any(|(at, cell)| cell.content != Content::Empty && merged::origin(merges, *at) != *at)
+    {
+        return Err(EditError::Engine(
+            "貼り付ける先の結合の形が合いません。結合を解除してから貼り付けてください".to_owned(),
+        ));
+    }
+    Ok((writes, area))
+}
+
+fn plan_cells(
+    book: &Book,
+    doc_id: u64,
+    sheet: usize,
+    target: Area,
+    clipboard_text: &str,
+    internal: Option<&InternalClipboard>,
+    hidden: &BTreeSet<u32>,
+) -> Result<PasteBatch, EditError> {
     if let Some(clip) = internal
         && clip.tsv == clipboard_text
     {
@@ -402,7 +426,9 @@ pub fn plan_paste_visible(
                     })
                     .collect()
             });
-            return plan_merged_paste(book, sheet, target, &grid);
+            if let Some(plan) = plan_merged_paste(book, sheet, target, &grid)? {
+                return Ok(plan);
+            }
         }
         return plan_internal_paste_visible(clip, target, move_cut, hidden);
     }
@@ -415,18 +441,22 @@ pub fn plan_paste_visible(
     {
         let home = target.first;
         let grid: Vec<Vec<_>> = rows
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|mut line| {
                 line.resize(cols as usize, String::new());
                 line.into_iter().map(|text| (home, Content::Text(text).into())).collect()
             })
             .collect();
-        let (writes, area) = plan_merged_paste(book, sheet, target, &grid)?;
+        // 仮のセルはすべて同じ場所から来たことにするので、元の形は確かめずに済む。
+        let plan = plan_merged_paste(book, sheet, target, &grid)?;
         let read = |(at, cell): (Pos, Cell)| match cell.content {
             Content::Text(text) => (at, book.read_input(sheet, at, &text)),
             _ => (at, cell),
         };
-        return Ok((writes.into_iter().map(read).collect(), area));
+        if let Some((writes, area)) = plan {
+            return Ok((writes.into_iter().map(read).collect(), area));
+        }
     }
     plan_tsv_paste_visible(book, sheet, target, &rows, hidden)
 }
@@ -441,12 +471,17 @@ fn lands_on_merges(book: &Book, sheet: usize, target: Area, rows: u32, cols: u32
 }
 
 /// 結合したセルを1つと数えて貼り付ける（N6）。結合の左上にだけ書く。
+/// 行ごとに結合の形が違い、数えると列がずれるときは `None`。
 fn plan_merged_paste(
     book: &Book,
     sheet: usize,
     target: Area,
     grid: &[Vec<(Pos, Cell)>],
-) -> Result<PasteBatch, EditError> {
+) -> Result<Option<PasteBatch>, EditError> {
+    let first: Vec<u32> = grid.first().into_iter().flatten().map(|(at, _)| at.column).collect();
+    if grid.iter().any(|line| !line.iter().map(|(at, _)| at.column).eq(first.iter().copied())) {
+        return Ok(None);
+    }
     // 広い範囲を選んでいるときだけ、繰り返して埋める。ちょうど割り切れないときは1回だけ貼る。
     let whole = target.last.row == MAX_ROWS || target.last.column == MAX_COLUMNS;
     let cells = if whole { Vec::new() } else { merged::cell_grid(book.merges(sheet), target) };
@@ -456,16 +491,24 @@ fn plan_merged_paste(
         && cells.len() * cells.first().map_or(0, Vec::len) > 1
         && cells.len().is_multiple_of(rows)
         && cells.iter().all(|line| line.len().is_multiple_of(cols));
-    let writes = merged::plan_paste(book, sheet, grid, target.first, tiles.then_some(target));
+    let tiles = tiles.then_some(target);
+    let writes = merged::plan_paste(book, sheet, grid, target.first, tiles);
     if writes.len() < grid.iter().map(Vec::len).sum() {
         return Err(EditError::OutOfRange);
+    }
+    let width = if tiles.is_some() { cells.first().map_or(0, Vec::len) } else { cols };
+    let mut lines = writes.chunks(width.max(1)).map(|line| line.iter().map(|(at, _)| at.column));
+    if let Some(first) = lines.next()
+        && lines.any(|line| !line.eq(first.clone()))
+    {
+        return Ok(None);
     }
     let merges = book.merges(sheet);
     let area = writes.iter().map(|(at, _)| merged::span(merges, *at)).reduce(|a, b| Area {
         first: Pos::new(a.first.row.min(b.first.row), a.first.column.min(b.first.column)),
         last: Pos::new(a.last.row.max(b.last.row), a.last.column.max(b.last.column)),
     });
-    Ok((writes, area.unwrap_or(target)))
+    Ok(Some((writes, area.unwrap_or(target))))
 }
 
 /// `start_row` から始めて隠れた行を飛ばし、`count` 本の可視行番号を集める。
@@ -760,5 +803,33 @@ mod tests {
         // ほかのアプリの文字。
         let (writes, _) = plan_paste(&book, 1, 0, area("D1:D3"), "x\r\n5", None).unwrap();
         assert_eq!(shown(&writes), ["D1=Text(\"x\")", "D4=Number(5.0)"]);
+    }
+
+    #[test]
+    fn uneven_merges_keep_their_columns() {
+        let area = |text: &str| Area::parse(text).unwrap();
+        let mut book = Book::new();
+        for (at, text) in [("A1", "1"), ("B1", "2"), ("B2", "3")] {
+            book.type_text(0, area(at).first, text).unwrap();
+        }
+        book.merge_cells(0, area("A1:A2")).unwrap();
+        book.merge_cells(0, area("H1:H2")).unwrap();
+        let clip = copy_area(&book, 1, 0, area("A1:B2"), false);
+        let paste = |book: &Book, target: &str| {
+            plan_paste(book, 1, 0, area(target), &clip.tsv, Some(&clip)).map(|(writes, _)| {
+                let filled = writes.iter().filter(|(_, cell)| cell.content != Content::Empty);
+                filled.map(|(at, cell)| format!("{at}={:?}", cell.content)).collect::<Vec<_>>()
+            })
+        };
+        for (target, [a, b, c]) in [("D1", ["D1", "E1", "E2"]), ("H1:H2", ["H1", "I1", "I2"])] {
+            let wanted = [
+                format!("{a}=Number(1.0)"),
+                format!("{b}=Number(2.0)"),
+                format!("{c}=Number(3.0)"),
+            ];
+            assert_eq!(paste(&book, target).unwrap(), wanted);
+        }
+        // 値が結合に隠れるときは、断る。
+        assert!(plan_paste(&book, 1, 0, area("H1"), "1\t2\r\n3\t4", None).is_err());
     }
 }

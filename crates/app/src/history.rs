@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use table_editor_core::{Cell, Content};
-use table_editor_io::csv::CsvChoice;
+use table_editor_io::csv::{CsvChoice, CsvStyle};
 use table_editor_io::diff::{self, Difference};
 use table_editor_io::journal::{self, Entry, Journal, Record};
 use table_editor_io::side::Side;
@@ -44,6 +44,16 @@ impl Keeping {
     pub fn side(&self, file: &Path) -> Option<Side> {
         if self.declines(file) { None } else { Side::find(file) }
     }
+}
+
+/// 履歴と版の処理のスタックの大きさ。いくつものブックを開いて比べるので、
+/// 画面の裏のスレッドの大きさでは足りないことがある。
+const STACK: usize = 32 << 20;
+
+/// `run` を、広いスタックのスレッドで動かして待つ。裏のスレッドから呼ぶ。
+pub fn with_room<T: Send + 'static>(run: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let thread = std::thread::Builder::new().stack_size(STACK).spawn(run)?;
+    thread.join().unwrap_or_else(|_| Err(Error::Damaged("処理の途中で失敗しました".to_owned())))
 }
 
 /// 保存の結果。
@@ -97,7 +107,7 @@ pub fn save(
             structures = file.book.structures();
             entries = file.book.changes().into_iter().map(Entry::from).collect();
         } else if path.exists() {
-            match Document::open(path, CsvChoice::default(), watch) {
+            match open_like(path, file.csv_style(), watch) {
                 Ok(old) => {
                     entries = diff::compare(&old.book, &file.book, MAX_DIFFERENCES)
                         .into_iter()
@@ -205,7 +215,7 @@ pub fn note_outside(path: &Path, keeping: &Keeping, watch: &Watch) -> Result<boo
     }
     // 版へ戻す前に残した、保存していない内容とは比べない。
     let base = known.iter().find(|version| journal.knows(version.mark)).unwrap_or(&known[0]);
-    let old = open_version(&side, base, path, watch)?;
+    let old = open_version(&side, base, path, None, watch)?;
     let new = Document::open(path, CsvChoice::default(), watch)?;
     let entries =
         diff::compare(&old.book, &new.book, MAX_DIFFERENCES).into_iter().map(Entry::from).collect();
@@ -231,11 +241,31 @@ pub fn open_version(
     side: &Side,
     version: &Version,
     path: &Path,
+    like: Option<&CsvStyle>,
     watch: &Watch,
 ) -> Result<Document> {
     let scratch = Scratch::new(path)?;
     versions::copy_to(side, version, &scratch.file)?;
-    Document::open(&scratch.file, CsvChoice::default(), watch)
+    open_like(&scratch.file, like, watch)
+}
+
+/// CSV の読み方がはっきりしないときは、今のブックの読み方 `like` に合わせて開く。
+/// UTF-8 とわかったものと、別の区切りで書いてあるものは、判定した読み方のままにする。
+fn open_like(path: &Path, like: Option<&CsvStyle>, watch: &Watch) -> Result<Document> {
+    let found = Document::open(path, CsvChoice::default(), watch)?;
+    let (Some(like), Some(style)) = (like, found.csv_style()) else { return Ok(found) };
+    let charset =
+        if style.charset.name().starts_with("UTF") { style.charset } else { like.charset };
+    if charset == style.charset && like.separator == style.separator {
+        return Ok(found);
+    }
+    let choice = CsvChoice { charset: Some(charset), separator: Some(like.separator) };
+    let other = Document::open(path, choice, watch)?;
+    if other.book.size(0).1 >= found.book.size(0).1 {
+        return Ok(other);
+    }
+    let choice = CsvChoice { charset: Some(charset), separator: Some(style.separator) };
+    Document::open(path, choice, watch)
 }
 
 /// 版と、今の表の違い。
@@ -246,7 +276,7 @@ pub fn compare_version(
     path: &Path,
     watch: &Watch,
 ) -> Result<Vec<Difference>> {
-    let old = open_version(side, version, path, watch)?;
+    let old = open_version(side, version, path, file.csv_style(), watch)?;
     Ok(diff::compare(&old.book, &file.book, MAX_DIFFERENCES))
 }
 
@@ -256,9 +286,11 @@ pub fn compare_versions(
     old: &Version,
     new: &Version,
     path: &Path,
+    like: Option<&CsvStyle>,
     watch: &Watch,
 ) -> Result<Vec<Difference>> {
-    let (old, new) = (open_version(side, old, path, watch)?, open_version(side, new, path, watch)?);
+    let (old, new) =
+        (open_version(side, old, path, like, watch)?, open_version(side, new, path, like, watch)?);
     Ok(diff::compare(&old.book, &new.book, MAX_DIFFERENCES))
 }
 
@@ -275,11 +307,19 @@ pub fn go_back(
     let path = file.path().ok_or(Error::Unsupported("保存していないブックには、版がありません"))?;
     keep_existing(side, path)?;
     if file.is_changed() {
+        // CSV の版には値しか残らない。残せないものがあれば、消える前に断る。
+        let lost = file.losses(path)?;
+        if !lost.is_empty() {
+            return Err(Error::Unwritable(format!(
+                "今の内容のうち、{}は版に残せません。別の名前で .xlsx に保存してから、戻してください",
+                lost.join("、")
+            )));
+        }
         let scratch = Scratch::new(path)?;
         file.write_copy(&scratch.file, sheet, watch)?;
         versions::keep(side, &scratch.file, user, Some(BEFORE_RETURN))?;
     }
-    Ok(open_version(side, version, path, watch)?.standing_in(file))
+    Ok(open_version(side, version, path, file.csv_style(), watch)?.standing_in(file))
 }
 
 /// 使い終わったら消える、一時フォルダの中の1つのファイル。
@@ -336,6 +376,12 @@ mod tests {
 
     fn keeping() -> Keeping {
         Keeping { user: "山田".to_owned(), writer: "山田@PC".to_owned(), declined: Vec::new() }
+    }
+
+    #[test]
+    fn a_failure_inside_the_thread_is_reported() {
+        assert_eq!(with_room(|| Ok(1)).unwrap(), 1);
+        assert!(with_room(|| -> Result<()> { panic!("試験") }).is_err());
     }
 
     fn put(file: &mut Document, at: (u32, u32), text: &str) {
@@ -464,7 +510,7 @@ mod tests {
         let found = compare_version(&file, &side, &first, &path, &watch).unwrap();
         assert_eq!(found.len(), 1);
         let second = versions::list(&side).unwrap().remove(0);
-        let found = compare_versions(&side, &first, &second, &path, &watch).unwrap();
+        let found = compare_versions(&side, &first, &second, &path, None, &watch).unwrap();
         assert_eq!(found[0].after.content, Content::Number(2.));
         let mut old = go_back(&file, 0, &side, &first, "山田", &watch).unwrap();
         assert_eq!(old.book.value(0, Pos::new(1, 1)), Value::Number(1.));
@@ -473,7 +519,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"2\r\n");
         let all = versions::list(&side).unwrap();
         assert_eq!((all.len(), all[0].name.as_deref()), (3, Some(BEFORE_RETURN)));
-        let kept = open_version(&side, &all[0], &path, &watch).unwrap();
+        let kept = open_version(&side, &all[0], &path, None, &watch).unwrap();
         assert_eq!(kept.book.value(0, Pos::new(1, 1)), Value::Number(3.));
 
         // 戻した後の保存も、前のファイルとの違いとして残る。
@@ -512,5 +558,43 @@ mod tests {
         let journal = Journal::read(&side).unwrap();
         assert!(journal.records.len() > 1);
         assert_eq!(journal.records.iter().map(|r| r.entries.len()).sum::<usize>(), 20_000);
+    }
+
+    #[test]
+    fn going_back_never_drops_what_a_csv_cannot_hold() {
+        let folder = Folder::new("losses");
+        let path = folder.0.join("a.csv");
+        std::fs::write(&path, "1\r\n").unwrap();
+        let (who, watch) = (keeping(), Watch::default());
+        let mut file = open(&path);
+        put(&mut file, (1, 1), "2");
+        save_with(&mut file, &path, Some(true), &who);
+        let side = Side::find(&path).unwrap();
+        let all = versions::list(&side).unwrap();
+        let named = versions::rename(&side, &all[0], Some("提出版")).unwrap();
+        put(&mut file, (1, 2), "=A1*2");
+        assert!(go_back(&file, 0, &side, &all[1], "山田", &watch).is_err());
+        assert!(file.book.formula(0, Pos::new(1, 2)).is_some());
+        // 中身が同じでも、付けた名前は残る。
+        versions::keep(&side, &path, "山田", Some(BEFORE_RETURN)).unwrap();
+        let all = versions::list(&side).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.contains(&named));
+    }
+
+    #[test]
+    fn versions_are_read_like_the_open_file() {
+        let folder = Folder::new("like");
+        let path = folder.0.join("a.csv");
+        std::fs::write(&path, "a;b\r\n1;2\r\n").unwrap();
+        let watch = Watch::default();
+        let choice = CsvChoice { separator: Some(';'), ..CsvChoice::default() };
+        let file = Document::open(&path, choice, &watch).unwrap();
+        let old = open_like(&path, file.csv_style(), &watch).unwrap();
+        assert_eq!(old.book.value(0, Pos::new(2, 2)), Value::Number(2.));
+        // 前はコンマで書いていた版。
+        std::fs::write(&path, "a,b\r\n1,3\r\n").unwrap();
+        let old = open_like(&path, file.csv_style(), &watch).unwrap();
+        assert_eq!(old.book.value(0, Pos::new(2, 2)), Value::Number(3.));
     }
 }

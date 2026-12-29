@@ -510,12 +510,13 @@ impl Root {
 
         let save_path = path.clone();
         let keeping = self.keeping();
-        let task = cx.background_executor().spawn(async move {
+        let run = move || {
             let mut file = shared
                 .lock()
                 .map_err(|_| Error::Damaged("ブックの状態が壊れています".to_owned()))?;
             history::save(&mut file, &save_path, sheet, &consent, &keeping, &watch)
-        });
+        };
+        let task = cx.background_executor().spawn(async move { history::with_room(run) });
         self.poll_progress(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;

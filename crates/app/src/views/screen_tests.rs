@@ -111,7 +111,11 @@ impl Screen {
             self.cx.background_executor().timer(Duration::from_millis(20)).await;
             self.draw();
         }
-        panic!("終わらない: {what}");
+        let state = self.with(|root, _| {
+            let view = &root.history;
+            format!("{:?} {:?} {:?}", root.workspace.notice, view.counts(), view.found())
+        });
+        panic!("終わらない: {what} {state}");
     }
 
     fn section(&mut self) -> (Option<Section>, Option<SidePanel>) {

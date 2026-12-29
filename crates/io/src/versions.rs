@@ -86,6 +86,8 @@ fn keep_at(
     if let Some(latest) = existing.first()
         && latest.mark == mark
         && latest.size == size
+        // 利用者が付けた名前は、ほかの名前で上書きしない。
+        && (clean_name.is_none() || latest.name.is_none() || latest.name == clean_name)
     {
         return match clean_name.as_deref() {
             Some(new_name) => rename(side, latest, Some(new_name)),

@@ -178,7 +178,7 @@ struct Columns {
 impl Columns {
     /// 元の列の、今の番号。
     fn now(&self, old: u32) -> Option<u32> {
-        self.layout.pos(self.sheet, Pos::new(1, old)).map(|at| at.column)
+        self.layout.span(self.sheet, Axis::Columns, [old, old]).map(|[now, _]| now)
     }
 }
 
@@ -833,6 +833,9 @@ mod tests {
         assert_eq!(file.saved(), text);
         file.loaded.book.delete(0, Axis::Columns, 1, 1).unwrap();
         assert_eq!(file.saved(), "b,\"c\"\n,\n\"2\",3\r\n");
+        // 1行目を消していても、列の対応は変わらない。
+        file.loaded.book.delete(0, Axis::Rows, 1, 1).unwrap();
+        assert_eq!(file.saved(), ",\n\"2\",3\r\n");
     }
 
     #[test]

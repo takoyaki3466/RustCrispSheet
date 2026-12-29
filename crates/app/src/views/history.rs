@@ -198,9 +198,9 @@ impl Root {
     pub(crate) fn look_for_outside_changes(&self, cx: &mut Context<Self>) {
         let Some(path) = self.workspace.doc().path.clone() else { return };
         let keeping = self.keeping();
-        let task = cx
-            .background_executor()
-            .spawn(async move { history::note_outside(&path, &keeping, &Watch::default()) });
+        let task = cx.background_executor().spawn(async move {
+            history::with_room(move || history::note_outside(&path, &keeping, &Watch::default()))
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |root, cx| match result {
@@ -462,7 +462,7 @@ impl Root {
         self.file_job = Some(job);
         self.workspace.clear_notice();
         cx.notify();
-        let task = cx.background_executor().spawn(async move {
+        let run = move || {
             let file = shared
                 .lock()
                 .map_err(|_| Error::Damaged("ブックの状態が壊れています".to_owned()))?;
@@ -473,8 +473,14 @@ impl Root {
                     (revision, Some(old), Vec::new())
                 }
                 (VersionUse::WithPrevious, Some(previous)) => {
-                    let found =
-                        history::compare_versions(&side, &previous, &version, &path, &watch)?;
+                    let found = history::compare_versions(
+                        &side,
+                        &previous,
+                        &version,
+                        &path,
+                        file.csv_style(),
+                        &watch,
+                    )?;
                     (revision, None, found)
                 }
                 _ => {
@@ -482,7 +488,8 @@ impl Root {
                     (revision, None, found)
                 }
             })
-        });
+        };
+        let task = cx.background_executor().spawn(async move { history::with_room(run) });
         self.poll_progress(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -498,7 +505,13 @@ impl Root {
                     }
                     // 読んでいる間に編集されたものは、置き換えない。
                     Ok((revision, Some(_), _))
-                        if root.workspace.is_editing() || now != Some(revision) =>
+                        if root.workspace.is_editing()
+                            || now != Some(revision)
+                            || root
+                                .workspace
+                                .pending_commits
+                                .iter()
+                                .any(|p| p.doc_id == doc_id) =>
                     {
                         root.workspace.set_error("戻す間に変更されたので、戻しませんでした");
                     }
