@@ -217,40 +217,6 @@ pub fn rounded_to_fit(number: f64, fits: impl Fn(&str) -> bool) -> Option<String
         .find(|text| fits(text))
 }
 
-/// 文字の折り返し（`wrap == true`）用に行分割する。
-/// 改行コードで分けたうえで、`measure` が `max_width` を超える位置で折る。
-pub fn wrap_text_lines(
-    text: &str,
-    max_width: f32,
-    mut measure: impl FnMut(&str) -> f32,
-) -> Vec<String> {
-    let limit = max_width.max(12.0);
-    let mut lines = Vec::new();
-    for raw_line in text.split('\n') {
-        let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if raw_line.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
-        for ch in raw_line.chars() {
-            let mut candidate = current.clone();
-            candidate.push(ch);
-            if !current.is_empty() && measure(&candidate) > limit {
-                lines.push(std::mem::take(&mut current));
-                current.push(ch);
-            } else {
-                current = candidate;
-            }
-        }
-        lines.push(current);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
-}
-
 /// 同じ行で「選択範囲内で中央（`Horizontal::CenterAcross`）」が連続する列の範囲 `(first_col, last_col)` を返す。
 /// `pos` が先頭の非空セルで、右隣以降に `CenterAcross` かつ空のセルが続く場合に `Some` を返す。
 pub fn center_across_span(
@@ -551,12 +517,5 @@ mod tests {
             step_arrow_target(Pos::new(6, 2), MoveDir::Up, &merges, &hidden),
             Pos::new(2, 2)
         );
-    }
-
-    #[test]
-    fn wrap_text_lines_breaks_on_newlines_and_width() {
-        let lines =
-            wrap_text_lines("あいうえお\nかき", 20.0, |s| (s.chars().count() as f32) * 10.0);
-        assert_eq!(lines, vec!["あい", "うえ", "お", "かき"]);
     }
 }

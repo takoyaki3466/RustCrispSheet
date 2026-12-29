@@ -16,6 +16,7 @@ pub enum CommandId {
     AlignRight,
     CenterAcross,
     ToggleWrap,
+    OpenWriting,
     IndentIncrease,
     IndentDecrease,
     BorderGrid,
@@ -203,6 +204,13 @@ pub const ALL_COMMANDS: &[CommandEntry] = &[
         category: "配置",
         shortcut: None,
         aliases: &["おりかえし", "wrap"],
+    },
+    CommandEntry {
+        id: CommandId::OpenWriting,
+        name: "広い文章欄で書く",
+        category: "編集",
+        shortcut: Some("Ctrl+E"),
+        aliases: &["ぶんしょう", "ながいぶん", "めも", "text", "note"],
     },
     CommandEntry {
         id: CommandId::IndentIncrease,

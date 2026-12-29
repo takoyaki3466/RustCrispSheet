@@ -10,7 +10,7 @@ use formualizer::workbook::traits::CellData;
 use formualizer::{ASTNode, ExcelError, ReferenceType, Workbook, WorkbookConfig};
 
 use crate::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
-use crate::extras::BookExtras;
+use crate::extras::{BookExtras, Unfit};
 use crate::history::{Edit, Formula, History, SavedSheet, Step};
 use crate::input::{ColumnKind, Input, interpret};
 use crate::layout::{Layout, Structure};
@@ -115,6 +115,10 @@ pub struct Book {
     /// 読み込んだ後に構造を変えた操作。元に戻せば、ここからも消える。
     journal: Vec<Structure>,
     pub(crate) names: Vec<Name>,
+    pub(crate) needs_fit: bool,
+    /// 読み込んでから、まだ一度も行の高さを合わせていない。
+    pub(crate) unmeasured: bool,
+    pub(crate) unfit: Unfit,
 }
 
 /// 使っているセル。
@@ -135,7 +139,10 @@ impl Default for Book {
 impl Book {
     /// 空のシートを1枚持つブック。
     pub fn new() -> Self {
-        Self::with_sheets(["Sheet1".to_owned()]).expect("空のブックには、必ずシートを足せる")
+        let mut book =
+            Self::with_sheets(["Sheet1".to_owned()]).expect("空のブックには、必ずシートを足せる");
+        book.clear_unfit();
+        book
     }
 
     pub(crate) fn with_sheets(names: impl IntoIterator<Item = String>) -> Result<Self> {
@@ -161,6 +168,9 @@ impl Book {
             first_names,
             journal: Vec::new(),
             names: Vec::new(),
+            needs_fit: true,
+            unmeasured: true,
+            unfit: Unfit::new(),
         })
     }
 
@@ -253,6 +263,27 @@ impl Book {
     /// 使っているセルを、上の行から順に渡す。`visit` が `false` を返したら、やめる。
     pub fn visit_rows(&self, sheet: usize, mut visit: impl FnMut(u32, &[Used]) -> bool) {
         self.scan(sheet, 1..MAX_ROWS + 1, 1..MAX_COLUMNS + 1, &mut visit);
+    }
+
+    /// `rows` の行だけを、上から順に渡す。`visit` が `false` を返したら、やめる。
+    pub fn visit_rows_in(
+        &self,
+        sheet: usize,
+        rows: Range<u32>,
+        mut visit: impl FnMut(u32, &[Used]) -> bool,
+    ) {
+        self.scan(sheet, rows, 1..MAX_COLUMNS + 1, &mut visit);
+    }
+
+    /// 1行分の使っているセルを渡す。
+    pub(crate) fn visit_row(&self, sheet: usize, row: u32, mut visit: impl FnMut(&[Used])) {
+        if !(1..=MAX_ROWS).contains(&row) {
+            return;
+        }
+        self.scan(sheet, row..row + 1, 1..MAX_COLUMNS + 1, &mut |_, used| {
+            visit(used);
+            false
+        });
     }
 
     /// 広い表に少しだけ値があるときも速いように、中身のある区画だけを調べる。
@@ -460,7 +491,11 @@ impl Book {
         if changes.is_empty() {
             return Ok(());
         }
-        self.perform(label, Edit::Cells { sheet, changes })
+        if let Some(extra) = self.auto_wrap_edit(sheet, &changes) {
+            self.perform_many(label, vec![Edit::Cells { sheet, changes }, Edit::Extras(extra)])
+        } else {
+            self.perform(label, Edit::Cells { sheet, changes })
+        }
     }
 
     pub fn insert(&mut self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
@@ -623,6 +658,7 @@ impl Book {
         }
         let label = step.label;
         self.history.put_undone(step);
+        self.clear_unfit();
         self.recalculate()?;
         Ok(Some(label))
     }
@@ -637,6 +673,7 @@ impl Book {
         self.journal.extend(step.edits.iter().filter_map(Edit::structure));
         let label = step.label;
         self.history.put_done(step);
+        self.clear_unfit();
         self.recalculate()?;
         Ok(Some(label))
     }
@@ -702,6 +739,7 @@ impl Book {
             self.apply_extras(&extra);
             edits.push(Edit::Extras(extra));
         }
+        self.mark_unfit(&edits);
         self.history.push(Step::new(label, edits));
         self.recalculate()
     }

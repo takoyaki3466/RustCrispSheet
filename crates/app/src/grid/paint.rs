@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, ElementInputHandler, Entity, FocusHandle, Font,
-    FontStyle, FontWeight, Pixels, Rgba, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle,
-    Window, fill, outline, point, px, size,
+    FontWeight, Pixels, Rgba, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill,
+    outline, point, px, size,
 };
 use table_editor_core::address::{Pos, column_name};
 use table_editor_core::condition::Bar;
@@ -21,8 +21,9 @@ use crate::grid::geometry::{
 };
 use crate::grid::style_ui::{
     center_across_span, font_size_px, overflow_hashes, readable_text_on, resolve_cell_text_color,
-    resolve_font_family, rounded_to_fit, text_spill_last_col, wrap_text_lines,
+    rounded_to_fit, text_spill_last_col,
 };
+use crate::grid::wrap::{cell_font, line_height, text_width, wrap_with_font};
 use crate::input::TextInput;
 use crate::theme::{Theme, alpha};
 use crate::widgets::glyph;
@@ -748,14 +749,8 @@ fn paint_cell_text(
     cx: &mut App,
 ) {
     let font_px = font_size_px(style.font_size);
-    let line_h = (font_px * 1.32).max(16.);
-    let family = resolve_font_family(&style.font_name);
-    let font = Font {
-        family: family.to_owned().into(),
-        weight: if style.bold { FontWeight::BOLD } else { FontWeight::NORMAL },
-        style: if style.italic { FontStyle::Italic } else { FontStyle::Normal },
-        ..Default::default()
-    };
+    let line_h = line_height(font_px);
+    let font = cell_font(style);
     let ink_core =
         resolve_cell_text_color(style, kind, rgba_to_core(theme.text), rgba_to_core(theme.danger));
     let ink_core = if style.fill.is_none() && style.text_color.is_some() {
@@ -775,7 +770,7 @@ fn paint_cell_text(
 
     let pad = 6.0f32;
     let indent_px = f32::from(style.indent) * 8.0;
-    let avail_w = (w - pad * 2. - indent_px).max(4.);
+    let avail_w = text_width(w, style);
     let cell_bounds = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
 
     let make_run = |len: usize| TextRun {
@@ -797,14 +792,7 @@ fn paint_cell_text(
     };
 
     if style.wrap {
-        let lines = wrap_text_lines(raw, avail_w, |piece| {
-            let r = make_run(piece.len());
-            window
-                .text_system()
-                .shape_line(piece.to_owned().into(), px(font_px), &[r], None)
-                .width
-                .as_f32()
-        });
+        let lines = wrap_with_font(raw, avail_w, &font, font_px, window);
         let total_text_h = (lines.len() as f32) * line_h;
         let start_y = match style.vertical {
             Vertical::Top => y + 2.,
@@ -812,7 +800,8 @@ fn paint_cell_text(
             Vertical::Bottom => y + (h - total_text_h - 2.).max(1.),
         };
         window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {
-            for (idx, piece) in lines.into_iter().enumerate() {
+            for (idx, line) in lines.into_iter().enumerate() {
+                let piece = raw[line].trim_end().to_owned();
                 if piece.is_empty() {
                     continue;
                 }

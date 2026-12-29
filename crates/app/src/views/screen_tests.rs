@@ -12,6 +12,8 @@ use gpui::{
 use table_editor_core::address::Pos;
 use table_editor_core::sort;
 
+use crate::grid::state::EditOrigin;
+
 use super::{EDGE, HEADER, PANEL, RAIL, Root};
 use crate::grid::commands::CommandId;
 use crate::grid::document::cell_edit_text;
@@ -153,6 +155,10 @@ fn keys_and_panels_work_on_the_screen() {
         sheets_can_be_changed_below_the_table(s);
         panels_follow_the_sheet(s);
         closing_a_panel_keeps_typed_text(s);
+        lines_in_a_cell(s);
+        wide_field(s);
+        long_text_scrolls(s);
+        heights_are_kept(s);
     });
 }
 
@@ -380,4 +386,157 @@ fn panels_follow_the_sheet(s: &mut Screen) {
     s.draw();
     // 並べ替えの範囲は前のシートのものなので、残さない。
     assert_eq!(s.section(), (Some(Section::Table), None));
+}
+
+fn in_formula_bar(root: &Root) -> bool {
+    root.workspace.editing.as_ref().is_some_and(|edit| edit.origin == EditOrigin::FormulaBar)
+}
+
+fn cell_text(s: &mut Screen) -> String {
+    s.with(|root, cx| root.cell_input.read(cx).text().to_owned())
+}
+
+fn row_height(s: &mut Screen, row: u32) -> f32 {
+    s.with(|root, _| root.workspace.doc().sheet_view().sizes.row_height(row))
+}
+
+/// N4・N8：セルの中で改行し、上下で行の間を動く。行の高さは中身に合う。
+fn lines_in_a_cell(s: &mut Screen) {
+    s.command(CommandId::AddSheet);
+    s.keys("a b alt-enter c d");
+    assert_eq!(cell_text(s), "ab\ncd");
+    s.keys("up x down y");
+    assert_eq!(cell_text(s), "abx\ncdy");
+    assert_eq!(s.cell(), Pos::new(1, 1));
+    s.keys("home z enter");
+    assert_eq!((s.text(1, 1).as_str(), s.cell()), ("abx\nzcdy", Pos::new(2, 1)));
+    s.draw();
+    let tall = row_height(s, 1);
+    assert!(tall > row_height(s, 2) + 10., "{tall}");
+    let wrapped = |s: &mut Screen| {
+        s.with(|root, _| {
+            let doc = root.workspace.doc();
+            doc.read_book(|b| b.style(doc.active_sheet).get(Pos::new(1, 1)).wrap).unwrap()
+        })
+    };
+    assert!(wrapped(s));
+    // 文字・折り返し・高さは、1回で戻る。
+    s.keys("ctrl-z");
+    assert_eq!(s.text(1, 1), "");
+    assert!(!wrapped(s));
+    assert_eq!(row_height(s, 1), row_height(s, 2));
+    s.keys("ctrl-y");
+    assert_eq!((s.text(1, 1).as_str(), row_height(s, 1)), ("abx\nzcdy", tall));
+    // 列を狭めると折り返しが増え、行が高くなる。
+    s.with(|root, cx| {
+        root.workspace.doc_mut().sheet_view_mut().sizes.set_col_width(1, 24.);
+        root.workspace.commit_sizes(table_editor_core::Axis::Columns).unwrap();
+        cx.notify();
+    });
+    s.draw();
+    assert!(row_height(s, 1) > tall);
+    // 手で決めた高さは変えない。
+    s.with(|root, cx| {
+        root.workspace.doc_mut().sheet_view_mut().sizes.set_row_height(1, 30.);
+        root.workspace.commit_sizes(table_editor_core::Axis::Rows).unwrap();
+        cx.notify();
+    });
+    s.draw();
+    s.keys("up f2 alt-enter e enter");
+    assert_eq!(s.text(1, 1), "abx\nzcdy\ne");
+    assert_eq!(row_height(s, 1), 30.);
+}
+
+/// N4：広い文章欄。Enter は改行、Ctrl+Enter で確定、Esc で取り消し。
+fn wide_field(s: &mut Screen) {
+    s.keys("ctrl-home down down ctrl-e");
+    assert!(s.with(|root, _| root.workspace.writing));
+    let at = s.cell();
+    s.keys("a enter b tab enter");
+    assert_eq!((cell_text(s).as_str(), s.cell()), ("a\nb\n", at));
+    // 欄の中を押しても、確定しない。
+    let (width, height) = s.size();
+    s.click(width / 2., height / 2.);
+    assert!(s.with(|root, _| root.workspace.writing && root.workspace.is_editing()));
+    s.keys("ctrl-end c ctrl-enter");
+    assert!(!s.with(|root, _| root.workspace.writing));
+    assert_eq!((s.text(at.row, at.column).as_str(), s.cell()), ("a\nb\nc", at));
+    s.keys("ctrl-e d escape");
+    assert!(!s.with(|root, _| root.workspace.writing || root.workspace.is_editing()));
+    assert_eq!(s.text(at.row, at.column), "a\nb\nc");
+    // 数式バーの入力でも改行できる。
+    s.keys("down");
+    let at = s.cell();
+    s.click(width * 0.75, HEADER + 19.);
+    assert!(s.with(|root, _| in_formula_bar(root)));
+    s.keys("1 alt-enter 2 enter");
+    assert_eq!(s.text(at.row, at.column), "1\n2");
+}
+
+/// 改行のない長い文でも、カーソルのある行まで動く。
+fn long_text_scrolls(s: &mut Screen) {
+    s.keys("down ctrl-e");
+    let input = s.with(|root, _| root.cell_input.clone());
+    s.window
+        .update(&mut s.cx, |_, window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_text(&"長い文章です。".repeat(900), window, cx);
+            });
+        })
+        .unwrap();
+    s.draw();
+    s.keys("a");
+    s.draw();
+    let shown = |s: &mut Screen| {
+        s.with(|root, _| {
+            let (at, size) = (root.writing_scroll.offset().y, root.writing_scroll.bounds().size);
+            (-at.as_f32(), size.height.as_f32())
+        })
+    };
+    let (top, height) = shown(s);
+    let lines = s.with(|root, cx| root.cell_input.read(cx).line_count()) as f32;
+    assert!(lines * 24. > height * 1.5, "{lines} {height}");
+    assert!((top + height - lines * 24.).abs() < 25., "{top} {height} {lines}");
+    s.keys("ctrl-home");
+    s.draw();
+    assert_eq!(shown(s).0, 0.);
+    s.keys("escape");
+}
+
+/// 結合したセルのある行は縮めない。数式バーの上下は確定する。名前の変更中でも文章欄を開ける。
+fn heights_are_kept(s: &mut Screen) {
+    s.command(CommandId::AddSheet);
+    s.with(|root, _| {
+        let doc = root.workspace.doc_mut();
+        let sheet = doc.active_sheet;
+        doc.write_book(|book| {
+            let wrap =
+                table_editor_core::style::StylePatch { wrap: Some(true), ..Default::default() };
+            let area = |text| table_editor_core::Area::parse(text).unwrap();
+            book.apply_style(sheet, area("A1:C1"), &wrap).unwrap();
+            book.merge_cells(sheet, area("A1:B1")).unwrap();
+            let mut sizes = book.sizes(sheet).clone();
+            sizes.load_row(1, 90., false);
+            book.set_sizes(sheet, "高さ", sizes).unwrap();
+        });
+    });
+    s.draw();
+    s.keys("ctrl-home a enter");
+    s.draw();
+    assert_eq!(row_height(s, 1), 90.);
+    let (width, _) = s.size();
+    s.keys("down");
+    let at = s.cell();
+    s.click(width * 0.75, HEADER + 19.);
+    assert!(s.with(|root, _| in_formula_bar(root)));
+    s.keys("1 alt-enter 2 down");
+    assert_eq!(s.text(at.row, at.column), "1\n2");
+    assert_eq!(s.cell(), Pos::new(at.row + 1, at.column));
+    s.with(|root, cx| {
+        root.renaming_sheet = Some(root.workspace.doc().active_sheet);
+        cx.notify();
+    });
+    s.keys("ctrl-e");
+    assert!(s.with(|root, _| root.workspace.writing && root.renaming_sheet.is_none()));
+    s.keys("escape");
 }

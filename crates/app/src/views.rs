@@ -13,6 +13,7 @@ mod rules;
 mod screen_tests;
 mod status;
 mod tabs;
+mod writing;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -149,6 +150,9 @@ pub struct Root {
     /// 操作のメニューを出しているシートと、その場所。
     pub(crate) sheet_menu: Option<(usize, Point<Pixels>)>,
     pub(crate) tab_scroll: ScrollHandle,
+    writing_scroll: ScrollHandle,
+    /// 広い文章欄で、最後に見せた行。
+    writing_line: Option<usize>,
     /// 見出しの一覧を合わせたブックとシート。
     pub(crate) shown_sheet: (u64, usize),
     /// 最後に読めたシートの名前。
@@ -172,7 +176,7 @@ impl Root {
         let settings = Settings::load();
         let theme = Theme::current(&settings, window.appearance());
         let grid_focus = cx.focus_handle();
-        let cell_input = cx.new(|cx| TextInput::new("", cx));
+        let cell_input = cx.new(|cx| TextInput::new("", cx).multiline());
         let formula_input = cx.new(|cx| TextInput::new("数式または値を入力", cx));
         let rename_input = cx.new(|cx| TextInput::new("シート名", cx));
         let palette_input = cx.new(|cx| TextInput::new("操作を名前やひらがなで探す…", cx));
@@ -255,6 +259,8 @@ impl Root {
             suggest_scroll: ScrollHandle::new(),
             sheet_menu: None,
             tab_scroll: ScrollHandle::new(),
+            writing_scroll: ScrollHandle::new(),
+            writing_line: None,
             shown_sheet: (0, 0),
             known_sheets: RefCell::default(),
             remember_task: None,
@@ -442,7 +448,7 @@ impl Root {
     /// 打ちかけの関数名の候補を出す。
     fn suggest_functions(&mut self, input: &Entity<TextInput>, cx: &App) {
         let input = input.read(cx);
-        if input.is_composing() {
+        if input.is_composing() || self.workspace.writing {
             self.workspace.suggest = None;
         } else {
             self.workspace.update_functions(input.text(), input.cursor_offset());
@@ -478,6 +484,13 @@ impl Root {
         let m = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         let plain = !m.control && !m.alt && !m.platform && !m.shift;
+        if !in_grid
+            && self.workspace.is_editing()
+            && self.on_writing_key(key, m, in_cell, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if plain && self.workspace.suggest.is_some() {
             let list = !self.workspace.is_editing();
             let taken = match key {
@@ -502,6 +515,15 @@ impl Root {
             }
         }
         if in_grid || !self.workspace.is_editing() {
+            return;
+        }
+        // 行が分かれていれば、上下は行の間を動く。どれも入力欄が受け取る。
+        let input = self.cell_input.read(cx);
+        let lines = in_cell && (input.line_count() > 1 || input.text().contains('\n'));
+        if lines && !m.control && matches!(key, "up" | "down") {
+            return;
+        }
+        if in_cell && m.control && matches!(key, "home" | "end") {
             return;
         }
         let dir = match key {
@@ -904,6 +926,8 @@ impl Render for Root {
                 crate::system::set_input_mode(on);
             }
         }
+        self.workspace.writing &= self.workspace.is_editing();
+        grid::fit::fit_rows(self.workspace.doc_mut(), window);
         self.settle_panel(cx);
         self.follow_sheet();
         self.sync_fields(window, cx);
@@ -1093,7 +1117,8 @@ impl Render for Root {
             cx.notify();
         }))
         .child(grid_canvas)
-        .children(self.cell_overlay(cx));
+        .children(self.cell_overlay(cx))
+        .children(self.writing_panel(window, cx));
 
         // 操作盤を開いている間は、表をその右へ寄せる。
         let left = EDGE * 2. + RAIL + self.settings.section.map_or(0., |_| PANEL + EDGE);
@@ -1160,6 +1185,7 @@ impl Render for Root {
                 }
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &grid::OpenWriting, w, cx| this.open_writing(w, cx)))
             .on_action(cx.listener(|this, _: &grid::OpenFormat, w, cx| {
                 this.toggle_section(Section::Text, w, cx);
             }))

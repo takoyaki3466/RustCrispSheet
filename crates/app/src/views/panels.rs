@@ -306,6 +306,10 @@ impl Root {
                             )),
                     ),
             )
+            .child(
+                wide_button("open-writing", "広い文章欄で書く", &theme)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_writing(window, cx))),
+            )
             .into_any_element()
     }
 

@@ -502,7 +502,7 @@ impl SheetSource<'_> {
                 settings.hidden.insert(row.number);
             }
             if let Some(height) = row.height.map(height_px).filter(|height| *height > 0.) {
-                settings.sizes.load_height(row.number, height);
+                settings.sizes.load_row(row.number, height, row.custom_height);
             }
             let row_look = row.style.map(|style| self.styles.look(style));
             if let Some(look) = &row_look {

@@ -22,6 +22,7 @@ pub struct Sizes {
     heights: Arc<BTreeMap<u32, f32>>,
     hidden_columns: Arc<BTreeSet<u32>>,
     hidden_rows: Arc<BTreeSet<u32>>,
+    manual_rows: Arc<BTreeSet<u32>>,
 }
 
 impl Default for Sizes {
@@ -39,6 +40,7 @@ impl Sizes {
             heights: Arc::default(),
             hidden_columns: Arc::default(),
             hidden_rows: Arc::default(),
+            manual_rows: Arc::default(),
         }
     }
 
@@ -78,6 +80,27 @@ impl Sizes {
         &self.hidden_rows
     }
 
+    /// 利用者が手で高さを決めた行か。
+    pub fn is_manual_row(&self, row: u32) -> bool {
+        self.manual_rows.contains(&row)
+    }
+
+    /// 利用者が手で高さを決めた行の一覧。
+    pub fn manual_rows(&self) -> &BTreeSet<u32> {
+        &self.manual_rows
+    }
+
+    pub(crate) fn widths(&self) -> &BTreeMap<u32, f32> {
+        &self.widths
+    }
+
+    pub(crate) fn same_col_widths(&self, other: &Self) -> bool {
+        self.default_width == other.default_width
+            && (Arc::ptr_eq(&self.widths, &other.widths) || self.widths == other.widths)
+            && (Arc::ptr_eq(&self.hidden_columns, &other.hidden_columns)
+                || self.hidden_columns == other.hidden_columns)
+    }
+
     pub fn set_col_width(&mut self, column: u32, width: f32) {
         if !(1..=MAX_COLUMNS).contains(&column) || !width.is_finite() {
             return;
@@ -92,7 +115,7 @@ impl Sizes {
         if !(1..=MAX_ROWS).contains(&row) || !height.is_finite() {
             return;
         }
-        self.load_height(row, height.clamp(MIN_HEIGHT, MAX_HEIGHT).round());
+        self.load_row(row, height.clamp(MIN_HEIGHT, MAX_HEIGHT).round(), true);
     }
 
     /// ファイルにあった幅を、そのまま入れる。
@@ -107,14 +130,30 @@ impl Sizes {
     }
 
     /// ファイルにあった高さを、そのまま入れる。
-    pub fn load_height(&mut self, row: u32, height: f32) {
+    pub fn load_row(&mut self, row: u32, height: f32, manual: bool) {
         if (height - self.default_height).abs() < 0.5 {
             if self.heights.contains_key(&row) {
                 Arc::make_mut(&mut self.heights).remove(&row);
             }
-        } else {
+        } else if self.heights.get(&row) != Some(&height) {
             Arc::make_mut(&mut self.heights).insert(row, height);
         }
+        if manual {
+            if !self.manual_rows.contains(&row) {
+                Arc::make_mut(&mut self.manual_rows).insert(row);
+            }
+        } else if self.manual_rows.contains(&row) {
+            Arc::make_mut(&mut self.manual_rows).remove(&row);
+        }
+    }
+
+    /// 折り返しなどに合わせて行の高さを変える。手で決めた行は変えない。
+    pub fn fit_row(&mut self, row: u32, height: f32) {
+        if !(1..=MAX_ROWS).contains(&row) || !height.is_finite() || self.is_manual_row(row) {
+            return;
+        }
+        let height = height.round().clamp(self.default_height, MAX_HEIGHT);
+        self.load_row(row, height, false);
     }
 
     /// `first` から `last` までの行か列を、隠すか、再び見せる。
@@ -160,6 +199,10 @@ impl Sizes {
         }
         if !hidden.is_empty() {
             *hidden = Arc::new(hidden.iter().filter_map(|line| moved(*line)).collect());
+        }
+        if axis == Axis::Rows && !self.manual_rows.is_empty() {
+            self.manual_rows =
+                Arc::new(self.manual_rows.iter().filter_map(|line| moved(*line)).collect());
         }
     }
 

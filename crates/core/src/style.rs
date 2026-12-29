@@ -323,10 +323,7 @@ impl Default for StyleSheet {
 
 impl PartialEq for StyleSheet {
     fn eq(&self, other: &Self) -> bool {
-        self.default == other.default
-            && self.cells == other.cells
-            && self.rows == other.rows
-            && self.cols == other.cols
+        self.same_styles(other)
     }
 }
 
@@ -395,6 +392,42 @@ impl StyleSheet {
 
     pub fn styled_columns(&self) -> &BTreeMap<u32, Arc<CellStyle>> {
         &self.cols
+    }
+
+    /// いずれかの書式で折り返しが有効か。
+    pub(crate) fn has_wrap(&self) -> bool {
+        self.default.wrap
+            || self.cols.values().any(|s| s.wrap)
+            || self.rows.values().any(|s| s.wrap)
+            || self.cells.values().any(|s| s.wrap)
+    }
+
+    /// 列または標準の書式で折り返しが有効か。
+    pub(crate) fn has_wide_wrap(&self) -> bool {
+        self.default.wrap || self.cols.values().any(|s| s.wrap)
+    }
+
+    pub(crate) fn cell_styles(&self) -> &BTreeMap<Pos, Arc<CellStyle>> {
+        &self.cells
+    }
+
+    pub(crate) fn row_styles(&self) -> &BTreeMap<u32, Arc<CellStyle>> {
+        &self.rows
+    }
+
+    pub(crate) fn same_styles(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.default, &other.default) || self.default == other.default)
+            && (Arc::ptr_eq(&self.cells, &other.cells) || self.cells == other.cells)
+            && (Arc::ptr_eq(&self.rows, &other.rows) || self.rows == other.rows)
+            && (Arc::ptr_eq(&self.cols, &other.cols) || self.cols == other.cols)
+    }
+
+    pub(crate) fn same_cell_map(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cells, &other.cells)
+    }
+
+    pub(crate) fn same_row_map(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.rows, &other.rows)
     }
 
     /// 1行の中の、行・列とは別に書式を付けたセル。

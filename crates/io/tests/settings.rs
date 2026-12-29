@@ -12,7 +12,7 @@ use table_editor_core::condition::{
 use table_editor_core::filter::{self, Filter, Join, NumberOp, TextOp};
 use table_editor_core::style::{Border, BorderKind, Color, Horizontal, StylePatch, Vertical};
 use table_editor_core::validation::{Kind, ListSource, Message, Rule, Severity};
-use table_editor_core::{Area, Axis, Book, Frozen, Pos};
+use table_editor_core::{Area, Axis, Book, Frozen, Pos, Value};
 use table_editor_io::Watch;
 use table_editor_io::xlsx::{Opened, Template, open, save};
 
@@ -51,8 +51,8 @@ fn settings(book: &Book) -> Vec<String> {
         add("usual", format!("{} {}", sizes.default_width(), sizes.default_height()));
         for line in 1..=20 {
             add("width", format!("{line} {}", sizes.kept_width(line)));
-            let height = sizes.heights().get(&line).copied().unwrap_or(sizes.default_height());
-            add("height", format!("{line} {height}"));
+            let height = sizes.row_height(line);
+            add("height", format!("{line} {height} {}", sizes.is_manual_row(line)));
             for column in 1..=12 {
                 let place = Pos::new(line, column);
                 add("look", format!("{place} {:?}", extras.style().get(place)));
@@ -220,7 +220,113 @@ fn the_sample_is_read() {
     assert_eq!(extras.conditions().len(), 1);
     assert_eq!(extras.validations().entries().len(), 1);
     assert_eq!(extras.sizes().row_height(1), 32.);
+    assert!(extras.sizes().is_manual_row(1));
     assert!(extras.sizes().kept_width(1) > 100.);
+}
+
+#[test]
+fn row_height_kinds_survive() {
+    let mut opened = fresh();
+    let mut sizes = opened.book.sizes(0).clone();
+    let usual = sizes.default_height();
+    sizes.set_row_height(2, 44.);
+    sizes.fit_row(3, 52.);
+    sizes.set_row_height(4, usual);
+    sizes.fit_row(5, usual);
+    opened.book.set_sizes(0, "高さ", sizes).unwrap();
+    let bytes = round_trip(&opened);
+    let sheet = part(&bytes, SHEET);
+    assert!(sheet.contains("<row r=\"2\" ht=\"33\" customHeight=\"1\"/>"), "{sheet}");
+    assert!(sheet.contains("<row r=\"3\" ht=\"39\"/>"), "{sheet}");
+    assert!(sheet.contains("<row r=\"4\" ht=\"19.5\" customHeight=\"1\"/>"), "{sheet}");
+    assert!(!sheet.contains("<row r=\"5\""), "{sheet}");
+    let mut again = load(bytes);
+    let sizes = again.book.sizes(0);
+    assert_eq!((sizes.row_height(2), sizes.is_manual_row(2)), (44., true));
+    assert_eq!((sizes.row_height(3), sizes.is_manual_row(3)), (52., false));
+    assert_eq!((sizes.row_height(4), sizes.is_manual_row(4)), (usual, true));
+    assert_eq!((sizes.row_height(5), sizes.is_manual_row(5)), (usual, false));
+
+    // 手と自動を切り替えると、customHeight の有無も切り替わる。
+    let mut sizes = again.book.sizes(0).clone();
+    sizes.load_row(2, 44., false);
+    sizes.set_row_height(3, 52.);
+    sizes.load_row(4, usual, false);
+    again.book.set_sizes(0, "高さ", sizes).unwrap();
+    let switched = round_trip(&again);
+    let sheet = part(&switched, SHEET);
+    assert!(sheet.contains("<row r=\"2\" ht=\"33\"/>"), "{sheet}");
+    assert!(sheet.contains("<row r=\"3\" ht=\"39\" customHeight=\"1\"/>"), "{sheet}");
+    assert!(!sheet.contains("<row r=\"4\""), "{sheet}");
+}
+
+#[test]
+fn existing_row_height_attributes_are_kept() {
+    let extra = "<row r=\"8\" ht=\"0\" customHeight=\"1\"/>\
+        <row r=\"9\" ht=\"18\" customHeight=\"true\"/>\
+        <row r=\"10\" ht=\"30\"/></sheetData>";
+    let bytes = sample_with(SHEET, "</sheetData>", extra);
+    let mut opened = load(bytes);
+    // 変更なしの保存でも、そのまま残る。
+    let untouched = write(&opened);
+    let again = load(untouched);
+    let sizes = again.book.sizes(0);
+    assert_eq!((sizes.row_height(1), sizes.is_manual_row(1)), (32., true));
+    assert_eq!((sizes.row_height(9), sizes.is_manual_row(9)), (24., true));
+    assert_eq!((sizes.row_height(10), sizes.is_manual_row(10)), (40., false));
+    assert!(again.book.hidden_rows(0).contains(&8));
+    assert!(!sizes.is_manual_row(8));
+
+    // 別のセルだけを変えて書き直しても、触っていない行の属性は残る。
+    opened.book.type_text(0, at("Z99"), "x").unwrap();
+    let saved = write(&opened);
+    let sheet = part(&saved, SHEET);
+    assert!(sheet.contains("<row r=\"1\" ht=\"24\" customHeight=\"1\">"), "{sheet}");
+    assert!(sheet.contains("<row r=\"8\" ht=\"0\" customHeight=\"1\"/>"), "{sheet}");
+    assert!(sheet.contains("<row r=\"9\" ht=\"18\" customHeight=\"true\"/>"), "{sheet}");
+    assert!(sheet.contains("<row r=\"10\" ht=\"30\"/>"), "{sheet}");
+    let mut again = load(saved);
+    let sizes = again.book.sizes(0);
+    assert_eq!((sizes.row_height(1), sizes.is_manual_row(1)), (32., true));
+    assert_eq!((sizes.row_height(9), sizes.is_manual_row(9)), (24., true));
+    assert_eq!((sizes.row_height(10), sizes.is_manual_row(10)), (40., false));
+    assert!(again.book.hidden_rows(0).contains(&8));
+    assert!(!sizes.is_manual_row(8));
+
+    // ht="0" で隠れていた行を見せると、ht と customHeight が外れる。
+    let mut sizes = again.book.sizes(0).clone();
+    sizes.set_hidden(Axis::Rows, 8, 8, false);
+    again.book.set_sizes(0, "表示", sizes).unwrap();
+    let shown = write(&again);
+    let sheet = part(&shown, SHEET);
+    assert!(!sheet.contains("<row r=\"8\""), "{sheet}");
+    assert!(!load(shown).book.hidden_rows(0).contains(&8));
+}
+
+#[test]
+fn wrapped_multiline_text_survives() {
+    let cases = [
+        ("A1", "1行目\n2行目", true),
+        ("A2", "前後   連続  空白", true),
+        ("A3", "\n先頭と末尾の改行\n", true),
+        ("A4", "\n  1行目   間  \n\n末尾\n", false),
+    ];
+    let mut opened = fresh();
+    for (place, text, wrap) in cases {
+        let cell = at(place);
+        opened.book.type_text(0, cell, text).unwrap();
+        // 改行を入れると折り返しになる。A4 は、そのあと折り返しを外した場合。
+        let patch = StylePatch { wrap: Some(wrap), ..Default::default() };
+        opened.book.apply_style(0, Area::cell(cell), &patch).unwrap();
+    }
+    let bytes = round_trip(&opened);
+    assert!(part(&bytes, "xl/styles.xml").contains("wrapText=\"1\""));
+    let again = load(bytes);
+    for (place, text, wrap) in cases {
+        let cell = at(place);
+        assert_eq!(again.book.value(0, cell), Value::Text(text.into()), "{place}");
+        assert_eq!(again.book.style(0).get(cell).wrap, wrap, "{place}");
+    }
 }
 
 #[test]

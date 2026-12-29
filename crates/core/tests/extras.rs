@@ -12,12 +12,14 @@ use table_editor_core::condition::{
 };
 use table_editor_core::filter::{self, Filter};
 use table_editor_core::find;
+use table_editor_core::load::SheetInput;
+use table_editor_core::sizes::{DEFAULT_HEIGHT, MAX_HEIGHT};
 use table_editor_core::sort;
 use table_editor_core::style::{Border, BorderKind, Color, MergeError, StylePatch};
 use table_editor_core::validation::{self, BookSource, Kind as ValKind, ListSource, Outcome};
 use table_editor_core::{
     Area, Axis, Book, Cell, ChartEntry, Content, EditError, Frozen, MergeCellsError, Pos,
-    SheetExtras, SortExecError, Value,
+    SheetExtras, Sizes, SortExecError, Value,
 };
 
 fn pos(text: &str) -> Pos {
@@ -1000,4 +1002,329 @@ fn random_mixed_operations_undo_and_redo_with_revisions() {
             panic!("{msg}");
         }
     }
+}
+
+#[test]
+fn fit_rows_respects_manual_rows_and_bounds() {
+    let mut sizes = Sizes::default();
+    sizes.set_row_height(2, 44.0);
+    assert!(sizes.is_manual_row(2));
+    assert_eq!(sizes.manual_rows(), &BTreeSet::from([2]));
+
+    // 手で決めた行は fit_row で変わらない。
+    sizes.fit_row(2, 80.0);
+    assert_eq!(sizes.row_height(2), 44.0);
+    assert!(sizes.is_manual_row(2));
+
+    // load_row で manual=false を入れると manual から外れる。
+    sizes.load_row(2, 44.0, false);
+    assert!(!sizes.is_manual_row(2));
+    sizes.fit_row(2, 80.4);
+    assert_eq!(sizes.row_height(2), 80.0);
+    assert!(!sizes.is_manual_row(2));
+
+    // 範囲外・非有限値は無視、範囲内は default_height..=MAX_HEIGHT に四捨五入で丸める。
+    sizes.fit_row(0, 50.0);
+    sizes.fit_row(MAX_ROWS + 1, 50.0);
+    sizes.fit_row(3, f32::NAN);
+    sizes.fit_row(3, f32::INFINITY);
+    assert_eq!(sizes.row_height(3), DEFAULT_HEIGHT);
+    sizes.fit_row(3, 10.0);
+    assert_eq!(sizes.row_height(3), DEFAULT_HEIGHT);
+    assert!(!sizes.heights().contains_key(&3));
+    sizes.fit_row(4, 39.6);
+    assert_eq!(sizes.row_height(4), 40.0);
+    sizes.fit_row(5, MAX_HEIGHT + 100.0);
+    assert_eq!(sizes.row_height(5), MAX_HEIGHT);
+    assert!(sizes.manual_rows().is_empty());
+
+    // Book 側でも manual の行は候補から除かれ、fit_rows で上書きされない。
+    let mut book = Book::new();
+    let wrap = StylePatch { wrap: Some(true), ..Default::default() };
+    book.apply_style(0, area("A1:A2"), &wrap).unwrap();
+    let mut next = book.sizes(0).clone();
+    next.set_row_height(1, 50.0);
+    book.set_sizes(0, "行の高さの変更", next).unwrap();
+    book.fit_rows(&[]);
+
+    book.set_cells(
+        0,
+        "入力",
+        vec![
+            (pos("A1"), Cell::from(Content::Text("長い文1".into()))),
+            (pos("A2"), Cell::from(Content::Text("長い文2".into()))),
+        ],
+    )
+    .unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![2])]);
+    book.fit_rows(&[(0, 1, 90.0), (0, 2, 60.0)]);
+    assert_eq!(book.sizes(0).row_height(1), 50.0);
+    assert_eq!(book.sizes(0).row_height(2), 60.0);
+    assert!(book.sizes(0).is_manual_row(1));
+    assert!(!book.sizes(0).is_manual_row(2));
+}
+
+#[test]
+fn fit_rows_undo_and_redo_move_text_and_height_together() {
+    let mut book = Book::new();
+    assert!(!book.needs_fit());
+    assert!(book.rows_to_fit().is_empty());
+
+    let wrap = StylePatch { wrap: Some(true), ..Default::default() };
+    book.apply_style(0, area("A1"), &wrap).unwrap();
+    book.fit_rows(&[]);
+    assert!(!book.needs_fit());
+
+    book.type_text(0, pos("A1"), "折り返す長い文章").unwrap();
+    let rev = book.revision();
+    assert!(book.needs_fit());
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![1])]);
+
+    book.fit_rows(&[(0, 1, 54.0)]);
+    assert!(!book.needs_fit());
+    assert!(book.rows_to_fit().is_empty());
+    assert_eq!(book.revision(), rev);
+    assert_eq!(book.sizes(0).row_height(1), 54.0);
+
+    // 1回の undo で文字と高さが一緒に戻る。
+    book.undo().unwrap();
+    assert!(!book.needs_fit());
+    assert_eq!(book.value(0, pos("A1")), Value::Empty);
+    assert_eq!(book.sizes(0).row_height(1), DEFAULT_HEIGHT);
+
+    // fit_rows はやり直しの一覧を消さない。
+    assert_eq!(book.redo_label(), Some("入力"));
+    book.fit_rows(&[]);
+    assert_eq!(book.redo_label(), Some("入力"));
+
+    // 1回の redo で文字と高さが一緒に戻る。
+    book.redo().unwrap();
+    assert!(!book.needs_fit());
+    assert_eq!(book.value(0, pos("A1")), Value::Text("折り返す長い文章".into()));
+    assert_eq!(book.sizes(0).row_height(1), 54.0);
+}
+
+#[test]
+fn insert_and_delete_rows_shift_manual_rows() {
+    let mut book = Book::new();
+    let mut sizes = book.sizes(0).clone();
+    sizes.set_row_height(2, 45.0);
+    sizes.set_row_height(4, 60.0);
+    book.set_sizes(0, "行の高さの変更", sizes).unwrap();
+    book.fit_rows(&[]);
+
+    // 2行目に2行挿入すると、manual の行番号も下にずれる。構造変更なので候補は空。
+    book.insert(0, Axis::Rows, 2, 2).unwrap();
+    assert!(book.needs_fit());
+    assert!(book.rows_to_fit().is_empty());
+    assert_eq!(book.sizes(0).manual_rows(), &BTreeSet::from([4, 6]));
+    assert_eq!(book.sizes(0).row_height(4), 45.0);
+    assert_eq!(book.sizes(0).row_height(6), 60.0);
+
+    // 4行目を削除すると、4行目の manual は消え、6行目が5行目になる。
+    book.delete(0, Axis::Rows, 4, 1).unwrap();
+    assert!(book.rows_to_fit().is_empty());
+    assert_eq!(book.sizes(0).manual_rows(), &BTreeSet::from([5]));
+    assert_eq!(book.sizes(0).row_height(5), 60.0);
+
+    // undo で元に戻る。
+    book.undo().unwrap();
+    assert_eq!(book.sizes(0).manual_rows(), &BTreeSet::from([4, 6]));
+    book.undo().unwrap();
+    assert_eq!(book.sizes(0).manual_rows(), &BTreeSet::from([2, 4]));
+}
+
+#[test]
+fn column_width_change_reports_wrapped_rows_to_fit() {
+    let mut book = Book::new();
+    let wrap = StylePatch { wrap: Some(true), ..Default::default() };
+    book.type_text(0, pos("A2"), "セル折り返し").unwrap();
+    book.type_text(0, pos("B3"), "行折り返し").unwrap();
+    book.type_text(0, pos("C5"), "列折り返し").unwrap();
+    book.apply_style(0, area("A2"), &wrap).unwrap();
+    book.apply_style(0, area("3:3"), &wrap).unwrap();
+    book.apply_style(0, area("C:C"), &wrap).unwrap();
+    book.fit_rows(&[]);
+
+    // 列 A の幅を変える → A2（セル）と行 3（行書式）が候補。
+    let mut sizes = book.sizes(0).clone();
+    sizes.set_col_width(1, 50.0);
+    book.set_sizes(0, "列の幅の変更", sizes).unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![2, 3])]);
+    book.fit_rows(&[]);
+
+    // 列 C の幅を変える → 行 3（行書式）と C5（列書式＋中身あり）が候補。
+    let mut sizes = book.sizes(0).clone();
+    sizes.set_col_width(3, 40.0);
+    book.set_sizes(0, "列の幅の変更", sizes).unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![3, 5])]);
+    book.fit_rows(&[]);
+
+    // 行の高さ・隠し行・結合・フィルターだけの変更では候補が空。
+    let mut sizes = book.sizes(0).clone();
+    sizes.set_row_height(1, 35.0);
+    sizes.set_hidden(Axis::Rows, 4, 4, true);
+    book.set_sizes(0, "行の高さの変更", sizes).unwrap();
+    assert!(book.rows_to_fit().is_empty());
+    book.fit_rows(&[]);
+
+    book.merge_cells(0, area("D1:E2")).unwrap();
+    assert!(book.rows_to_fit().is_empty());
+    book.fit_rows(&[]);
+
+    book.set_filter(0, Some(Filter::new(area("A1:C5")).unwrap())).unwrap();
+    assert!(book.rows_to_fit().is_empty());
+}
+
+#[test]
+fn edits_without_wrap_report_no_rows_to_fit() {
+    let mut book = Book::new();
+    book.type_text(0, pos("A1"), "ふつうの文字").unwrap();
+    assert!(book.needs_fit());
+    assert!(book.rows_to_fit().is_empty());
+    book.fit_rows(&[]);
+    assert!(!book.needs_fit());
+
+    book.apply_style(0, area("A1:B5"), &StylePatch { bold: Some(true), ..Default::default() })
+        .unwrap();
+    assert!(book.rows_to_fit().is_empty());
+    book.fit_rows(&[]);
+
+    let mut sizes = book.sizes(0).clone();
+    sizes.set_col_width(1, 60.0);
+    book.set_sizes(0, "列の幅の変更", sizes).unwrap();
+    assert!(book.rows_to_fit().is_empty());
+    book.fit_rows(&[]);
+
+    // wrap を true にし、そのあと false に戻したときも候補が出る（高さを戻すため）。
+    book.apply_style(0, area("A1"), &StylePatch { wrap: Some(true), ..Default::default() })
+        .unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![1])]);
+    book.fit_rows(&[(0, 1, 48.0)]);
+
+    book.apply_style(0, area("A1"), &StylePatch { wrap: Some(false), ..Default::default() })
+        .unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![1])]);
+}
+
+#[test]
+fn rows_to_fit_after_load() {
+    let input = SheetInput {
+        name: "Sheet1".to_owned(),
+        cells: vec![
+            (pos("A1"), Cell::from(Content::Text("高さなし・折り返し".into()))),
+            (pos("A2"), Cell::from(Content::Text("高さあり・折り返し".into()))),
+            (pos("A3"), Cell::from(Content::Text("manual・折り返し".into()))),
+            (pos("A4"), Cell::from(Content::Text("折り返しなし".into()))),
+            (pos("B6"), Cell::from(Content::Text("行書式・折り返し".into()))),
+        ],
+        formulas: Vec::new(),
+        kinds: Vec::new(),
+    };
+    let mut book = Book::load(vec![input], Vec::new()).unwrap();
+
+    let mut extras = SheetExtras::new();
+    let wrap = StylePatch { wrap: Some(true), ..Default::default() };
+    // A1〜A3 と空セル A5 にセル書式、6行目に行書式。
+    extras.style.apply(area("A1:A3"), &wrap);
+    extras.style.apply(area("A5"), &wrap);
+    extras.style.apply(area("6:6"), &wrap);
+    // 2行目は高さの記録あり、3行目は manual。
+    extras.sizes.load_row(2, 42.0, false);
+    extras.sizes.load_row(3, DEFAULT_HEIGHT, true);
+    book.load_extras(vec![extras], Vec::new());
+
+    assert!(book.needs_fit());
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![1, 6])]);
+
+    // 読み込み直後の fit_rows は履歴に積まない。
+    book.fit_rows(&[(0, 1, 50.0), (0, 6, 44.0)]);
+    assert!(!book.needs_fit());
+    assert!(book.is_untouched());
+    assert_eq!(book.undo_label(), None);
+    assert_eq!(book.revision(), 0);
+    assert_eq!(book.sizes(0).row_height(1), 50.0);
+    assert_eq!(book.sizes(0).row_height(6), 44.0);
+
+    // 列書式で wrap がある読み込みでも、中身のある行だけが候補になる。
+    let input2 = SheetInput {
+        name: "Sheet1".to_owned(),
+        cells: vec![
+            (pos("A2"), Cell::from(Content::Text("列折り返し".into()))),
+            (pos("B4"), Cell::from(Content::Text("別列".into()))),
+        ],
+        formulas: Vec::new(),
+        kinds: Vec::new(),
+    };
+    let mut book2 = Book::load(vec![input2], Vec::new()).unwrap();
+    let mut extras2 = SheetExtras::new();
+    extras2.style.apply(area("A:A"), &wrap);
+    book2.load_extras(vec![extras2], Vec::new());
+    assert_eq!(book2.rows_to_fit(), vec![(0, vec![2])]);
+}
+
+#[test]
+fn newline_in_set_cells_enables_wrap_and_undoes_together() {
+    let mut book = Book::new();
+    book.type_text(0, pos("A1"), "1行目\n2行目").unwrap();
+    assert!(book.style(0).get(pos("A1")).wrap);
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![1])]);
+
+    // 1回の undo で文字と wrap が一緒に消え、redo で一緒に戻る。
+    book.undo().unwrap();
+    assert_eq!(book.value(0, pos("A1")), Value::Empty);
+    assert!(!book.style(0).get(pos("A1")).wrap);
+
+    book.redo().unwrap();
+    assert_eq!(book.value(0, pos("A1")), Value::Text("1行目\n2行目".into()));
+    assert!(book.style(0).get(pos("A1")).wrap);
+
+    // もとから改行のあるセルで折り返しを切ったあと編集しても、wrap は付け直さない。
+    book.apply_style(0, area("A1"), &StylePatch { wrap: Some(false), ..Default::default() })
+        .unwrap();
+    assert!(!book.style(0).get(pos("A1")).wrap);
+    book.type_text(0, pos("A1"), "1行目\n書き換え").unwrap();
+    assert!(!book.style(0).get(pos("A1")).wrap);
+
+    // 複数セルに一括で改行を入れても、1回の操作でまとめて wrap が付き1回で戻る。
+    book.set_cells(
+        0,
+        "貼り付け",
+        vec![
+            (pos("B1"), Cell::from(Content::Text("あ\nい".into()))),
+            (pos("B2"), Cell::from(Content::Text("改行なし".into()))),
+            (pos("B3"), Cell::from(Content::Text("う\nえ".into()))),
+        ],
+    )
+    .unwrap();
+    assert!(book.style(0).get(pos("B1")).wrap);
+    assert!(!book.style(0).get(pos("B2")).wrap);
+    assert!(book.style(0).get(pos("B3")).wrap);
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![1, 3])]);
+
+    book.undo().unwrap();
+    assert!(!book.style(0).get(pos("B1")).wrap);
+    assert!(!book.style(0).get(pos("B3")).wrap);
+    assert_eq!(book.value(0, pos("B1")), Value::Empty);
+    assert_eq!(book.value(0, pos("B3")), Value::Empty);
+}
+
+#[test]
+fn rows_waiting_to_fit_follow_later_changes() {
+    let mut book = Book::new();
+    let wrap = StylePatch { wrap: Some(true), ..Default::default() };
+    book.apply_style(0, area("A1:A9"), &wrap).unwrap();
+    book.fit_rows(&[]);
+    let text = |text: &str| Cell::from(Content::Text(text.into()));
+    // 測る前に、次の変更が続いても残る。
+    book.set_cells(0, "入力", vec![(pos("A3"), text("a"))]).unwrap();
+    book.set_cells(0, "入力", vec![(pos("A5"), text("b"))]).unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![3, 5])]);
+    book.insert(0, Axis::Rows, 4, 2).unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![3, 7])]);
+    book.delete(0, Axis::Rows, 1, 3).unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![4])]);
+    book.fit_rows(&[(0, 4, 60.)]);
+    assert!(book.rows_to_fit().is_empty());
+    assert_eq!(book.sizes(0).row_height(4), 60.);
 }

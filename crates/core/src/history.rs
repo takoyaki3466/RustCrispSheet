@@ -176,4 +176,8 @@ impl History {
     pub fn redo_label(&self) -> Option<&'static str> {
         self.undone.last().map(|step| step.label)
     }
+
+    pub fn last_mut(&mut self) -> Option<&mut Step> {
+        self.done.last_mut()
+    }
 }

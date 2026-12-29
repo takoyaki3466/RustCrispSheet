@@ -18,6 +18,8 @@ pub struct RawRow {
     pub style: Option<u32>,
     /// 高さ（pt）。
     pub height: Option<f32>,
+    /// 手で決めた高さか。`customHeight` と `ht` の両方があるときだけ。
+    pub custom_height: bool,
     pub hidden: bool,
     pub cells: Vec<RawCell>,
 }
@@ -241,6 +243,7 @@ impl<'a, R: BufRead> Rows<'a, R> {
 fn read_row(start: &BytesStart, last: u32) -> Result<RawRow> {
     let mut row = RawRow { number: last + 1, ..RawRow::default() };
     let mut custom = false;
+    let mut custom_height = false;
     let mut style = None;
     for attribute in start.attributes().with_checks(false).flatten() {
         let key = attribute.key.as_ref();
@@ -257,6 +260,7 @@ fn read_row(start: &BytesStart, last: u32) -> Result<RawRow> {
                 match key {
                     "s" => style = attribute.value.parse().ok(),
                     "ht" => row.height = attribute.value.parse().ok(),
+                    "customHeight" => custom_height = matches!(&*attribute.value, "1" | "true"),
                     "hidden" => row.hidden = matches!(&*attribute.value, "1" | "true"),
                     "customFormat" => custom = matches!(&*attribute.value, "1" | "true"),
                     _ => {}
@@ -266,6 +270,7 @@ fn read_row(start: &BytesStart, last: u32) -> Result<RawRow> {
         }
     }
     row.style = style.filter(|_| custom);
+    row.custom_height = custom_height && row.height.is_some();
     if row.number <= last || !Pos::new(row.number, 1).is_valid() {
         return Err(Error::Damaged("行の番号が正しくありません".into()));
     }
@@ -442,5 +447,30 @@ mod tests {
         assert_eq!(third.cells[0].literal(&[]).unwrap(), Value::Text("a b".into()));
         assert!(third.cells[1].is_blank());
         assert!(rows.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn custom_height_requires_ht() {
+        let text = "<sheetData><row r=\"1\" ht=\"20\" customHeight=\"1\"/>\
+                    <row r=\"2\" customHeight=\"true\" ht=\"18\"/>\
+                    <row r=\"3\" ht=\"20\"/><row r=\"4\" ht=\"20\" customHeight=\"0\"/>\
+                    <row r=\"5\" customHeight=\"1\"/></sheetData>";
+        let mut reader = Reader::from_reader(text.as_bytes());
+        reader.read_event_into(&mut Vec::new()).unwrap();
+        let mut rows = Rows::new(&mut reader, false);
+        let mut read = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            read.push((row.height, row.custom_height));
+        }
+        assert_eq!(
+            read,
+            [
+                (Some(20.), true),
+                (Some(18.), true),
+                (Some(20.), false),
+                (Some(20.), false),
+                (None, false),
+            ]
+        );
     }
 }

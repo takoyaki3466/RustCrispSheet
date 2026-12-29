@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use crate::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
-use crate::book::{Book, Cell, EditError, Result, check_formula, same_name};
+use crate::book::{Book, Cell, EditError, Result, Used, check_formula, same_name};
 use crate::chart::{self, Chart};
 use crate::condition;
 use crate::filter::{self, Filter};
@@ -18,7 +18,7 @@ use crate::sizes::Sizes;
 use crate::sort;
 use crate::style::{Border, CellStyle, MergeError, Merges, StylePatch, StyleSheet, normalize_area};
 use crate::validation::{self, ListSource};
-use crate::value::Content;
+use crate::value::{Content, Value};
 
 /// 枠の固定（先頭から固定する行数と列数）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -519,6 +519,126 @@ impl Book {
         self.update_sheet_extras(sheet, label, |extras| extras.sizes = sizes)
     }
 
+    // ---- 行の高さの自動調整 ----
+
+    /// 行の高さを測り直す必要があるか。
+    pub fn needs_fit(&self) -> bool {
+        self.needs_fit
+    }
+
+    /// 折り返しなどに合わせて高さを決め直すべき行を、シートごとに昇順で返す。
+    pub fn rows_to_fit(&self) -> Vec<(usize, Vec<u32>)> {
+        if !self.needs_fit {
+            return Vec::new();
+        }
+        let mut found = self.unfit.clone();
+        if self.unmeasured {
+            for (sheet, rows) in self.rows_to_fit_after_load() {
+                found.entry(sheet).or_default().extend(rows);
+            }
+        }
+        found
+            .into_iter()
+            .filter(|(_, rows)| !rows.is_empty())
+            .map(|(sheet, rows)| (sheet, rows.into_iter().collect()))
+            .collect()
+    }
+
+    /// 高さを合わせる行を控える。測る前に次の変更が来ても、位置を合わせて残す。
+    pub(crate) fn mark_unfit(&mut self, edits: &[Edit]) {
+        self.needs_fit = true;
+        let mut found = std::mem::take(&mut self.unfit);
+        let mut moved = false;
+        for change in edits.iter().filter_map(Edit::structure) {
+            move_unfit(&mut found, &change);
+            moved = true;
+        }
+        // 行・列・シートを動かしただけなら、中身と幅は変わらない。
+        if !moved {
+            edits.iter().for_each(|edit| self.collect_fit_rows(edit, &mut found));
+        }
+        self.unfit = found;
+    }
+
+    pub(crate) fn clear_unfit(&mut self) {
+        self.needs_fit = false;
+        self.unmeasured = false;
+        self.unfit.clear();
+    }
+
+    fn collect_fit_rows(&self, edit: &Edit, found: &mut Unfit) {
+        match edit {
+            Edit::Cells { sheet, changes } if *sheet < self.sheets.len() => {
+                let style = self.style(*sheet);
+                if style.is_empty() {
+                    return;
+                }
+                let sizes = self.sizes(*sheet);
+                let rows = found.entry(*sheet).or_default();
+                for change in changes {
+                    let row = change.at.row;
+                    if !sizes.is_manual_row(row)
+                        && !rows.contains(&row)
+                        && style.get(change.at).wrap
+                    {
+                        rows.insert(row);
+                    }
+                }
+            }
+            Edit::Extras(ExtrasEdit::Sheet { sheet, before, after })
+                if *sheet < self.sheets.len() =>
+            {
+                let rows = found.entry(*sheet).or_default();
+                self.collect_extras_fit_rows(*sheet, before, after, rows);
+            }
+            Edit::Extras(ExtrasEdit::Book { before, after })
+                if !Arc::ptr_eq(&before.sheets, &after.sheets) =>
+            {
+                let sheets = before.sheets.iter().zip(after.sheets.iter());
+                for (sheet, (before, after)) in sheets.enumerate().take(self.sheets.len()) {
+                    let rows = found.entry(sheet).or_default();
+                    self.collect_extras_fit_rows(sheet, before, after, rows);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 測った行の高さを入れ、直前の履歴に書き足す。版番号とやり直しの一覧は変えない。
+    pub fn fit_rows(&mut self, heights: &[(usize, u32, f32)]) {
+        self.clear_unfit();
+        let mut by_sheet: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
+        for &(sheet, row, height) in heights {
+            if sheet < self.sheets.len() {
+                by_sheet.entry(sheet).or_default().push((row, height));
+            }
+        }
+        let mut edits = Vec::new();
+        for (sheet, rows) in by_sheet {
+            let before = self.extras(sheet).clone();
+            let mut after = before.clone();
+            for (row, height) in rows {
+                after.sizes.fit_row(row, height);
+            }
+            if after == before {
+                continue;
+            }
+            if let Some(slot) = Arc::make_mut(&mut self.extras.sheets).get_mut(sheet) {
+                *slot = after.clone();
+            }
+            edits.push(Edit::Extras(ExtrasEdit::Sheet {
+                sheet,
+                before: before.into(),
+                after: after.into(),
+            }));
+        }
+        if !edits.is_empty()
+            && let Some(step) = self.history.last_mut()
+        {
+            step.edits.extend(edits);
+        }
+    }
+
     // ---- 読み込み ----
 
     /// ファイルから読んだ書式などとグラフを入れる。履歴には残さない。
@@ -537,6 +657,8 @@ impl Book {
         }
         let last = self.extras.next_chart_id;
         self.extras.charts = Arc::new(entries);
+        self.needs_fit = true;
+        self.unmeasured = true;
         (1..last).map(ChartId).collect()
     }
 
@@ -774,6 +896,32 @@ impl Book {
 
     // ---- book.rs から呼ばれる内部フック ----
 
+    /// 新しく改行が入った文字セルに、折り返し表示をまとめて当てる変更を作る。
+    pub(crate) fn auto_wrap_edit(&self, sheet: usize, changes: &[Change]) -> Option<ExtrasEdit> {
+        let has_newline =
+            |content: &Content| matches!(content, Content::Text(text) if text.contains('\n'));
+        let style = self.style(sheet);
+        let targets: Vec<Pos> = changes
+            .iter()
+            .filter(|change| {
+                !has_newline(&change.before.content)
+                    && has_newline(&change.after.content)
+                    && !style.get(change.at).wrap
+            })
+            .map(|change| change.at)
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
+        let before = self.extras(sheet).clone();
+        let mut after = before.clone();
+        let patch = StylePatch { wrap: Some(true), ..Default::default() };
+        for at in targets {
+            after.style.apply(Area::cell(at), &patch);
+        }
+        Some(ExtrasEdit::Sheet { sheet, before: before.into(), after: after.into() })
+    }
+
     pub(crate) fn prepare_extras_for(&self, edit: &Edit) -> Option<ExtrasEdit> {
         let structure = edit.structure()?;
         let before = self.extras.snapshot();
@@ -851,8 +999,182 @@ impl Book {
                 return Err(error);
             }
         }
+        self.mark_unfit(&edits);
         self.history.push(Step::new(label, edits));
         if has_cells { self.recalculate() } else { Ok(()) }
+    }
+
+    fn rows_to_fit_after_load(&self) -> Vec<(usize, Vec<u32>)> {
+        let mut result = Vec::new();
+        for sheet in 0..self.sheets.len() {
+            let style = self.style(sheet);
+            if !style.has_wrap() {
+                continue;
+            }
+            let sizes = self.sizes(sheet);
+            let heights = sizes.heights();
+            let mut rows = BTreeSet::new();
+            if style.has_wide_wrap() {
+                self.visit_rows(sheet, |row, used| {
+                    if !sizes.is_manual_row(row)
+                        && !heights.contains_key(&row)
+                        && used.iter().any(|item| {
+                            used_has_content(item) && style.get(Pos::new(row, item.column)).wrap
+                        })
+                    {
+                        rows.insert(row);
+                    }
+                    true
+                });
+            } else {
+                for (&pos, cell_style) in style.cell_styles() {
+                    if !cell_style.wrap
+                        || sizes.is_manual_row(pos.row)
+                        || heights.contains_key(&pos.row)
+                        || rows.contains(&pos.row)
+                    {
+                        continue;
+                    }
+                    if self.cell_has_content(sheet, pos) {
+                        rows.insert(pos.row);
+                    }
+                }
+                for (&row, row_style) in style.row_styles() {
+                    if !row_style.wrap
+                        || sizes.is_manual_row(row)
+                        || heights.contains_key(&row)
+                        || rows.contains(&row)
+                    {
+                        continue;
+                    }
+                    self.visit_row(sheet, row, |used| {
+                        if used.iter().any(|item| {
+                            used_has_content(item) && style.get(Pos::new(row, item.column)).wrap
+                        }) {
+                            rows.insert(row);
+                        }
+                    });
+                }
+            }
+            if !rows.is_empty() {
+                result.push((sheet, rows.into_iter().collect()));
+            }
+        }
+        result
+    }
+
+    fn collect_extras_fit_rows(
+        &self,
+        sheet: usize,
+        before: &SheetExtras,
+        after: &SheetExtras,
+        rows: &mut BTreeSet<u32>,
+    ) {
+        let style_changed = !before.style.same_styles(&after.style);
+        let widths = changed_col_widths(&before.sizes, &after.sizes);
+        let width_changed = !matches!(widths, ChangedWidths::None);
+        if !style_changed && !width_changed {
+            return;
+        }
+        if !before.style.has_wrap() && !after.style.has_wrap() {
+            return;
+        }
+        let manual = self.sizes(sheet);
+
+        if !style_changed {
+            for (&pos, style) in after.style.cell_styles() {
+                if style.wrap
+                    && !manual.is_manual_row(pos.row)
+                    && !rows.contains(&pos.row)
+                    && before.sizes.col_width(pos.column) != after.sizes.col_width(pos.column)
+                {
+                    rows.insert(pos.row);
+                }
+            }
+        } else {
+            let mut check_cell = |pos: Pos| {
+                if !manual.is_manual_row(pos.row)
+                    && !rows.contains(&pos.row)
+                    && cell_needs_fit(before, after, pos)
+                {
+                    rows.insert(pos.row);
+                }
+            };
+            for &pos in before.style.cell_styles().keys() {
+                check_cell(pos);
+            }
+            if !before.style.same_cell_map(&after.style) {
+                for &pos in after.style.cell_styles().keys() {
+                    check_cell(pos);
+                }
+            }
+        }
+
+        {
+            let before_default = before.style.default_style();
+            let after_default = after.style.default_style();
+            let mut check_row = |row: u32| {
+                if manual.is_manual_row(row) || rows.contains(&row) {
+                    return;
+                }
+                let b_row = before.style.row_style(row);
+                let a_row = after.style.row_style(row);
+                if !b_row.is_some_and(|s| s.wrap) && !a_row.is_some_and(|s| s.wrap) {
+                    return;
+                }
+                let b_base = b_row.unwrap_or(&before_default);
+                let a_base = a_row.unwrap_or(&after_default);
+                if b_base != a_base {
+                    rows.insert(row);
+                    return;
+                }
+                let col_hit = match &widths {
+                    ChangedWidths::None => false,
+                    ChangedWidths::All => true,
+                    ChangedWidths::Cols(cols) => {
+                        cols.iter().any(|&col| cell_needs_fit(before, after, Pos::new(row, col)))
+                    }
+                };
+                if col_hit
+                    || (b_row.is_some() != a_row.is_some()
+                        && before
+                            .style
+                            .styled_columns()
+                            .keys()
+                            .chain(after.style.styled_columns().keys())
+                            .any(|&col| cell_needs_fit(before, after, Pos::new(row, col))))
+                {
+                    rows.insert(row);
+                }
+            };
+            for &row in before.style.row_styles().keys() {
+                check_row(row);
+            }
+            if !before.style.same_row_map(&after.style) {
+                for &row in after.style.row_styles().keys() {
+                    check_row(row);
+                }
+            }
+        }
+
+        if before.style.has_wide_wrap() || after.style.has_wide_wrap() {
+            self.visit_rows(sheet, |row, used| {
+                if !manual.is_manual_row(row)
+                    && !rows.contains(&row)
+                    && used.iter().any(|item| {
+                        used_has_content(item)
+                            && cell_needs_fit(before, after, Pos::new(row, item.column))
+                    })
+                {
+                    rows.insert(row);
+                }
+                true
+            });
+        }
+    }
+
+    fn cell_has_content(&self, sheet: usize, at: Pos) -> bool {
+        self.value(sheet, at) != Value::Empty || self.cell(sheet, at).content != Content::Empty
     }
 
     pub(crate) fn validated_changes(
@@ -933,6 +1255,93 @@ impl Book {
         }
         Ok(())
     }
+}
+
+/// 高さを合わせる行。シートごとに持つ。
+pub(crate) type Unfit = BTreeMap<usize, BTreeSet<u32>>;
+
+fn move_unfit(found: &mut Unfit, change: &Structure) {
+    let mut move_rows = |sheet: usize, moved: &dyn Fn(u32) -> Option<u32>| {
+        if let Some(rows) = found.get_mut(&sheet) {
+            *rows = rows.iter().filter_map(|row| moved(*row)).collect();
+        }
+    };
+    match *change {
+        Structure::Insert { sheet, axis: Axis::Rows, at, count } => move_rows(sheet, &|row| {
+            let row = if row < at { row } else { row.checked_add(count)? };
+            (row <= MAX_ROWS).then_some(row)
+        }),
+        Structure::Delete { sheet, axis: Axis::Rows, at, count } => move_rows(sheet, &|row| {
+            if row < at { Some(row) } else { (row - at >= count).then(|| row - count) }
+        }),
+        Structure::AddSheet { index, .. } => {
+            *found = std::mem::take(found)
+                .into_iter()
+                .map(|(sheet, rows)| (sheet + usize::from(sheet >= index), rows))
+                .collect();
+        }
+        Structure::DeleteSheet { index } => {
+            found.remove(&index);
+            *found = std::mem::take(found)
+                .into_iter()
+                .map(|(sheet, rows)| (sheet - usize::from(sheet > index), rows))
+                .collect();
+        }
+        Structure::MoveSheet { from, to } => {
+            *found = std::mem::take(found)
+                .into_iter()
+                .map(|(sheet, rows)| {
+                    let without = sheet - usize::from(sheet > from);
+                    let place =
+                        if sheet == from { to } else { without + usize::from(without >= to) };
+                    (place, rows)
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
+
+enum ChangedWidths {
+    None,
+    All,
+    Cols(Vec<u32>),
+}
+
+fn changed_col_widths(before: &Sizes, after: &Sizes) -> ChangedWidths {
+    if before.same_col_widths(after) {
+        return ChangedWidths::None;
+    }
+    if before.default_width() != after.default_width() {
+        return ChangedWidths::All;
+    }
+    let mut cols: Vec<u32> = before
+        .widths()
+        .keys()
+        .chain(after.widths().keys())
+        .chain(before.hidden_columns())
+        .chain(after.hidden_columns())
+        .copied()
+        .filter(|&col| before.col_width(col) != after.col_width(col))
+        .collect();
+    cols.sort_unstable();
+    cols.dedup();
+    if cols.is_empty() { ChangedWidths::None } else { ChangedWidths::Cols(cols) }
+}
+
+fn cell_needs_fit(before: &SheetExtras, after: &SheetExtras, pos: Pos) -> bool {
+    let bs = before.style.get(pos);
+    let as_ = after.style.get(pos);
+    if !bs.wrap && !as_.wrap {
+        return false;
+    }
+    (!Arc::ptr_eq(&bs, &as_) && bs != as_)
+        || before.sizes.col_width(pos.column) != after.sizes.col_width(pos.column)
+}
+
+fn used_has_content(used: &Used) -> bool {
+    used.cell.content != Content::Empty
+        || used.result.as_ref().is_some_and(|value| *value != Value::Empty)
 }
 
 fn check_condition_rule(rule: &condition::Rule) -> Result<()> {

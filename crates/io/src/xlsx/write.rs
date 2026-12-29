@@ -1111,8 +1111,10 @@ impl Saver<'_> {
             hidden: self.book.hidden_rows(now),
         };
         // 値がなくても、書式や高さのために書く行。
+        let sizes = self.book.sizes(now);
         let mut bare = self.book.style(now).styled_rows();
-        bare.extend(self.book.sizes(now).heights().keys());
+        bare.extend(sizes.heights().keys());
+        bare.extend(sizes.manual_rows());
         bare.extend(&sheet.hidden);
         let mut bare = bare.into_iter().peekable();
         // 見出しに書く文字のうち、まだ書いていないもの。
@@ -1339,24 +1341,30 @@ impl SheetWriter<'_> {
         Ok(())
     }
 
-    /// 行の属性。高さ・隠すか・書式が元のままなら、書いてあるとおりに残す。
+    /// 行の属性。高さ・手で決めたか・隠すか・書式が元のままなら、書いてあるとおりに残す。
     fn row_attributes(&self, row: u32, original: &RawRow, style: Option<u32>) -> String {
         let sizes = self.saver.book.sizes(self.now);
         let usual = sizes.default_height();
-        let height = sizes.heights().get(&row).copied().unwrap_or(usual);
-        let old = original.height.map(height_px).filter(|height| *height > 0.).unwrap_or(usual);
+        let height = sizes.row_height(row);
+        let manual = sizes.is_manual_row(row);
+        let old_height = original.height.map(height_px).filter(|height| *height > 0.);
+        let old = old_height.unwrap_or(usual);
+        let was_manual = original.custom_height && old_height.is_some();
         let hidden = self.hidden.contains(&row);
         let was_hidden = original.hidden || original.height == Some(0.);
-        if height == old && hidden == was_hidden && style == original.style {
+        if height == old && manual == was_manual && hidden == was_hidden && style == original.style
+        {
             return original.attributes.clone();
         }
         let mut element = Element::with_attributes("row", &original.attributes);
-        if height != old || (!hidden && original.height == Some(0.)) {
-            let points = (height != usual).then(|| height_points(height).to_string());
-            element.set_attr("customHeight", points.as_ref().map(|_| "1"));
+        let change_height =
+            height != old || manual != was_manual || (!hidden && original.height == Some(0.));
+        if change_height {
+            let points = (manual || height != usual).then(|| height_points(height).to_string());
             element.set_attr("ht", points.as_deref());
+            element.set_attr("customHeight", manual.then_some("1"));
         }
-        if hidden != was_hidden {
+        if hidden != was_hidden || (change_height && hidden && !original.hidden) {
             element.set_attr("hidden", hidden.then_some("1"));
         }
         if style != original.style {

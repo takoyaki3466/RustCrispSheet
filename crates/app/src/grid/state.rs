@@ -184,6 +184,8 @@ pub struct WorkspaceState {
     next_id: u64,
     untitled_counter: usize,
     pub editing: Option<EditState>,
+    /// 広い文章欄で編集しているか。編集が終われば `false` に戻る。
+    pub writing: bool,
     pub pending_commits: Vec<PendingCommit>,
     pub clipboard: Option<InternalClipboard>,
     pub notice: Option<Notice>,
@@ -236,6 +238,7 @@ impl WorkspaceState {
             next_id: 2,
             untitled_counter: 1,
             editing: None,
+            writing: false,
             pending_commits: Vec::new(),
             clipboard: None,
             notice: None,
@@ -867,7 +870,12 @@ impl WorkspaceState {
             },
             // 左右は文字の中を、複数行の上下は行の間を動く。どちらも入力欄に任せる。
             EditKey::Arrow(MoveDir::Left | MoveDir::Right) => EditKeyOutcome::PassToInput,
-            EditKey::Arrow(_) if edit.text.contains('\n') => EditKeyOutcome::PassToInput,
+            // 数式バーは1行で見せるので、上下は確定になる。
+            EditKey::Arrow(_)
+                if edit.origin != EditOrigin::FormulaBar && edit.text.contains('\n') =>
+            {
+                EditKeyOutcome::PassToInput
+            }
             EditKey::Arrow(dir) => match self.commit_edit() {
                 Ok(()) => {
                     self.move_arrow(dir, false, false);

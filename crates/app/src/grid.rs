@@ -4,6 +4,7 @@ pub mod batch;
 pub mod commands;
 pub mod document;
 pub mod fill;
+pub mod fit;
 pub mod geometry;
 pub mod m4;
 pub mod m5;
@@ -14,6 +15,7 @@ pub mod state;
 mod state_m4;
 pub mod style_ui;
 pub mod tsv;
+pub mod wrap;
 
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::BTreeMap;
@@ -89,6 +91,7 @@ actions!(
         ToggleUnderline,
         ToggleStrikethrough,
         OpenFormat,
+        OpenWriting,
         OpenFind,
         OpenReplace,
         ToggleFilter,
@@ -158,6 +161,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-u", ToggleUnderline, ws),
         KeyBinding::new("ctrl-5", ToggleStrikethrough, ws),
         KeyBinding::new("ctrl-1", OpenFormat, ws),
+        KeyBinding::new("ctrl-e", OpenWriting, ws),
         KeyBinding::new("ctrl-f", OpenFind, ws),
         KeyBinding::new("ctrl-h", OpenReplace, ws),
         KeyBinding::new("ctrl-shift-l", ToggleFilter, ws),
@@ -693,7 +697,11 @@ impl GridInteraction {
     }
 }
 
+/// 編集欄の1行の高さ。
+const EDIT_LINE: f32 = 20.;
+
 /// 表のキャンバスと、セル内の編集欄（編集中のみ）を組み立てる。
+/// 広い文章欄で編集しているときは、セルの上に編集欄を出さない。
 pub fn render_grid_canvas(
     ws: &WorkspaceState,
     interaction: &GridInteraction,
@@ -784,7 +792,7 @@ pub fn render_grid_canvas(
 
     // セル内編集欄を、選択セル（結合セルなら左上）の場所に重ねる。変換中の文字もここに出る（P11）。
     let (cw, ch) = interaction.content_size();
-    let editor_overlay = editing_in_cell.map(|edit| {
+    let editor_overlay = editing_in_cell.filter(|_| !ws.writing).map(|edit| {
         let rect = doc
             .sheet_view()
             .sizes
@@ -795,19 +803,27 @@ pub fn render_grid_canvas(
         cell_input.update(cx, |input, _| input.set_colors(theme.sub, theme.accent));
         let border_color = if edit.error.is_some() { theme.danger } else { theme.accent };
         let error_tip = edit.error.clone();
+        // 列の幅で折り返し、下へ広がる。下に入らなければ、上へずらす。
+        let lines = cell_input.read(cx).line_count() as f32;
+        let height = rect.height.max(lines * EDIT_LINE + 6.);
+        let top = rect.y.min(COL_HEADER_HEIGHT + ch - height).max(COL_HEADER_HEIGHT);
         div()
             .absolute()
             .left(px(rect.x.max(ROW_HEADER_WIDTH)))
-            .top(px(rect.y.max(COL_HEADER_HEIGHT)))
-            .min_w(px(rect.width.max(120.)))
+            .top(px(top))
+            .w(px(rect.width.max(120.)))
             // 右端のセルでは、理由の文が切れないように左へ寄せる。
             .when(error_tip.is_some(), |d| {
                 d.left(px(rect.x.min(ROW_HEADER_WIDTH + cw - 240.).max(ROW_HEADER_WIDTH)))
-                    .min_w(px(rect.width.max(240.)))
+                    .w(px(rect.width.max(240.)))
             })
+            // 欄の中を押したときに、表が確定しないようにする。
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .h(px(rect.height.max(26.)))
+                    .min_h(px(rect.height.max(26.)))
+                    .line_height(px(EDIT_LINE))
                     .px(px(6.))
                     .bg(theme.card)
                     .border_2()

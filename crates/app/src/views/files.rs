@@ -16,6 +16,7 @@ use crate::grid::batch::{
     LARGE_PASTE_CELLS, PasteBuilder, PasteControl, SYNC_SUMMARY_CELLS,
     selection_summary_cancelable_visible, snapshot_column_kinds, summary_rect_cells,
 };
+use crate::grid::fit::fit_rows;
 use crate::grid::m4::SYNC_FILTER_ROWS;
 use crate::grid::state::{CloseAction, ClosePlan, CloseTarget};
 use crate::log;
@@ -495,6 +496,8 @@ impl Root {
             cx.notify();
             return;
         }
+        // 打ってすぐ保存しても、中身に合わせた高さで書く。
+        fit_rows(&mut self.workspace.docs[doc_index], window);
         let doc = &self.workspace.docs[doc_index];
         let shared = doc.shared_file();
         let sheet = doc.active_sheet;

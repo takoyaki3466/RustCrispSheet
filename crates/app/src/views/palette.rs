@@ -184,6 +184,10 @@ impl Root {
             CommandId::OpenSort => self.workspace.open_sort_panel().err().map(|e| e.to_string()),
             CommandId::ToggleFilter => self.workspace.toggle_filter().err().map(|e| e.to_string()),
             CommandId::ClearFilter => self.workspace.clear_filter().err().map(|e| e.to_string()),
+            CommandId::OpenWriting => {
+                self.open_writing(window, cx);
+                return;
+            }
             CommandId::OpenFind => {
                 self.open_find_panel(false, window, cx);
                 return;
