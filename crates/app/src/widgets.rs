@@ -52,6 +52,7 @@ pub mod drawing {
     pub const NUMBER: &str = include_str!("../assets/icons/number.svg");
     pub const CHART: &str = include_str!("../assets/icons/chart.svg");
     pub const RULES: &str = include_str!("../assets/icons/rules.svg");
+    pub const HISTORY: &str = include_str!("../assets/icons/history.svg");
     pub const FORMULA: &str = include_str!("../assets/icons/formula.svg");
     pub const CODE: &str = include_str!("../assets/icons/code.svg");
     pub const LINK: &str = include_str!("../assets/icons/link.svg");

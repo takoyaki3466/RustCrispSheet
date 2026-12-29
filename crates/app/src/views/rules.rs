@@ -16,7 +16,10 @@ use crate::theme::Theme;
 use crate::views::Root;
 use crate::views::panels::{chip, section_title};
 use crate::views::rail::stack;
-use crate::widgets::{button, choices, glyph, icon_button, input_box, switch};
+use crate::widgets::{button, choices, glyph, icon_button, input_box, link, switch};
+
+/// 操作盤を開いたときに、すぐに変わる行を数える行数。これを超えると、頼まれてから数える。
+const COUNT_AT_ONCE: u32 = 100_000;
 
 /// CSV の区切り。
 pub(crate) const SEPARATORS: [(&str, char); 3] =
@@ -529,10 +532,36 @@ impl Root {
             self.workspace.side_panel = None;
         } else if let Some(style) = self.workspace.doc().csv_style() {
             let doc_id = self.workspace.doc().id;
-            self.workspace.csv_panel = Some(CsvPanel { doc_id, style });
+            self.workspace.csv_panel = Some(CsvPanel { doc_id, style, changed: None });
             self.workspace.side_panel = Some(SidePanel::Csv);
+            let rows = self.workspace.doc().read_book(|b| b.size(0).0);
+            if rows.is_some_and(|rows| rows <= COUNT_AT_ONCE) {
+                self.count_changed_rows(cx);
+            }
         }
         cx.notify();
+    }
+
+    /// 保存で変わる行を、裏で数える。
+    fn count_changed_rows(&self, cx: &mut Context<Self>) {
+        let doc = self.workspace.doc();
+        let (doc_id, sheet, file) = (doc.id, doc.active_sheet, doc.shared_file());
+        let task = cx.background_executor().spawn(async move {
+            let file = file.lock().ok()?;
+            Some((file.book.revision(), file.changed_rows(sheet)))
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(csv) = &mut this.workspace.csv_panel
+                    && csv.doc_id == doc_id
+                {
+                    csv.changed = found;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn csv_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -540,7 +569,25 @@ impl Root {
         let csv = self.workspace.csv_panel.as_ref()?;
         let doc = self.workspace.doc();
         let can_reopen = doc.path.is_some() && !doc.is_dirty() && self.file_job.is_none();
+        let changed = csv.changed.filter(|(revision, _)| *revision == doc.current_revision());
+        let count = match changed {
+            Some((_, Some(count))) => div().child(format!("{count} 行")).into_any_element(),
+            Some((_, None)) => div().child("すべての行").into_any_element(),
+            None => link("count-changed", "数える", &theme)
+                .on_click(cx.listener(|this, _, _, cx| this.count_changed_rows(cx)))
+                .into_any_element(),
+        };
         let panel = stack("csv-panel")
+            .when(doc.path.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_size(px(13.))
+                        .child("保存で変わる行")
+                        .child(count),
+                )
+            })
             .child(section_title("文字コード", &theme))
             .child(choices(2).children(Charset::CHOICES.into_iter().enumerate().map(
                 |(i, charset)| {

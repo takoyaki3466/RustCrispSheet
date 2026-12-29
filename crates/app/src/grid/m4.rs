@@ -189,8 +189,17 @@ pub struct SortPanelState {
     pub has_header: bool,
     pub case_sensitive: bool,
     pub keys: Vec<sort::Key>,
-    /// 選択範囲に含まれる結合セル（P8：実行前に知らせて解除を提案する）。
-    pub blocking_merges: Vec<Area>,
+    /// 並べると分かれる結合と、それを調べたときの設定（N6：並べる前に見せる）。
+    pub breaks: Option<SortBreaks>,
+}
+
+/// 並べ替えで分かれる結合。設定を変えたら、調べ直すまで使わない。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortBreaks {
+    pub merges: Vec<Area>,
+    pub keys: Vec<sort::Key>,
+    pub has_header: bool,
+    pub case_sensitive: bool,
 }
 
 impl SortPanelState {
@@ -198,13 +207,26 @@ impl SortPanelState {
         let area = detect_table_area(book, sheet, selection);
         let has_header = infer_has_header(book, sheet, area);
         let default_col = active.column.clamp(area.first.column, area.last.column);
-        let blocking_merges = book.merges(sheet).intersecting(area);
         Self {
             area,
             has_header,
             case_sensitive: false,
             keys: vec![sort::Key { column: default_col, order: sort::Order::Ascending }],
-            blocking_merges,
+            breaks: None,
+        }
+    }
+
+    /// 今の設定で並べると分かれる結合。まだ調べていなければ空。
+    pub fn broken_merges(&self) -> &[Area] {
+        match &self.breaks {
+            Some(found)
+                if found.keys == self.keys
+                    && found.has_header == self.has_header
+                    && found.case_sensitive == self.case_sensitive =>
+            {
+                &found.merges
+            }
+            _ => &[],
         }
     }
 

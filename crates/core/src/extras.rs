@@ -547,6 +547,7 @@ impl Book {
     /// 高さを合わせる行を控える。測る前に次の変更が来ても、位置を合わせて残す。
     pub(crate) fn mark_unfit(&mut self, edits: &[Edit]) {
         self.needs_fit = true;
+        self.unfit_steps += 1;
         let mut found = std::mem::take(&mut self.unfit);
         let mut moved = false;
         for change in edits.iter().filter_map(Edit::structure) {
@@ -563,7 +564,19 @@ impl Book {
     pub(crate) fn clear_unfit(&mut self) {
         self.needs_fit = false;
         self.unmeasured = false;
+        self.unfit_steps = 0;
         self.unfit.clear();
+    }
+
+    /// 元に戻した操作が、前の操作の分も一緒に合わせていたら、その行を測り直す。
+    pub(crate) fn mark_undone(&mut self, step: &Step) {
+        self.clear_unfit();
+        let mut rows = step.refit.clone();
+        for change in step.edits.iter().rev().filter_map(Edit::inverse_structure) {
+            move_unfit(&mut rows, &change);
+        }
+        self.needs_fit = !rows.is_empty();
+        self.unfit = rows;
     }
 
     fn collect_fit_rows(&self, edit: &Edit, found: &mut Unfit) {
@@ -606,6 +619,7 @@ impl Book {
 
     /// 測った行の高さを入れ、直前の履歴に書き足す。版番号とやり直しの一覧は変えない。
     pub fn fit_rows(&mut self, heights: &[(usize, u32, f32)]) {
+        let shared = self.unfit_steps > 1;
         self.clear_unfit();
         let mut by_sheet: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
         for &(sheet, row, height) in heights {
@@ -636,6 +650,11 @@ impl Book {
             && let Some(step) = self.history.last_mut()
         {
             step.edits.extend(edits);
+            if shared {
+                for &(sheet, row, _) in heights {
+                    step.refit.entry(sheet).or_default().insert(row);
+                }
+            }
         }
     }
 
@@ -793,6 +812,60 @@ impl Book {
         self.sort_inner(sheet, area, keys, options, true)
     }
 
+    /// 結合セルを保ったまま範囲を並べ替える。
+    /// 値・結合・書式とも1回の「元に戻す」で完全に戻る。
+    pub fn sort_merged(
+        &mut self,
+        sheet: usize,
+        area: Area,
+        keys: &[sort::Key],
+        options: sort::Options,
+    ) -> std::result::Result<(), SortExecError> {
+        let planned = sort::plan_merged(self, sheet, area, keys, options, self.merges(sheet))?;
+        let changes = self.validated_changes(sheet, planned.plan.cells.clone())?;
+
+        let before_extras = self.extras(sheet).clone();
+        let mut after_extras = before_extras.clone();
+        permute_styles(before_extras.style(), &mut after_extras.style, &planned.plan);
+        if planned.plan.area.first.row < planned.plan.area.last.row {
+            after_extras.merges.remove(planned.plan.area);
+            for merged in planned.merges {
+                let _ = after_extras.merges.add(merged);
+            }
+        }
+        let extras_changed = after_extras != before_extras;
+
+        if changes.is_empty() && !extras_changed {
+            return Ok(());
+        }
+
+        let mut edits = Vec::new();
+        if !changes.is_empty() {
+            edits.push(Edit::Cells { sheet, changes });
+        }
+        if extras_changed {
+            edits.push(Edit::Extras(ExtrasEdit::Sheet {
+                sheet,
+                before: before_extras.into(),
+                after: after_extras.into(),
+            }));
+        }
+        self.perform_many("並べ替え", edits)?;
+        Ok(())
+    }
+
+    /// 結合セルを保って並べ替えたとき、行が離れて元の形に戻せなくなる結合（元の場所）を調べる。
+    pub fn sort_breaks(
+        &self,
+        sheet: usize,
+        area: Area,
+        keys: &[sort::Key],
+        options: sort::Options,
+    ) -> std::result::Result<Vec<Area>, SortExecError> {
+        let planned = sort::plan_merged(self, sheet, area, keys, options, self.merges(sheet))?;
+        Ok(planned.breaks)
+    }
+
     fn sort_inner(
         &mut self,
         sheet: usize,
@@ -920,6 +993,16 @@ impl Book {
             after.style.apply(Area::cell(at), &patch);
         }
         Some(ExtrasEdit::Sheet { sheet, before: before.into(), after: after.into() })
+    }
+
+    /// 書式が、セルの折り返しだけか。何もないときも `true`。改行を入れると自動で付き、消しても残る。
+    pub fn has_only_wrap(&self, sheet: usize) -> bool {
+        let style = self.style(sheet);
+        let wrapped = CellStyle { wrap: true, ..CellStyle::default() };
+        *style.default_style() == CellStyle::default()
+            && style.row_styles().is_empty()
+            && style.styled_columns().is_empty()
+            && style.cell_styles().values().all(|look| **look == wrapped)
     }
 
     pub(crate) fn prepare_extras_for(&self, edit: &Edit) -> Option<ExtrasEdit> {
@@ -1726,5 +1809,313 @@ mod tests {
         assert_eq!(book.style(0).get(Pos::new(1, 1)).fill, None);
         assert_eq!(book.value(99, Pos::new(1, 1)), Value::Empty);
         assert!(book.extras(99).is_empty());
+    }
+
+    fn pos(text: &str) -> Pos {
+        Pos::parse(text).unwrap()
+    }
+
+    fn area(text: &str) -> Area {
+        Area::parse(text).unwrap()
+    }
+
+    fn sheet_snapshot(book: &Book, sheet: usize) -> (u64, Vec<(Pos, Cell, Value)>, SheetExtras) {
+        let mut cells = Vec::new();
+        book.visit_rows(sheet, |row, used| {
+            for item in used {
+                let at = Pos::new(row, item.column);
+                cells.push((at, item.cell.clone(), book.value(sheet, at)));
+            }
+            true
+        });
+        (book.revision(), cells, book.extras(sheet).clone())
+    }
+
+    #[test]
+    fn sort_merged_handles_vertical_horizontal_rect_formulas_styles_and_undo() {
+        let mut book = Book::new();
+        // 見出し（1行目）＋データ（2〜5行目）。
+        // A2:B3 は四角結合（値 "B"）、A4:B4 は横結合（値 "A"）、A5:B5 は結合なし。
+        // C列は数値、D列は数式（相対参照）。
+        book.set_cells(
+            0,
+            "準備",
+            vec![
+                (pos("A1"), Cell::from(Content::Text("区分".into()))),
+                (pos("C1"), Cell::from(Content::Text("順".into()))),
+                (pos("D1"), Cell::from(Content::Text("式".into()))),
+                (pos("A2"), Cell::from(Content::Text("B".into()))),
+                (pos("C2"), Cell::from(Content::Number(30.0))),
+                (pos("D2"), Cell::from(Content::Formula("=C2*10".into()))),
+                (pos("C3"), Cell::from(Content::Number(10.0))),
+                (pos("D3"), Cell::from(Content::Formula("=C3*10".into()))),
+                (pos("A4"), Cell::from(Content::Text("A".into()))),
+                (pos("C4"), Cell::from(Content::Number(20.0))),
+                (pos("D4"), Cell::from(Content::Formula("=C4*10".into()))),
+                (pos("A5"), Cell::from(Content::Text("C".into()))),
+                (pos("B5"), Cell::from(Content::Text("単独".into()))),
+                (pos("C5"), Cell::from(Content::Number(40.0))),
+                (pos("D5"), Cell::from(Content::Formula("=C5*10".into()))),
+            ],
+        )
+        .unwrap();
+        book.merge_cells(0, area("A1:B1")).unwrap();
+        book.merge_cells(0, area("A2:B3")).unwrap();
+        book.merge_cells(0, area("A4:B4")).unwrap();
+        let red = Color::new(255, 0, 0);
+        let green = Color::new(0, 200, 0);
+        book.apply_style(
+            0,
+            area("C3:C3"),
+            &StylePatch { fill: Some(Some(green)), ..Default::default() },
+        )
+        .unwrap();
+        book.apply_style(
+            0,
+            area("C4:C4"),
+            &StylePatch { fill: Some(Some(red)), ..Default::default() },
+        )
+        .unwrap();
+
+        let opts = sort::Options { has_header: true, case_sensitive: false };
+        let before = sheet_snapshot(&book, 0);
+
+        // 1) A列昇順・C列昇順：A4:B4("A") → A2:B3("B", 10, 30) → A5("C")。結合は壊れない。
+        let keys_keep = [
+            sort::Key { column: 1, order: sort::Order::Ascending },
+            sort::Key { column: 3, order: sort::Order::Ascending },
+        ];
+        let breaks_keep = book.sort_breaks(0, area("A1:D5"), &keys_keep, opts).unwrap();
+        assert!(breaks_keep.is_empty());
+        book.sort_merged(0, area("A1:D5"), &keys_keep, opts).unwrap();
+        assert_eq!(book.undo_label(), Some("並べ替え"));
+        assert_eq!(book.merges(0).all(), &[area("A1:B1"), area("A2:B2"), area("A3:B4")]);
+        assert_eq!(book.value(0, pos("A2")), Value::Text("A".into()));
+        assert_eq!(book.value(0, pos("B2")), Value::Empty);
+        assert_eq!(book.value(0, pos("A3")), Value::Text("B".into()));
+        assert_eq!(book.value(0, pos("A4")), Value::Empty);
+        assert_eq!(book.value(0, pos("C3")), Value::Number(10.0));
+        assert_eq!(book.value(0, pos("C4")), Value::Number(30.0));
+        assert_eq!(book.style(0).get(pos("C2")).fill, Some(red));
+        assert_eq!(book.style(0).get(pos("C3")).fill, Some(green));
+        assert_eq!(book.formula(0, pos("D3")).as_deref(), Some("=C3*10"));
+        assert_eq!(book.value(0, pos("D3")), Value::Number(100.0));
+        let after_keep = sheet_snapshot(&book, 0);
+
+        // 1回の「元に戻す」「やり直す」で値・結合・書式とも完全に戻る。
+        book.undo().unwrap();
+        assert_eq!(sheet_snapshot(&book, 0), before);
+        book.redo().unwrap();
+        assert_eq!(sheet_snapshot(&book, 0), after_keep);
+        book.undo().unwrap();
+
+        // 2) C列昇順：A2:B3 の2行（C=30, 10）が 2行目と4行目に離れる。
+        let keys_split = [sort::Key { column: 3, order: sort::Order::Ascending }];
+        let breaks_split = book.sort_breaks(0, area("A1:D5"), &keys_split, opts).unwrap();
+        assert_eq!(breaks_split, vec![area("A2:B3")]);
+        book.sort_merged(0, area("A1:D5"), &keys_split, opts).unwrap();
+        // 四角結合 A2:B3 は1行ずつに割れて横結合 A2:B2 と A4:B4 になり、それぞれ左上に "B" が入る。
+        assert_eq!(
+            book.merges(0).all(),
+            &[area("A1:B1"), area("A2:B2"), area("A3:B3"), area("A4:B4")]
+        );
+        assert_eq!(book.value(0, pos("A2")), Value::Text("B".into()));
+        assert_eq!(book.value(0, pos("B2")), Value::Empty);
+        assert_eq!(book.value(0, pos("A3")), Value::Text("A".into()));
+        assert_eq!(book.value(0, pos("A4")), Value::Text("B".into()));
+        assert_eq!(book.value(0, pos("B4")), Value::Empty);
+        assert_eq!(book.value(0, pos("A5")), Value::Text("C".into()));
+        assert_eq!(book.value(0, pos("B5")), Value::Text("単独".into()));
+        assert_eq!(book.value(0, pos("D2")), Value::Number(100.0));
+        assert_eq!(book.value(0, pos("D4")), Value::Number(300.0));
+
+        // 降順も確認。
+        let keys_desc = [sort::Key { column: 3, order: sort::Order::Descending }];
+        book.sort_merged(0, area("A1:D5"), &keys_desc, opts).unwrap();
+        assert_eq!(book.value(0, pos("C2")), Value::Number(40.0));
+        assert_eq!(book.value(0, pos("C5")), Value::Number(10.0));
+
+        book.undo().unwrap();
+        book.undo().unwrap();
+        assert_eq!(sheet_snapshot(&book, 0), before);
+    }
+
+    #[test]
+    fn sort_merged_formula_in_merge_and_random_tables_preserve_multiset_and_undo() {
+        // 結合の左上が数式の場合：分かれた先のそれぞれの左上に参照をずらして入る。
+        let mut fbook = Book::new();
+        fbook.type_text(0, pos("A1"), "=B1*2").unwrap();
+        fbook.type_text(0, pos("B1"), "30").unwrap();
+        fbook.type_text(0, pos("B2"), "10").unwrap();
+        fbook.type_text(0, pos("A3"), "=B3*2").unwrap();
+        fbook.type_text(0, pos("B3"), "20").unwrap();
+        fbook.merge_cells(0, area("A1:A2")).unwrap();
+
+        let keys = [sort::Key { column: 2, order: sort::Order::Ascending }];
+        assert_eq!(
+            fbook.sort_breaks(0, area("A1:B3"), &keys, sort::Options::default()).unwrap(),
+            vec![area("A1:A2")]
+        );
+        fbook.sort_merged(0, area("A1:B3"), &keys, sort::Options::default()).unwrap();
+        assert!(fbook.merges(0).is_empty());
+        assert_eq!(fbook.formula(0, pos("A1")).as_deref(), Some("=B1*2"));
+        assert_eq!(fbook.value(0, pos("A1")), Value::Number(20.0));
+        assert_eq!(fbook.formula(0, pos("A2")).as_deref(), Some("=B2*2"));
+        assert_eq!(fbook.value(0, pos("A2")), Value::Number(40.0));
+        assert_eq!(fbook.formula(0, pos("A3")).as_deref(), Some("=B3*2"));
+        assert_eq!(fbook.value(0, pos("A3")), Value::Number(60.0));
+
+        // 乱数の表：結合を含む様々な表で「値の集まりが保たれる・元に戻すと等しい・breaks が実結果と一致」。
+        let logical_rows = |book: &Book, r1: u32, r2: u32, c1: u32, c2: u32| -> Vec<Vec<String>> {
+            let merges = book.merges(0);
+            let mut rows: Vec<Vec<String>> = (r1..=r2)
+                .map(|r| {
+                    (c1..=c2)
+                        .map(|c| {
+                            let at = Pos::new(r, c);
+                            let origin = merges.find(at).map_or(at, |m| m.first);
+                            format!("{:?}", book.value(0, origin))
+                        })
+                        .collect()
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+
+        for seed in 1u64..=25 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7;
+            let mut next = |limit: u32| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % u64::from(limit)) as u32
+            };
+
+            let mut book = Book::new();
+            let has_header = next(2) == 1;
+            let data_first = if has_header { 2u32 } else { 1u32 };
+            let rows = 8u32;
+            let cols = 4u32;
+            if has_header {
+                for c in 1..=cols {
+                    book.type_text(0, Pos::new(1, c), &format!("H{c}")).unwrap();
+                }
+            }
+            // 重ならない縦・横・四角の結合をランダムに配置。
+            for _ in 0..5 {
+                let r1 = data_first + next(rows - data_first + 1);
+                let c1 = 1 + next(cols);
+                let r2 = (r1 + next(3)).min(rows);
+                let c2 = (c1 + next(2)).min(cols);
+                let m = Area { first: Pos::new(r1, c1), last: Pos::new(r2, c2) };
+                if m.first != m.last {
+                    let _ = book.merge_cells(0, m);
+                }
+            }
+            // 結合の左上と非結合セルにランダムな値・書式を入れる。
+            for r in data_first..=rows {
+                for c in 1..=cols {
+                    let at = Pos::new(r, c);
+                    if let Some(m) = book.merges(0).find(at)
+                        && m.first != at
+                    {
+                        continue;
+                    }
+                    match next(5) {
+                        0 => {}
+                        1..=2 => {
+                            let v = next(6);
+                            book.type_text(0, at, &v.to_string()).unwrap();
+                        }
+                        _ => {
+                            let tag = format!("k{}", next(4));
+                            book.type_text(0, at, &tag).unwrap();
+                        }
+                    }
+                }
+                let tone = (next(200) + 20) as u8;
+                book.apply_style(
+                    0,
+                    Area { first: Pos::new(r, 1), last: Pos::new(r, cols) },
+                    &StylePatch {
+                        fill: Some(Some(Color::new(tone, tone, 240))),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+
+            let target = Area { first: Pos::new(1, 1), last: Pos::new(rows, cols) };
+            let k1 = sort::Key {
+                column: 1 + next(cols),
+                order: if next(2) == 0 { sort::Order::Ascending } else { sort::Order::Descending },
+            };
+            let k2 = sort::Key {
+                column: 1 + next(cols),
+                order: if next(2) == 0 { sort::Order::Ascending } else { sort::Order::Descending },
+            };
+            let keys: Vec<sort::Key> = if next(2) == 0 { vec![k1] } else { vec![k1, k2] };
+            let opts = sort::Options { has_header, case_sensitive: next(2) == 1 };
+
+            let before_snap = sheet_snapshot(&book, 0);
+            let before_multiset = logical_rows(&book, data_first, rows, 1, cols);
+            let before_shapes: Vec<(u32, u32)> = {
+                let mut v: Vec<(u32, u32)> = book
+                    .merges(0)
+                    .all()
+                    .iter()
+                    .map(|m| (m.last.row - m.first.row + 1, m.last.column - m.first.column + 1))
+                    .collect();
+                v.sort();
+                v
+            };
+
+            let breaks = book.sort_breaks(0, target, &keys, opts).unwrap();
+            book.sort_merged(0, target, &keys, opts).unwrap();
+
+            // 1) 行ごとの論理値の集まり（マルチセット）が保たれる。
+            assert_eq!(
+                logical_rows(&book, data_first, rows, 1, cols),
+                before_multiset,
+                "seed={seed}"
+            );
+            // 2) 結合の非左上セルはすべて空。
+            for &m in book.merges(0).all() {
+                for r in m.first.row..=m.last.row {
+                    for c in m.first.column..=m.last.column {
+                        let at = Pos::new(r, c);
+                        if at != m.first {
+                            assert_eq!(book.value(0, at), Value::Empty, "seed={seed} at={at}");
+                        }
+                    }
+                }
+            }
+            // 3) breaks が空なら元の結合の形（高さ・幅）の集まりと一致、非空なら異なる。
+            let after_shapes: Vec<(u32, u32)> = {
+                let mut v: Vec<(u32, u32)> = book
+                    .merges(0)
+                    .all()
+                    .iter()
+                    .map(|m| (m.last.row - m.first.row + 1, m.last.column - m.first.column + 1))
+                    .collect();
+                v.sort();
+                v
+            };
+            if breaks.is_empty() {
+                assert_eq!(after_shapes, before_shapes, "seed={seed}");
+            } else {
+                assert_ne!(after_shapes, before_shapes, "seed={seed}");
+            }
+
+            // 4) 1回の元に戻すで完全に戻り、やり直すで並べ替え後に戻る。
+            let after_snap = sheet_snapshot(&book, 0);
+            if after_snap != before_snap {
+                book.undo().unwrap();
+                assert_eq!(sheet_snapshot(&book, 0), before_snap, "seed={seed}");
+                book.redo().unwrap();
+                assert_eq!(sheet_snapshot(&book, 0), after_snap, "seed={seed}");
+            }
+        }
     }
 }

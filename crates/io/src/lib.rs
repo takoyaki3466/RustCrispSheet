@@ -2,9 +2,13 @@
 
 pub mod backup;
 pub mod csv;
+pub mod diff;
 pub mod error;
 pub mod file;
+pub mod journal;
+pub mod side;
 pub mod text;
+pub mod versions;
 pub mod xlsx;
 
 pub use error::{Error, Result, Watch};

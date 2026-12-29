@@ -12,6 +12,8 @@ pub enum SaveQuestion {
     Losses(Vec<String>),
     /// 開いた後に、ほかのアプリが変更した。
     ChangedOutside,
+    /// このフォルダに、変更履歴と版を残すか。
+    History,
 }
 
 /// 利用者が、承知のうえで保存すると答えたこと。1回の保存にだけ使い、次の保存では改めて確かめる。
@@ -21,6 +23,8 @@ pub struct SaveConsent {
     pub losses: Vec<String>,
     /// ほかのアプリの変更を上書きしてよい。
     pub overwrite: bool,
+    /// 変更履歴と版を残すか。まだ答えていなければ `None`。
+    pub history: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -225,7 +229,7 @@ mod tests {
             panic!("数式が失われることを知らせていない");
         };
         assert!(!csv.exists());
-        let consent = SaveConsent { losses, overwrite: false };
+        let consent = SaveConsent { losses, ..SaveConsent::default() };
         save(&mut file, &csv, 0, &consent, &watch).unwrap();
         assert_eq!(open(&csv).book.value(0, Pos::new(1, 1)), Value::Number(3.));
 

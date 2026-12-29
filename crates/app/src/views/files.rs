@@ -19,6 +19,7 @@ use crate::grid::batch::{
 use crate::grid::fit::fit_rows;
 use crate::grid::m4::SYNC_FILTER_ROWS;
 use crate::grid::state::{CloseAction, ClosePlan, CloseTarget};
+use crate::history;
 use crate::log;
 use crate::views::{PendingSave, Root};
 
@@ -200,6 +201,7 @@ impl Root {
                         } else {
                             root.sync_inputs(window, cx);
                             window.focus(&root.grid_focus, cx);
+                            root.look_for_outside_changes(cx);
                             if !notes.is_empty() {
                                 root.workspace.set_info(notes);
                             }
@@ -458,6 +460,7 @@ impl Root {
         match save.question {
             SaveQuestion::Losses(losses) => consent.losses = losses,
             SaveQuestion::ChangedOutside => consent.overwrite = true,
+            SaveQuestion::History => consent.history = Some(true),
         }
         self.save_to_path(save.doc_id, save.path, consent, window, cx);
     }
@@ -469,7 +472,7 @@ impl Root {
         cx.notify();
     }
 
-    fn save_to_path(
+    pub(crate) fn save_to_path(
         &mut self,
         doc_id: u64,
         path: PathBuf,
@@ -509,17 +512,23 @@ impl Root {
         cx.notify();
 
         let save_path = path.clone();
-        let task = cx.background_executor().spawn(async move {
+        let keeping = self.keeping();
+        let run = move || {
             let mut file = shared
                 .lock()
                 .map_err(|_| Error::Damaged("ブックの状態が壊れています".to_owned()))?;
-            files::save(&mut file, &save_path, sheet, &consent, &watch)
-        });
+            history::save(&mut file, &save_path, sheet, &consent, &keeping, &watch)
+        };
+        let task = cx.background_executor().spawn(async move { history::with_room(run) });
         self.poll_progress(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |root, window, cx| {
                 root.file_job = None;
+                let (result, trouble) = match result {
+                    Ok(saved) => (Ok(saved.outcome), saved.trouble),
+                    Err(error) => (Err(error), None),
+                };
                 match result {
                     Ok(SaveOutcome::Ask(question)) => {
                         let _ = root.flush_pending_inputs(window, cx);
@@ -534,6 +543,7 @@ impl Root {
                                 1,
                             );
                         }
+                        root.history.stale = true;
                         // 保存中に打たれて保留していた入力を反映する（反映されれば再び変更あり）。
                         let flush = root.flush_pending_inputs(window, cx);
                         if flush.is_err() {
@@ -543,6 +553,12 @@ impl Root {
                             root.advance_close_plan(window, cx);
                         } else {
                             root.workspace.set_info("保存しました");
+                        }
+                        if let Some(error) = trouble {
+                            log::failed("変更履歴", &error);
+                            root.workspace.set_error(format!(
+                                "保存しましたが、変更履歴を残せませんでした。{error}"
+                            ));
                         }
                         // 保存した内容の控えは、もう要らない。
                         root.write_backups(window, cx);
@@ -561,7 +577,7 @@ impl Root {
         .detach();
     }
 
-    fn poll_progress(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn poll_progress(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(80)).await;

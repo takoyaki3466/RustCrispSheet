@@ -11,7 +11,7 @@ use table_editor_core::{
 
 use crate::grid::commands::CommandContext;
 use crate::grid::m4::{
-    FilterPanelState, FindScopeKind, MergePromptState, SidePanel, SortPanelState,
+    FilterPanelState, FindScopeKind, MergePromptState, SidePanel, SortBreaks, SortPanelState,
     detect_table_area, plan_number_format,
 };
 use crate::grid::state::WorkspaceState;
@@ -23,6 +23,10 @@ pub struct FilterStatus {
     pub has_conditions: bool,
     pub hidden_count: usize,
     pub total_data_rows: usize,
+}
+
+fn sort_while_saving() -> SortExecError {
+    SortExecError::Edit(EditError::Engine("保存中のため変更できません".to_owned()))
 }
 
 impl WorkspaceState {
@@ -294,7 +298,7 @@ impl WorkspaceState {
         Ok(())
     }
 
-    /// 1クリックの昇順・降順並べ替え。結合セルがあれば実行せず、解除を提案するパネルを開く（P8）。
+    /// 1クリックの昇順・降順並べ替え。分かれる結合があれば、並べずに見せて確かめる（N6）。
     pub fn quick_sort(&mut self, order: sort::Order) -> Result<bool, SortExecError> {
         self.commit_before_action()?;
         let doc = self.doc();
@@ -304,84 +308,67 @@ impl WorkspaceState {
         let Some(mut panel) =
             doc.read_book(|b| SortPanelState::from_selection(b, sheet, area, active))
         else {
-            return Err(SortExecError::Edit(EditError::Engine(
-                "保存中のため変更できません".to_owned(),
-            )));
+            return Err(sort_while_saving());
         };
         if let Some(first_key) = panel.keys.first_mut() {
             first_key.order = order;
         }
-        if !panel.blocking_merges.is_empty() {
-            self.sort_panel = Some(panel);
-            self.side_panel = Some(SidePanel::Sort);
-            self.set_error(
-                "選択範囲に結合セルがあるため並べ替えできません。結合を解除してからやり直してください",
-            );
-            return Ok(false);
-        }
         self.sort_panel = Some(panel);
-        self.execute_sort()?;
-        Ok(true)
+        self.execute_sort()
     }
 
-    /// 現在の `sort_panel` の設定で並べ替えを実行する。
-    pub fn execute_sort(&mut self) -> Result<(), SortExecError> {
+    /// 現在の `sort_panel` の設定で並べ替える。結合の値は、範囲のすべての行が持つものとして扱う。
+    /// 分かれる結合があれば、並べずに `false` を返す。
+    pub fn execute_sort(&mut self) -> Result<bool, SortExecError> {
+        self.run_sort(false)
+    }
+
+    /// 分かれる結合があっても並べ替える。
+    pub fn execute_sort_anyway(&mut self) -> Result<bool, SortExecError> {
+        self.run_sort(true)
+    }
+
+    fn run_sort(&mut self, anyway: bool) -> Result<bool, SortExecError> {
         self.commit_before_action()?;
-        let Some(panel) = self.sort_panel.clone() else {
-            return Ok(());
-        };
+        let Some(panel) = self.sort_panel.clone() else { return Ok(false) };
         let sheet = self.doc().active_sheet;
-        let Some(res) =
-            self.doc_mut().write_book(|b| b.sort(sheet, panel.area, &panel.keys, panel.options()))
-        else {
-            return Err(SortExecError::Edit(EditError::Engine(
-                "保存中のため変更できません".to_owned(),
-            )));
-        };
-        match res {
-            Ok(()) => {
-                self.hidden_cache.invalidate();
-                self.side_panel = None;
-                self.sort_panel = None;
-                self.set_info("並べ替えました");
-                Ok(())
-            }
-            Err(SortExecError::Sort(sort::SortError::HasMerges { merges, reason })) => {
-                if let Some(p) = &mut self.sort_panel {
-                    p.blocking_merges = merges.clone();
+        let (area, keys, options) = (panel.area, &panel.keys, panel.options());
+        let merged = self
+            .doc()
+            .read_book(|b| !b.merges(sheet).intersecting(area).is_empty())
+            .ok_or_else(sort_while_saving)?;
+        let done = if merged {
+            let found = self.doc().read_book(|b| b.sort_breaks(sheet, area, keys, options));
+            match found.ok_or_else(sort_while_saving)? {
+                Ok(merges) if !merges.is_empty() && !anyway => {
+                    if let Some(panel) = &mut self.sort_panel {
+                        panel.breaks = Some(SortBreaks {
+                            merges,
+                            keys: panel.keys.clone(),
+                            has_header: panel.has_header,
+                            case_sensitive: panel.case_sensitive,
+                        });
+                    }
+                    self.side_panel = Some(SidePanel::Sort);
+                    return Ok(false);
                 }
-                self.side_panel = Some(SidePanel::Sort);
-                self.set_error(reason.clone());
-                Err(SortExecError::Sort(sort::SortError::HasMerges { merges, reason }))
+                Ok(_) => self.doc_mut().write_book(|b| b.sort_merged(sheet, area, keys, options)),
+                Err(error) => Some(Err(error)),
             }
-            Err(err) => {
-                self.set_error(err.to_string());
-                Err(err)
-            }
+        } else {
+            self.doc_mut().write_book(|b| b.sort(sheet, area, keys, options))
+        };
+        if let Err(error) = done.ok_or_else(sort_while_saving)? {
+            // 範囲からはみ出す結合など。範囲を選び直せるように、操作盤を開いておく。
+            self.side_panel = Some(SidePanel::Sort);
+            self.set_error(error.to_string());
+            return Err(error);
         }
-    }
-
-    /// 結合セルを解除してから並べ替えを実行する（P8 の提案ボタン）。
-    pub fn unmerge_and_execute_sort(&mut self) -> Result<(), SortExecError> {
-        self.commit_before_action()?;
-        let Some(panel) = self.sort_panel.clone() else {
-            return Ok(());
-        };
-        let sheet = self.doc().active_sheet;
-        let Some(res) = self
-            .doc_mut()
-            .write_book(|b| b.sort_unmerging(sheet, panel.area, &panel.keys, panel.options()))
-        else {
-            return Err(SortExecError::Edit(EditError::Engine(
-                "保存中のため変更できません".to_owned(),
-            )));
-        };
-        res?;
         self.hidden_cache.invalidate();
         self.side_panel = None;
         self.sort_panel = None;
-        self.set_info("結合を解除して並べ替えました");
-        Ok(())
+        self.set_info("並べ替えました");
+        Ok(true)
     }
 
     // ---- フィルター ----
@@ -848,21 +835,17 @@ mod tests {
         // 確認後に消去して結合（1回の元に戻すで戻る）。
         ws.confirm_merge_cells(true).unwrap();
 
-        // 結合を含む範囲を並べ替えようとすると、実行前に知らせて解除を提案する（P8）。
+        // 横だけの結合は行と一緒に動くので、確かめずに並べる（N6）。
         ws.select_cell(Pos::new(1, 1), false);
         ws.select_cell(Pos::new(4, 2), true);
         let sorted = ws.quick_sort(sort::Order::Ascending).unwrap();
-        assert!(!sorted);
-        assert_eq!(ws.side_panel, Some(SidePanel::Sort));
-        assert!(!ws.sort_panel.as_ref().unwrap().blocking_merges.is_empty());
-
-        // 「結合を解除して並べ替える」を実行。
-        ws.unmerge_and_execute_sort().unwrap();
-        // 解除と並べ替えは、1回の「元に戻す」で一緒に戻る。
+        assert!(sorted);
+        assert!(ws.sort_panel.is_none());
+        let merged =
+            |ws: &WorkspaceState| ws.doc().read_book(|b| b.merges(0).all().to_vec()).unwrap();
+        assert_eq!(merged(&ws), [Area { first: Pos::new(2, 1), last: Pos::new(2, 2) }]);
         ws.undo().unwrap();
-        assert!(!ws.doc().read_book(|b| b.merges(0).is_empty()).unwrap());
-        ws.redo().unwrap();
-        assert!(ws.doc().read_book(|b| b.merges(0).is_empty()).unwrap());
+        ws.unmerge_selection().unwrap();
         assert_eq!(
             ws.doc().read_book(|b| b.value(0, Pos::new(1, 1))).unwrap(),
             Value::Text("部署".into())
@@ -1077,5 +1060,50 @@ mod tests {
             Value::Number(888.)
         );
         assert_eq!(ws.doc().read_book(|b| b.value(0, Pos::new(6, 2))).unwrap(), Value::Empty);
+    }
+
+    #[test]
+    fn sorting_shows_the_merges_that_would_split() {
+        let mut ws = WorkspaceState::new();
+        for (row, name, count) in [(1, "b", "1"), (2, "", "4"), (3, "a", "2"), (4, "", "3")] {
+            set_cell(&mut ws, row, 1, name);
+            set_cell(&mut ws, row, 2, count);
+        }
+        for first in [1, 3] {
+            ws.select_cell(Pos::new(first, 1), false);
+            ws.select_cell(Pos::new(first + 1, 1), true);
+            ws.confirm_merge_cells(false).unwrap();
+        }
+        let column = |ws: &WorkspaceState, column| -> Vec<String> {
+            let shown =
+                |b: &table_editor_core::Book, row| b.value(0, Pos::new(row, column)).to_string();
+            ws.doc().read_book(|b| (1..=4).map(|row| shown(b, row)).collect()).unwrap()
+        };
+        let whole = |ws: &mut WorkspaceState, active| {
+            ws.select_cell(Pos::new(1, active), false);
+            ws.select_cell(Pos::new(4, 3 - active), true);
+        };
+        // 結合の列で並べると、まとまったまま動く。
+        whole(&mut ws, 1);
+        assert!(ws.quick_sort(sort::Order::Ascending).unwrap());
+        assert_eq!(column(&ws, 1), ["a", "", "b", ""]);
+        assert_eq!(column(&ws, 2), ["2", "3", "1", "4"]);
+        ws.undo().unwrap();
+
+        // 数の列で並べると「b」が分かれる。先に見せて、確かめてから並べる。
+        whole(&mut ws, 2);
+        assert!(!ws.quick_sort(sort::Order::Ascending).unwrap());
+        assert_eq!(column(&ws, 2), ["1", "4", "2", "3"]);
+        let panel = ws.sort_panel.as_mut().unwrap();
+        assert_eq!(panel.broken_merges(), [Area { first: Pos::new(1, 1), last: Pos::new(2, 1) }]);
+        panel.toggle_order(0);
+        assert!(panel.broken_merges().is_empty());
+        panel.toggle_order(0);
+        assert!(ws.execute_sort_anyway().unwrap());
+        assert_eq!(column(&ws, 1), ["b", "a", "", "b"]);
+        assert_eq!(column(&ws, 2), ["1", "2", "3", "4"]);
+        ws.undo().unwrap();
+        assert_eq!(column(&ws, 1), ["b", "", "a", ""]);
+        assert_eq!(ws.doc().read_book(|b| b.merges(0).all().len()).unwrap(), 2);
     }
 }

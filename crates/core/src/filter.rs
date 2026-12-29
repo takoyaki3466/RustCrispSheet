@@ -1,8 +1,9 @@
 //! フィルター。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use crate::address::{Axis, MAX_ROWS};
+use crate::address::{Axis, MAX_ROWS, Pos};
 use crate::book::{Book, Used};
 use crate::find::wildcard_matches;
 use crate::format;
@@ -124,27 +125,102 @@ impl Filter {
         let data_first = self.area.first.row + 1;
         let (rows_data, last_used) =
             self.collect_rows(book, sheet, |col| self.columns.contains_key(&col));
-        let effective_last = self.effective_last(last_used);
+        let wanted_cols: Vec<u32> = self.columns.keys().copied().collect();
+        let (col_merges, merge_last_used) = self.collect_col_merges(book, sheet, &wanted_cols);
+        let effective_last = self.effective_last(last_used.max(merge_last_used));
         if effective_last < data_first {
             return BTreeSet::new();
         }
 
-        // 上位・下位 N の境目を先に求める。
+        // 結合がなければそのままの速さで評価する。
+        if col_merges.is_empty() {
+            let thresholds: BTreeMap<u32, Option<f64>> = self
+                .columns
+                .iter()
+                .filter_map(|(&col, cond)| match cond {
+                    Condition::TopBottom { top, count, percent } => {
+                        let mut nums: Vec<f64> = rows_data
+                            .values()
+                            .filter_map(|cols| match cols.get(&col) {
+                                Some((Value::Number(n), _)) if !n.is_nan() => Some(*n),
+                                _ => None,
+                            })
+                            .collect();
+                        Some((col, compute_threshold(&mut nums, *top, *count, *percent)))
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            let empty_cell = (Value::Empty, None);
+            let mut hidden = BTreeSet::new();
+            for row in data_first..=effective_last {
+                let row_cols = rows_data.get(&row);
+                let matched = self.columns.iter().all(|(&col, cond)| {
+                    let (value, fmt) = row_cols.and_then(|m| m.get(&col)).unwrap_or(&empty_cell);
+                    let limit = thresholds.get(&col).copied().flatten();
+                    matches_with_threshold(value, fmt.as_deref(), cond, limit)
+                });
+                if !matched {
+                    hidden.insert(row);
+                }
+            }
+            return hidden;
+        }
+
+        // 上位・下位 N の境目を先に求める。結合の値は1回だけ数える。
         let thresholds: BTreeMap<u32, Option<f64>> = self
             .columns
             .iter()
             .filter_map(|(&col, cond)| match cond {
                 Condition::TopBottom { top, count, percent } => {
-                    let mut nums: Vec<f64> = rows_data
-                        .values()
-                        .filter_map(|cols| match cols.get(&col) {
-                            Some((Value::Number(n), _)) if !n.is_nan() => Some(*n),
-                            _ => None,
-                        })
-                        .collect();
+                    let merges = col_merges.get(&col).map(Vec::as_slice).unwrap_or(&[]);
+                    let mut nums = Vec::new();
+                    for m in merges {
+                        if m.first_row > effective_last {
+                            break;
+                        }
+                        if let Value::Number(n) = m.cell.0
+                            && !n.is_nan()
+                        {
+                            nums.push(n);
+                        }
+                    }
+                    let mut cursor = 0usize;
+                    for (&row, cols) in &rows_data {
+                        if row > effective_last {
+                            break;
+                        }
+                        if merge_at(merges, &mut cursor, row).is_some() {
+                            continue;
+                        }
+                        if let Some((Value::Number(n), _)) = cols.get(&col)
+                            && !n.is_nan()
+                        {
+                            nums.push(*n);
+                        }
+                    }
                     Some((col, compute_threshold(&mut nums, *top, *count, *percent)))
                 }
                 _ => None,
+            })
+            .collect();
+
+        struct ColCursor<'a> {
+            col: u32,
+            cond: &'a Condition,
+            merges: &'a [ColMerge],
+            cursor: usize,
+        }
+
+        let mut states: Vec<ColCursor<'_>> = self
+            .columns
+            .iter()
+            .map(|(&col, cond)| ColCursor {
+                col,
+                cond,
+                merges: col_merges.get(&col).map(Vec::as_slice).unwrap_or(&[]),
+                cursor: 0,
             })
             .collect();
 
@@ -152,26 +228,17 @@ impl Filter {
         let mut hidden = BTreeSet::new();
         for row in data_first..=effective_last {
             let row_cols = rows_data.get(&row);
-            let matched = self.columns.iter().all(|(&col, cond)| {
-                let (value, fmt) = row_cols.and_then(|m| m.get(&col)).unwrap_or(&empty_cell);
-                match cond {
-                    Condition::TopBottom { top, .. } => {
-                        let Some(limit) = thresholds.get(&col).copied().flatten() else {
-                            return false;
-                        };
-                        match value {
-                            Value::Number(n) if !n.is_nan() => {
-                                if *top {
-                                    *n >= limit
-                                } else {
-                                    *n <= limit
-                                }
-                            }
-                            _ => false,
-                        }
-                    }
-                    _ => matches_condition(value, fmt.as_deref(), cond),
-                }
+            let matched = states.iter_mut().all(|state| {
+                let (value, fmt) = if let Some(merged) =
+                    merge_at(state.merges, &mut state.cursor, row)
+                {
+                    (&merged.cell.0, &merged.cell.1)
+                } else {
+                    let (v, f) = row_cols.and_then(|m| m.get(&state.col)).unwrap_or(&empty_cell);
+                    (v, f)
+                };
+                let limit = thresholds.get(&state.col).copied().flatten();
+                matches_with_threshold(value, fmt.as_deref(), state.cond, limit)
             });
             if !matched {
                 hidden.insert(row);
@@ -190,19 +257,55 @@ impl Filter {
         }
         let data_first = self.area.first.row + 1;
         let (rows_data, last_used) = self.collect_rows(book, sheet, |col| col == column);
-        let effective_last = self.effective_last(last_used);
+        let (col_merges, merge_last_used) = self.collect_col_merges(book, sheet, &[column]);
+        let effective_last = self.effective_last(last_used.max(merge_last_used));
         if effective_last < data_first {
             return Vec::new();
         }
         let total_rows = (effective_last - data_first + 1) as usize;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut non_empty_seen = 0usize;
-        for cols in rows_data.values() {
-            if let Some((value, fmt)) = cols.get(&column) {
-                let text = format::display(value, fmt.as_deref());
+        let merges = col_merges.get(&column).map(Vec::as_slice).unwrap_or(&[]);
+        if merges.is_empty() {
+            for (&row, cols) in &rows_data {
+                if row > effective_last {
+                    break;
+                }
+                if let Some((value, fmt)) = cols.get(&column) {
+                    let text = format::display(value, fmt.as_deref());
+                    if !text.is_empty() {
+                        *counts.entry(text).or_insert(0) += 1;
+                        non_empty_seen += 1;
+                    }
+                }
+            }
+        } else {
+            for m in merges {
+                if m.first_row > effective_last {
+                    break;
+                }
+                let end = m.last_row.min(effective_last);
+                let span = (end - m.first_row + 1) as usize;
+                let text = format::display(&m.cell.0, m.cell.1.as_deref());
                 if !text.is_empty() {
-                    *counts.entry(text).or_insert(0) += 1;
-                    non_empty_seen += 1;
+                    *counts.entry(text).or_insert(0) += span;
+                    non_empty_seen += span;
+                }
+            }
+            let mut cursor = 0usize;
+            for (&row, cols) in &rows_data {
+                if row > effective_last {
+                    break;
+                }
+                if merge_at(merges, &mut cursor, row).is_some() {
+                    continue;
+                }
+                if let Some((value, fmt)) = cols.get(&column) {
+                    let text = format::display(value, fmt.as_deref());
+                    if !text.is_empty() {
+                        *counts.entry(text).or_insert(0) += 1;
+                        non_empty_seen += 1;
+                    }
                 }
             }
         }
@@ -370,6 +473,106 @@ impl Filter {
         }
         (rows, last_used)
     }
+
+    /// 対象列に重なる結合を列ごと・行の昇順に集める。全列フィルター用に結合末尾の最大行も返す。
+    fn collect_col_merges(
+        &self,
+        book: &Book,
+        sheet: usize,
+        wanted_cols: &[u32],
+    ) -> (BTreeMap<u32, Vec<ColMerge>>, u32) {
+        let merges = book.merges(sheet);
+        if merges.is_empty() {
+            return (BTreeMap::new(), self.area.first.row);
+        }
+        let data_first = self.area.first.row + 1;
+        let full_col = self.area.last.row == MAX_ROWS;
+        let mut by_col: BTreeMap<u32, Vec<ColMerge>> = BTreeMap::new();
+        let mut last_used = self.area.first.row;
+        for &m in merges.all() {
+            if m.last.row < data_first || m.first.row > self.area.last.row {
+                continue;
+            }
+            if m.last.column < self.area.first.column || m.first.column > self.area.last.column {
+                continue;
+            }
+            let lo = wanted_cols.partition_point(|&c| c < m.first.column);
+            let hi = wanted_cols.partition_point(|&c| c <= m.last.column);
+            if lo == hi && !full_col {
+                continue;
+            }
+            let (value, fmt) = cell_value_and_format(book, sheet, m.first);
+            let clipped_last = m.last.row.min(self.area.last.row);
+            if value != Value::Empty {
+                last_used = last_used.max(clipped_last);
+            }
+            if lo < hi {
+                let first_row = m.first.row.max(data_first);
+                let cell = Arc::new((value, fmt));
+                for &col in &wanted_cols[lo..hi] {
+                    by_col.entry(col).or_default().push(ColMerge {
+                        first_row,
+                        last_row: clipped_last,
+                        cell: Arc::clone(&cell),
+                    });
+                }
+            }
+        }
+        (by_col, last_used)
+    }
+}
+
+struct ColMerge {
+    first_row: u32,
+    last_row: u32,
+    cell: Arc<(Value, Option<Arc<str>>)>,
+}
+
+/// 行の昇順にカーソルを進め、`row` を含む結合があれば返す。
+fn merge_at<'a>(merges: &'a [ColMerge], cursor: &mut usize, row: u32) -> Option<&'a ColMerge> {
+    while *cursor < merges.len() && merges[*cursor].last_row < row {
+        *cursor += 1;
+    }
+    merges.get(*cursor).filter(|m| m.first_row <= row)
+}
+
+fn cell_value_and_format(book: &Book, sheet: usize, at: Pos) -> (Value, Option<Arc<str>>) {
+    let cell = book.cell(sheet, at);
+    let value = match &cell.content {
+        Content::Empty | Content::Formula(_) => book.value(sheet, at),
+        Content::Kept(kept) => kept.value.clone(),
+        Content::Number(n) => Value::Number(*n),
+        Content::Text(s) => Value::Text(s.clone()),
+        Content::Bool(b) => Value::Bool(*b),
+        Content::Error(e) => Value::Error(*e),
+    };
+    (value, cell.format)
+}
+
+fn matches_with_threshold(
+    value: &Value,
+    fmt: Option<&str>,
+    cond: &Condition,
+    limit: Option<f64>,
+) -> bool {
+    match cond {
+        Condition::TopBottom { top, .. } => {
+            let Some(limit) = limit else {
+                return false;
+            };
+            match value {
+                Value::Number(n) if !n.is_nan() => {
+                    if *top {
+                        *n >= limit
+                    } else {
+                        *n <= limit
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => matches_condition(value, fmt, cond),
+    }
 }
 
 fn used_value(item: &Used) -> Value {
@@ -495,7 +698,6 @@ fn shift_span_delete(start: u32, end: u32, at: u32, count: u32, limit: u32) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::address::Pos;
     use crate::book::Cell;
     use crate::value::ErrorKind;
 
@@ -637,5 +839,108 @@ mod tests {
         // 範囲の行をすべて削除 → フィルターが消える（false）。
         assert!(!filter.delete_lines(Axis::Rows, 2, 9));
         assert!(Filter::new(Area::cell(Pos::new(0, 1))).is_none());
+    }
+
+    #[test]
+    fn merged_cells_filter_values_conditions_top_and_after_row_insert() {
+        let mut book = Book::new();
+        // A1:C7 の表。A2:A4="関東"（縦結合）、A5:A6="関西"（縦結合）、A7="九州"。
+        // B2:B4=1000（表示形式付き・縦結合）、B5=800、B6=200、B7=500。
+        // C2="x", C3="y", C4="x", C5="x", C6="y", C7="x"。
+        book.set_cells(
+            0,
+            "準備",
+            vec![
+                (pos("A1"), Cell::from(Content::Text("地域".into()))),
+                (pos("B1"), Cell::from(Content::Text("額".into()))),
+                (pos("C1"), Cell::from(Content::Text("印".into()))),
+                (pos("A2"), Cell::from(Content::Text("関東".into()))),
+                (
+                    pos("B2"),
+                    Cell { content: Content::Number(1000.0), format: Some("#,##0".into()) },
+                ),
+                (pos("C2"), Cell::from(Content::Text("x".into()))),
+                (pos("C3"), Cell::from(Content::Text("y".into()))),
+                (pos("C4"), Cell::from(Content::Text("x".into()))),
+                (pos("A5"), Cell::from(Content::Text("関西".into()))),
+                (pos("B5"), Cell { content: Content::Number(800.0), format: Some("#,##0".into()) }),
+                (pos("C5"), Cell::from(Content::Text("x".into()))),
+                (pos("B6"), Cell { content: Content::Number(200.0), format: Some("#,##0".into()) }),
+                (pos("C6"), Cell::from(Content::Text("y".into()))),
+                (pos("A7"), Cell::from(Content::Text("九州".into()))),
+                (pos("B7"), Cell { content: Content::Number(500.0), format: Some("#,##0".into()) }),
+                (pos("C7"), Cell::from(Content::Text("x".into()))),
+            ],
+        )
+        .unwrap();
+        book.merge_cells(0, area("A2:A4")).unwrap();
+        book.merge_cells(0, area("A5:A6")).unwrap();
+        book.merge_cells(0, area("B2:B4")).unwrap();
+
+        let mut filter = Filter::new(area("A1:C7")).unwrap();
+
+        // 1) column_values：結合の値を範囲のすべての行が持つ（表示形式も左上のもの）。
+        assert_eq!(
+            filter.column_values(&book, 0, 1),
+            vec![
+                ValueCount { text: "九州".into(), count: 1 },
+                ValueCount { text: "関東".into(), count: 3 },
+                ValueCount { text: "関西".into(), count: 2 },
+            ]
+        );
+        assert_eq!(
+            filter.column_values(&book, 0, 2),
+            vec![
+                ValueCount { text: "1,000".into(), count: 3 },
+                ValueCount { text: "200".into(), count: 1 },
+                ValueCount { text: "500".into(), count: 1 },
+                ValueCount { text: "800".into(), count: 1 },
+            ]
+        );
+
+        // 2) 値フィルター：A="関東" なら 2〜4行目すべて残る。
+        filter.set_condition(1, Condition::Values(BTreeSet::from(["関東".into()])));
+        assert_eq!(filter.hidden_rows(&book, 0), BTreeSet::from([5, 6, 7]));
+
+        // 3) ほかの列の条件とは行ごとに「かつ」：A="関東" AND C="x" → 2行目と4行目だけ残る。
+        filter.set_condition(3, Condition::Values(BTreeSet::from(["x".into()])));
+        assert_eq!(filter.hidden_rows(&book, 0), BTreeSet::from([3, 5, 6, 7]));
+
+        // 4) 条件フィルター（数値比較）：B >= 800 → 2〜5行目が残る。
+        filter.clear_all();
+        filter.set_condition(
+            2,
+            Condition::Custom {
+                first: Rule::Number(NumberOp::GreaterOrEqual, 800.0),
+                second: None,
+            },
+        );
+        assert_eq!(filter.hidden_rows(&book, 0), BTreeSet::from([6, 7]));
+
+        // 5) 上位・下位は結合の値を1回だけ数える。
+        // B列のユニークな値は [1000(結合), 800, 200, 500]。上位2件は 1000 と 800 → 2〜5行目が残る。
+        filter.set_condition(2, Condition::TopBottom { top: true, count: 2, percent: false });
+        assert_eq!(filter.hidden_rows(&book, 0), BTreeSet::from([6, 7]));
+
+        // 下位2件は 200 と 500 → 6, 7行目だけ残る。
+        filter.set_condition(2, Condition::TopBottom { top: false, count: 2, percent: false });
+        assert_eq!(filter.hidden_rows(&book, 0), BTreeSet::from([2, 3, 4, 5]));
+
+        // 6) 行の挿入の後も、広がった結合とフィルター範囲が追従して正しく絞り込める。
+        filter.clear_all();
+        filter.set_condition(1, Condition::Values(BTreeSet::from(["関東".into()])));
+        book.set_filter(0, Some(filter)).unwrap();
+        // 3行目に2行挿入 → A2:A4 が A2:A6 に広がり、フィルター範囲は A1:C9 になる。
+        book.insert(0, Axis::Rows, 3, 2).unwrap();
+        assert_eq!(book.hidden_rows(0), BTreeSet::from([7, 8, 9]));
+        let counts = book.filter(0).unwrap().column_values(&book, 0, 1);
+        assert_eq!(
+            counts,
+            vec![
+                ValueCount { text: "九州".into(), count: 1 },
+                ValueCount { text: "関東".into(), count: 5 },
+                ValueCount { text: "関西".into(), count: 2 },
+            ]
+        );
     }
 }

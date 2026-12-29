@@ -1,17 +1,20 @@
 //! CSV と TSV の読み書き。編集していない欄は、元の文字のまま書き戻す（P1・P6）。
 
+mod keep;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
-use table_editor_core::format::display;
 use table_editor_core::input::{Input, exact};
 use table_editor_core::load::SheetInput;
 use table_editor_core::{Book, Cell, Content, Pos};
 
 use crate::error::{Error, Result, Watch};
 use crate::text::Charset;
+
+pub(crate) use keep::Source;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Newline {
@@ -257,16 +260,13 @@ pub(crate) fn read(
         _ if lf >= cr => Newline::Lf,
         _ => Newline::Cr,
     };
-    if fields.newlines.iter().filter(|count| **count > 0).count() > 1 {
-        notes.push("改行の種類が混ざっています。保存すると1種類にそろいます".into());
-    }
     let style = CsvStyle {
         charset,
         newline,
         separator,
         quote_all: any && quote_all,
         quote_empty: quote_empty && if any_empty { true } else { any && quote_all },
-        ends_with_newline: text.is_empty() || text.ends_with(['\n', '\r']),
+        ends_with_newline: !fields.unclosed && (text.is_empty() || text.ends_with(['\n', '\r'])),
         empty_columns: even.then_some(columns - used_columns),
         empty_rows: rows - used_rows,
     };
@@ -413,14 +413,7 @@ pub(crate) fn write(
             next += 1;
         }
         texts.clear();
-        texts.extend(cells.iter().filter_map(|used| {
-            let value = match &used.result {
-                Some(value) => Cow::Borrowed(value),
-                None => Cow::Owned(book_value(&used.cell.content)),
-            };
-            let text = display(&value, used.cell.format.as_deref());
-            (!text.is_empty()).then_some((used.column, text))
-        }));
+        texts.extend(keep::shown(cells));
         // 列の数が揃っていない表では、最後の値で行を終える。
         let end = width.unwrap_or(texts.last().map_or(0, |(column, _)| *column));
         compose(&mut line, &texts, end, style, &mut spans);
@@ -440,13 +433,7 @@ pub(crate) fn write(
         next += 1;
     }
     out.write_all(&bytes)?;
-    if let Some(first) = lost.first {
-        return Err(Error::Unencodable {
-            encoding: style.charset.name(),
-            count: lost.count,
-            first: first.to_string(),
-        });
-    }
+    lost.check(style.charset)?;
     watch.step(1.)
 }
 
@@ -616,7 +603,8 @@ mod tests {
     #[test]
     fn problems_are_noted() {
         assert_eq!(open(b"a,\"b\nc").notes.len(), 1);
-        assert_eq!(open(b"a\r\nb\nc\n").notes.len(), 1);
+        // 改行の混在は、保存でそのまま残るので知らせない。
+        assert!(open(b"a\r\nb\nc\n").notes.is_empty());
         let watch = Watch::default();
         watch.cancel();
         let result = read(b"a", "S", ',', CsvChoice::default(), &watch);

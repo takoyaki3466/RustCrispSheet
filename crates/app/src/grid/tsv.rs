@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::{Area, Book, Cell, Content, EditError, format, refs};
+use table_editor_core::{Area, Book, Cell, Content, EditError, format, merged, refs};
 
 /// 貼り付けで書き込むセル一覧と、貼り付け後の選択範囲。
 pub type PasteBatch = (Vec<(Pos, Cell)>, Area);
@@ -121,6 +121,8 @@ pub struct InternalClipboard {
     pub cells: Vec<(u32, u32, Cell)>,
     /// フィルター中のコピーで詰めたときの、元のシート行番号（空なら `source_area.first.row + dr`）。
     pub source_rows: Vec<u32>,
+    /// 元の範囲に結合があるときの、結合を1つと数えた格子（N6）。
+    pub grid: Option<Vec<Vec<(Pos, Cell)>>>,
     pub tsv: String,
     pub is_cut: bool,
 }
@@ -146,6 +148,30 @@ pub fn copy_area(
 
 /// フィルターで隠れた行を除き、見えている行だけをコピー・切り取りする。
 pub fn copy_area_visible(
+    book: &Book,
+    doc_id: u64,
+    sheet: usize,
+    area: Area,
+    is_cut: bool,
+    hidden: &BTreeSet<u32>,
+) -> InternalClipboard {
+    let mut clip = copy_cells(book, doc_id, sheet, area, is_cut, hidden);
+    if clip.source_rows.is_empty() && fits_grid(clip.rows, clip.cols) {
+        let last = Pos::new(area.first.row + clip.rows - 1, area.first.column + clip.cols - 1);
+        let copied = Area { first: area.first, last };
+        if !book.merges(sheet).intersecting(copied).is_empty() {
+            clip.grid = Some(merged::source_grid(book, sheet, copied));
+        }
+    }
+    clip
+}
+
+/// 結合を1つずつ数える貼り付けをする大きさか。
+fn fits_grid(rows: u32, cols: u32) -> bool {
+    u64::from(rows) * u64::from(cols) <= 200_000
+}
+
+fn copy_cells(
     book: &Book,
     doc_id: u64,
     sheet: usize,
@@ -238,6 +264,7 @@ pub fn copy_area_visible(
             source_rows: Vec::new(),
             tsv,
             is_cut,
+            grid: None,
         };
     }
 
@@ -325,6 +352,7 @@ pub fn copy_area_visible(
         source_rows,
         tsv,
         is_cut,
+        grid: None,
     }
 }
 
@@ -350,14 +378,137 @@ pub fn plan_paste_visible(
     internal: Option<&InternalClipboard>,
     hidden: &BTreeSet<u32>,
 ) -> Result<PasteBatch, EditError> {
+    let (writes, area) = plan_cells(book, doc_id, sheet, target, clipboard_text, internal, hidden)?;
+    // 結合の左上のほかに書くと、値が隠れて見えなくなる。
+    let merges = book.merges(sheet);
+    if !merges.intersecting(area).is_empty()
+        && writes
+            .iter()
+            .any(|(at, cell)| cell.content != Content::Empty && merged::origin(merges, *at) != *at)
+    {
+        return Err(EditError::Engine(
+            "貼り付ける先の結合の形が合いません。結合を解除してから貼り付けてください".to_owned(),
+        ));
+    }
+    Ok((writes, area))
+}
+
+fn plan_cells(
+    book: &Book,
+    doc_id: u64,
+    sheet: usize,
+    target: Area,
+    clipboard_text: &str,
+    internal: Option<&InternalClipboard>,
+    hidden: &BTreeSet<u32>,
+) -> Result<PasteBatch, EditError> {
     if let Some(clip) = internal
         && clip.tsv == clipboard_text
     {
         let move_cut = clip.is_cut && clip.source_doc_id == doc_id && clip.source_sheet == sheet;
+        if !move_cut
+            && hidden.is_empty()
+            && fits_grid(clip.rows, clip.cols)
+            && (clip.grid.is_some() || lands_on_merges(book, sheet, target, clip.rows, clip.cols))
+        {
+            let grid = clip.grid.clone().unwrap_or_else(|| {
+                let mut found: BTreeMap<(u32, u32), Cell> =
+                    clip.cells.iter().map(|(dr, dc, cell)| ((*dr, *dc), cell.clone())).collect();
+                (0..clip.rows)
+                    .map(|dr| {
+                        (0..clip.cols)
+                            .map(|dc| {
+                                let column = clip.source_area.first.column + dc;
+                                let cell = found.remove(&(dr, dc)).unwrap_or_default();
+                                (Pos::new(clip.original_row(dr), column), cell)
+                            })
+                            .collect()
+                    })
+                    .collect()
+            });
+            if let Some(plan) = plan_merged_paste(book, sheet, target, &grid)? {
+                return Ok(plan);
+            }
+        }
         return plan_internal_paste_visible(clip, target, move_cut, hidden);
     }
     let rows = parse_tsv(clipboard_text);
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0) as u32;
+    if hidden.is_empty()
+        && cols > 0
+        && fits_grid(rows.len() as u32, cols)
+        && lands_on_merges(book, sheet, target, rows.len() as u32, cols)
+    {
+        let home = target.first;
+        let grid: Vec<Vec<_>> = rows
+            .iter()
+            .cloned()
+            .map(|mut line| {
+                line.resize(cols as usize, String::new());
+                line.into_iter().map(|text| (home, Content::Text(text).into())).collect()
+            })
+            .collect();
+        // 仮のセルはすべて同じ場所から来たことにするので、元の形は確かめずに済む。
+        let plan = plan_merged_paste(book, sheet, target, &grid)?;
+        let read = |(at, cell): (Pos, Cell)| match cell.content {
+            Content::Text(text) => (at, book.read_input(sheet, at, &text)),
+            _ => (at, cell),
+        };
+        if let Some((writes, area)) = plan {
+            return Ok((writes.into_iter().map(read).collect(), area));
+        }
+    }
     plan_tsv_paste_visible(book, sheet, target, &rows, hidden)
+}
+
+/// 貼り付ける先に、結合があるか。
+fn lands_on_merges(book: &Book, sheet: usize, target: Area, rows: u32, cols: u32) -> bool {
+    let reach = Pos::new(
+        target.first.row.saturating_add(rows - 1).max(target.last.row).min(MAX_ROWS),
+        target.first.column.saturating_add(cols - 1).max(target.last.column).min(MAX_COLUMNS),
+    );
+    !book.merges(sheet).intersecting(Area { first: target.first, last: reach }).is_empty()
+}
+
+/// 結合したセルを1つと数えて貼り付ける（N6）。結合の左上にだけ書く。
+/// 行ごとに結合の形が違い、数えると列がずれるときは `None`。
+fn plan_merged_paste(
+    book: &Book,
+    sheet: usize,
+    target: Area,
+    grid: &[Vec<(Pos, Cell)>],
+) -> Result<Option<PasteBatch>, EditError> {
+    let first: Vec<u32> = grid.first().into_iter().flatten().map(|(at, _)| at.column).collect();
+    if grid.iter().any(|line| !line.iter().map(|(at, _)| at.column).eq(first.iter().copied())) {
+        return Ok(None);
+    }
+    // 広い範囲を選んでいるときだけ、繰り返して埋める。ちょうど割り切れないときは1回だけ貼る。
+    let whole = target.last.row == MAX_ROWS || target.last.column == MAX_COLUMNS;
+    let cells = if whole { Vec::new() } else { merged::cell_grid(book.merges(sheet), target) };
+    let (rows, cols) = (grid.len(), grid.iter().map(Vec::len).max().unwrap_or(0));
+    let tiles = rows > 0
+        && cols > 0
+        && cells.len() * cells.first().map_or(0, Vec::len) > 1
+        && cells.len().is_multiple_of(rows)
+        && cells.iter().all(|line| line.len().is_multiple_of(cols));
+    let tiles = tiles.then_some(target);
+    let writes = merged::plan_paste(book, sheet, grid, target.first, tiles);
+    if writes.len() < grid.iter().map(Vec::len).sum() {
+        return Err(EditError::OutOfRange);
+    }
+    let width = if tiles.is_some() { cells.first().map_or(0, Vec::len) } else { cols };
+    let mut lines = writes.chunks(width.max(1)).map(|line| line.iter().map(|(at, _)| at.column));
+    if let Some(first) = lines.next()
+        && lines.any(|line| !line.eq(first.clone()))
+    {
+        return Ok(None);
+    }
+    let merges = book.merges(sheet);
+    let area = writes.iter().map(|(at, _)| merged::span(merges, *at)).reduce(|a, b| Area {
+        first: Pos::new(a.first.row.min(b.first.row), a.first.column.min(b.first.column)),
+        last: Pos::new(a.last.row.max(b.last.row), a.last.column.max(b.last.column)),
+    });
+    Ok(Some((writes, area.unwrap_or(target))))
 }
 
 /// `start_row` から始めて隠れた行を飛ばし、`count` 本の可視行番号を集める。
@@ -619,5 +770,66 @@ mod tests {
         let rows = vec![vec!["a".into(), "b".into()]];
         let target = Area::cell(Pos::new(1, MAX_COLUMNS));
         assert_eq!(plan_tsv_paste(&book, 0, target, &rows), Err(EditError::OutOfRange));
+    }
+
+    #[test]
+    fn a_merge_counts_as_one_cell_when_pasting() {
+        let area = |text: &str| Area::parse(text).unwrap();
+        let mut book = Book::new();
+        for (at, text) in [("A1", "1"), ("B1", "=A1*2"), ("A3", "2"), ("B3", "=A3*2")] {
+            book.type_text(0, area(at).first, text).unwrap();
+        }
+        for merge in ["A1:A2", "B1:B2", "A3:A4", "B3:B4", "D1:D3", "D4:D6"] {
+            book.merge_cells(0, area(merge)).unwrap();
+        }
+        let shown = |writes: &[(Pos, Cell)]| -> Vec<String> {
+            writes.iter().map(|(at, cell)| format!("{at}={:?}", cell.content)).collect()
+        };
+        // 2行の結合から、3行の結合と、結合のない所へ。
+        let clip = copy_area(&book, 1, 0, area("B1:B4"), false);
+        let paste = |target: &str, clip: &InternalClipboard| {
+            plan_paste(&book, 1, 0, area(target), &clip.tsv, Some(clip)).unwrap()
+        };
+        let (writes, pasted) = paste("D1:D3", &clip);
+        assert_eq!(shown(&writes), ["D1=Formula(\"=C1*2\")", "D4=Formula(\"=C4*2\")"]);
+        assert_eq!(pasted, area("D1:D6"));
+        let (writes, _) = paste("F1", &clip);
+        assert_eq!(shown(&writes), ["F1=Formula(\"=E1*2\")", "F2=Formula(\"=E2*2\")"]);
+
+        // 1つのセルを、選んだ結合のすべてへ。
+        let clip = copy_area(&book, 1, 0, area("A1:A2"), false);
+        assert_eq!(shown(&paste("D1:D6", &clip).0), ["D1=Number(1.0)", "D4=Number(1.0)"]);
+
+        // ほかのアプリの文字。
+        let (writes, _) = plan_paste(&book, 1, 0, area("D1:D3"), "x\r\n5", None).unwrap();
+        assert_eq!(shown(&writes), ["D1=Text(\"x\")", "D4=Number(5.0)"]);
+    }
+
+    #[test]
+    fn uneven_merges_keep_their_columns() {
+        let area = |text: &str| Area::parse(text).unwrap();
+        let mut book = Book::new();
+        for (at, text) in [("A1", "1"), ("B1", "2"), ("B2", "3")] {
+            book.type_text(0, area(at).first, text).unwrap();
+        }
+        book.merge_cells(0, area("A1:A2")).unwrap();
+        book.merge_cells(0, area("H1:H2")).unwrap();
+        let clip = copy_area(&book, 1, 0, area("A1:B2"), false);
+        let paste = |book: &Book, target: &str| {
+            plan_paste(book, 1, 0, area(target), &clip.tsv, Some(&clip)).map(|(writes, _)| {
+                let filled = writes.iter().filter(|(_, cell)| cell.content != Content::Empty);
+                filled.map(|(at, cell)| format!("{at}={:?}", cell.content)).collect::<Vec<_>>()
+            })
+        };
+        for (target, [a, b, c]) in [("D1", ["D1", "E1", "E2"]), ("H1:H2", ["H1", "I1", "I2"])] {
+            let wanted = [
+                format!("{a}=Number(1.0)"),
+                format!("{b}=Number(2.0)"),
+                format!("{c}=Number(3.0)"),
+            ];
+            assert_eq!(paste(&book, target).unwrap(), wanted);
+        }
+        // 値が結合に隠れるときは、断る。
+        assert!(plan_paste(&book, 1, 0, area("H1"), "1\t2\r\n3\t4", None).is_err());
     }
 }

@@ -7,13 +7,14 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use table_editor_core::ColumnKind;
 
-use crate::csv::{CsvStyle, Newline};
+use crate::csv::{CsvStyle, Newline, Source};
 use crate::error::{Error, Result, Watch};
-use crate::file::{Document, Stamp, replace};
+use crate::file::{Document, MAX_FILE, Stamp, replace};
 use crate::text::Charset;
 
 /// 控えを置くフォルダ。
@@ -178,6 +179,14 @@ impl Found {
             document.stamp = Some(Stamp { modified, length, hash });
         }
         document.csv = read_style(&get);
+        // 元のファイルが控えを取ったときのままなら、変えていない行を書き戻すのに使う。
+        if let (Some(style), Some(path)) = (&document.csv, &document.path)
+            && document.changed_outside().is_ok_and(|changed| !changed)
+            && fs::metadata(path).is_ok_and(|data| data.len() <= MAX_FILE)
+            && let Ok(bytes) = fs::read(path)
+        {
+            document.source = Source::new(Arc::new(bytes), style, 0);
+        }
         for kind in get("kinds").unwrap_or_default().split_whitespace() {
             let mut parts = kind.split(':');
             let mut next = || parts.next()?.parse::<u32>().ok();

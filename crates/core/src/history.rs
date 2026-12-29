@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::address::{Axis, Pos};
 use crate::book::Cell;
 use crate::extras::ExtrasEdit;
+use crate::extras::Unfit;
 use crate::input::ColumnKind;
 use crate::layout::Structure;
 
@@ -103,6 +104,27 @@ impl Edit {
             Edit::MoveSheet { from, to } => Structure::MoveSheet { from: *from, to: *to },
         })
     }
+
+    /// この変更を元に戻したときの構造の変更。
+    pub fn inverse_structure(&self) -> Option<Structure> {
+        Some(match self {
+            Edit::Cells { .. } | Edit::Kind { .. } | Edit::Extras(_) => return None,
+            Edit::Insert { sheet, axis, at, count, .. } => {
+                Structure::Delete { sheet: *sheet, axis: *axis, at: *at, count: *count }
+            }
+            Edit::Delete { sheet, axis, at, count, .. } => {
+                Structure::Insert { sheet: *sheet, axis: *axis, at: *at, count: *count }
+            }
+            Edit::AddSheet { index, .. } => Structure::DeleteSheet { index: *index },
+            Edit::DeleteSheet { index, saved, .. } => {
+                Structure::AddSheet { index: *index, name: saved.name.clone() }
+            }
+            Edit::RenameSheet { index, before, .. } => {
+                Structure::RenameSheet { index: *index, name: before.clone() }
+            }
+            Edit::MoveSheet { from, to } => Structure::MoveSheet { from: *to, to: *from },
+        })
+    }
 }
 
 /// 利用者の1回の操作。
@@ -112,11 +134,13 @@ pub(crate) struct Step {
     pub edits: Vec<Edit>,
     pub before_revision: u64,
     pub after_revision: u64,
+    /// 前の操作の分も一緒に高さを合わせた行。元に戻したら、測り直す。
+    pub refit: Unfit,
 }
 
 impl Step {
     pub fn new(label: &'static str, edits: Vec<Edit>) -> Self {
-        Self { label, edits, before_revision: 0, after_revision: 0 }
+        Self { label, edits, before_revision: 0, after_revision: 0, refit: Unfit::new() }
     }
 }
 
@@ -149,6 +173,10 @@ impl History {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn next_revision(&self) -> u64 {
+        self.next_revision
     }
 
     pub fn take_undo(&mut self) -> Option<Step> {

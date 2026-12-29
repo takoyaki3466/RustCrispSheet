@@ -76,6 +76,7 @@ impl Root {
                 ],
                 "上書き",
             ),
+            SaveQuestion::History => return self.history_dialog(save, cx),
         };
         let doc_id = save.doc_id;
         centered(

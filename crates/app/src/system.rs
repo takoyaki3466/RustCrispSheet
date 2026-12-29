@@ -42,6 +42,16 @@ pub fn documents() -> PathBuf {
         .unwrap_or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default())
 }
 
+/// Windows の利用者名。
+pub fn user() -> String {
+    std::env::var("USERNAME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "利用者".to_owned())
+}
+
+/// このパソコンの名前。
+pub fn computer() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
 /// Windows の「透明効果」。読めなければ、オンと見なす。
 pub fn transparency_enabled() -> bool {
     let mut on = 1u32;

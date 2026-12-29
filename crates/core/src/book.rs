@@ -16,6 +16,7 @@ use crate::input::{ColumnKind, Input, interpret};
 use crate::layout::{Layout, Structure};
 use crate::load::Name;
 use crate::refs::{is_word, word_end};
+use crate::track::{ApplyNote, RevertNote, Tracker};
 use crate::value::{Content, Kept, Value};
 
 /// セルの中身と、表示形式。
@@ -114,11 +115,14 @@ pub struct Book {
     pub(crate) first_names: Vec<String>,
     /// 読み込んだ後に構造を変えた操作。元に戻せば、ここからも消える。
     journal: Vec<Structure>,
+    pub(crate) tracker: Tracker,
     pub(crate) names: Vec<Name>,
     pub(crate) needs_fit: bool,
     /// 読み込んでから、まだ一度も行の高さを合わせていない。
     pub(crate) unmeasured: bool,
     pub(crate) unfit: Unfit,
+    /// まだ高さを合わせていない操作の数。
+    pub(crate) unfit_steps: usize,
 }
 
 /// 使っているセル。
@@ -165,12 +169,14 @@ impl Book {
             sheets: first_names.iter().map(|name| Sheet::new(name)).collect(),
             history: History::default(),
             extras: BookExtras::new(first_names.len()),
+            tracker: Tracker::new(first_names.len()),
             first_names,
             journal: Vec::new(),
             names: Vec::new(),
             needs_fit: true,
             unmeasured: true,
             unfit: Unfit::new(),
+            unfit_steps: 0,
         })
     }
 
@@ -645,10 +651,21 @@ impl Book {
 
     /// 直前の操作を取り消し、その名前を返す。
     pub fn undo(&mut self) -> Result<Option<&'static str>> {
+        self.flush_pending();
         let Some(step) = self.history.take_undo() else { return Ok(None) };
         let structures = step.edits.iter().filter(|edit| edit.structure().is_some()).count();
         let undone = self.journal.split_off(self.journal.len() - structures);
-        let done = step.edits.iter().rev().try_for_each(|edit| self.revert(edit));
+        let mut notes = Vec::with_capacity(step.edits.len());
+        let mut done = Ok(());
+        for edit in step.edits.iter().rev() {
+            match self.revert_for_undo(edit) {
+                Ok(note) => notes.push(note),
+                Err(error) => {
+                    done = Err(error);
+                    break;
+                }
+            }
+        }
         let done = done.and_then(|()| if structures > 0 { self.sync_names() } else { Ok(()) });
         if let Err(error) = done {
             self.journal.extend(undone);
@@ -656,22 +673,40 @@ impl Book {
             self.history.put_done(step);
             return Err(error);
         }
+        let (from_rev, to_rev) = (step.after_revision, step.before_revision);
+        for (edit, note) in step.edits.iter().rev().zip(notes) {
+            self.tracker.record_revert(edit, "元に戻す", from_rev, to_rev, note);
+        }
         let label = step.label;
+        self.mark_undone(&step);
         self.history.put_undone(step);
-        self.clear_unfit();
         self.recalculate()?;
         Ok(Some(label))
     }
 
     pub fn redo(&mut self) -> Result<Option<&'static str>> {
+        self.flush_pending();
         let Some(step) = self.history.take_redo() else { return Ok(None) };
-        let done = step.edits.iter().try_for_each(|edit| self.apply(edit));
+        let mut notes = Vec::with_capacity(step.edits.len());
+        let mut done = Ok(());
+        for edit in &step.edits {
+            match self.apply_for_redo(edit) {
+                Ok(note) => notes.push(note),
+                Err(error) => {
+                    done = Err(error);
+                    break;
+                }
+            }
+        }
         if let Err(error) = done {
             self.history.put_undone(step);
             return Err(error);
         }
+        let (from_rev, to_rev, label) = (step.before_revision, step.after_revision, step.label);
+        for (edit, note) in step.edits.iter().zip(notes) {
+            self.tracker.record_apply(edit, label, from_rev, to_rev, note);
+        }
         self.journal.extend(step.edits.iter().filter_map(Edit::structure));
-        let label = step.label;
         self.history.put_done(step);
         self.clear_unfit();
         self.recalculate()?;
@@ -724,15 +759,35 @@ impl Book {
     }
 
     fn perform(&mut self, label: &'static str, edit: Edit) -> Result<()> {
+        self.flush_pending();
         let extras = self.prepare_extras_for(&edit);
-        if let Err(error) = self.apply(&edit) {
+        let sheet_names_before = if edit.structure().is_some() {
+            self.sheets.iter().map(|s| s.name.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let deleted_sheet_name = match &edit {
+            Edit::DeleteSheet { index, .. } => self.sheets.get(*index).map(|s| s.name.clone()),
+            _ => None,
+        };
+        if let Err(error) = self.apply_raw(&edit) {
             // 途中まで書いたセルを、元の中身に戻す。
             if matches!(edit, Edit::Cells { .. }) {
-                self.revert(&edit)?;
+                self.revert_raw(&edit)?;
                 self.recalculate()?;
             }
             return Err(error);
         }
+        let from_rev = self.history.revision();
+        let to_rev = self.history.next_revision() + 1;
+        self.tracker.record_perform(
+            &edit,
+            label,
+            from_rev,
+            to_rev,
+            &sheet_names_before,
+            deleted_sheet_name,
+        );
         self.journal.extend(edit.structure());
         let mut edits = vec![edit];
         if let Some(extra) = extras {
@@ -761,7 +816,17 @@ impl Book {
         self.history.put_done(step);
     }
 
+    fn flush_pending(&mut self) {
+        if self.tracker.has_pending()
+            && self.history.revision() != self.tracker.pending_base_revision()
+            && let Some(label) = self.history.undo_label()
+        {
+            self.tracker.commit_pending(label);
+        }
+    }
+
     pub(crate) fn recalculate(&mut self) -> Result<()> {
+        self.flush_pending();
         self.engine.evaluate_all()?;
         Ok(())
     }
@@ -862,16 +927,20 @@ impl Book {
         self.recalculate()
     }
 
-    /// 今の形と違う数式だけを書き直す。
-    fn restore_formulas(&mut self, formulas: &[Formula]) -> Result<()> {
+    /// 今の形と違う数式だけを書き直し、書き換えたセルの元の内容を返す。
+    fn restore_formulas(&mut self, formulas: &[Formula]) -> Result<Vec<(usize, Pos, Cell)>> {
+        let mut changed = Vec::new();
         for old in formulas {
             if self.formula_text(old.sheet, old.at).as_deref() != Some(old.text.as_str()) {
-                let format = self.data(old.sheet)?.formats.get(&old.at).cloned();
+                self.data(old.sheet)?;
+                let before = self.cell(old.sheet, old.at);
+                let format = before.format.clone();
                 let cell = Cell { content: Content::Formula(old.text.clone()), format };
                 self.write(old.sheet, std::iter::once((old.at, &cell)))?;
+                changed.push((old.sheet, old.at, before));
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn insert_lines(&mut self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
@@ -982,6 +1051,74 @@ impl Book {
     }
 
     pub(crate) fn apply(&mut self, edit: &Edit) -> Result<()> {
+        if let Edit::Cells { sheet, changes } = edit {
+            self.tracker.begin_pending(self.history.revision());
+            if let Err(error) = self.apply_raw(edit) {
+                self.tracker.mark_apply_failed();
+                return Err(error);
+            }
+            self.tracker.apply_cells_pending(*sheet, changes);
+            return Ok(());
+        }
+        self.apply_raw(edit)
+    }
+
+    pub(crate) fn revert(&mut self, edit: &Edit) -> Result<()> {
+        let result = self.revert_raw(edit).map(|_| ());
+        if self.tracker.take_apply_failed() {
+            return result;
+        }
+        if matches!(edit, Edit::Cells { .. }) {
+            self.tracker.rollback_last_pending();
+        }
+        result
+    }
+
+    fn apply_for_redo(&mut self, edit: &Edit) -> Result<ApplyNote> {
+        let mut note = ApplyNote::default();
+        if edit.structure().is_some() {
+            note.sheet_names_before = self.sheets.iter().map(|s| s.name.clone()).collect();
+        }
+        match edit {
+            Edit::Cells { sheet, changes } => {
+                for change in changes {
+                    if self.tracker.needs_before(*sheet, change.at) {
+                        note.before_cells.push((change.at, self.cell(*sheet, change.at)));
+                    }
+                }
+            }
+            Edit::DeleteSheet { index, .. } => {
+                note.deleted_sheet_name = self.sheets.get(*index).map(|s| s.name.clone());
+            }
+            _ => {}
+        }
+        self.apply_raw(edit)?;
+        Ok(note)
+    }
+
+    fn revert_for_undo(&mut self, edit: &Edit) -> Result<RevertNote> {
+        let mut note = RevertNote::default();
+        if edit.inverse_structure().is_some() {
+            note.sheet_names_before = self.sheets.iter().map(|s| s.name.clone()).collect();
+        }
+        match edit {
+            Edit::Cells { sheet, changes } => {
+                for change in changes {
+                    if self.tracker.needs_before(*sheet, change.at) {
+                        note.before_cells.push((change.at, self.cell(*sheet, change.at)));
+                    }
+                }
+            }
+            Edit::AddSheet { index, .. } => {
+                note.deleted_sheet_name = self.sheets.get(*index).map(|s| s.name.clone());
+            }
+            _ => {}
+        }
+        note.restored_formulas = self.revert_raw(edit)?;
+        Ok(note)
+    }
+
+    fn apply_raw(&mut self, edit: &Edit) -> Result<()> {
         match edit {
             Edit::Cells { sheet, changes } => {
                 self.write(*sheet, changes.iter().map(|change| (change.at, &change.after)))
@@ -1012,10 +1149,11 @@ impl Book {
         }
     }
 
-    pub(crate) fn revert(&mut self, edit: &Edit) -> Result<()> {
+    fn revert_raw(&mut self, edit: &Edit) -> Result<Vec<(usize, Pos, Cell)>> {
         match edit {
             Edit::Cells { sheet, changes } => {
-                self.write(*sheet, changes.iter().map(|change| (change.at, &change.before)))
+                self.write(*sheet, changes.iter().map(|change| (change.at, &change.before)))?;
+                Ok(Vec::new())
             }
             Edit::Insert { sheet, axis, at, count, kinds, formulas } => {
                 self.delete_lines(*sheet, *axis, *at, *count)?;
@@ -1036,9 +1174,12 @@ impl Book {
                 for (column, kind) in before {
                     self.put_kind(*sheet, *column, *kind);
                 }
-                Ok(())
+                Ok(Vec::new())
             }
-            Edit::AddSheet { index, .. } => self.remove_at(*index),
+            Edit::AddSheet { index, .. } => {
+                self.remove_at(*index)?;
+                Ok(Vec::new())
+            }
             Edit::DeleteSheet { index, saved, formulas } => {
                 self.add_named(*index, &saved.name)?;
                 self.write(*index, saved.cells.iter().map(|(at, cell)| (*at, cell)))?;
@@ -1047,14 +1188,17 @@ impl Book {
                 }
                 self.restore_formulas(formulas)
             }
-            Edit::RenameSheet { index, before, .. } => self.rename_at(*index, before),
+            Edit::RenameSheet { index, before, .. } => {
+                self.rename_at(*index, before)?;
+                Ok(Vec::new())
+            }
             Edit::MoveSheet { from, to } => {
                 self.move_at(*to, *from);
-                Ok(())
+                Ok(Vec::new())
             }
             Edit::Extras(extra) => {
                 self.revert_extras(extra);
-                Ok(())
+                Ok(Vec::new())
             }
         }
     }

@@ -3,7 +3,8 @@
 mod common;
 
 use common::{Folder, dump, part, sample};
-use table_editor_core::{ColumnKind, Pos, Value};
+use table_editor_core::style::StylePatch;
+use table_editor_core::{Area, ColumnKind, Pos, Value};
 use table_editor_io::backup::Backups;
 use table_editor_io::csv::CsvChoice;
 use table_editor_io::{Document, Error, Watch};
@@ -28,6 +29,45 @@ fn csv_keeps_everything_that_was_not_changed() {
     let saved = std::fs::read(&path).unwrap();
     let (saved, _, _) = encoding_rs::SHIFT_JIS.decode(&saved);
     assert_eq!(saved, "番号,名\r\n0012,\"山,田\"\r\n1-2,鈴木\r\n");
+}
+
+/// 改行を入れると付く折り返しと、合わせた行の高さは、CSV の保存と変更の追跡を妨げない。
+#[test]
+fn line_breaks_in_csv_are_saved_and_tracked() {
+    let folder = Folder::new("breaks");
+    let path = folder.put("a.csv", b"id,memo\r\n01,\"x\"\r\n02,y\r\n");
+    let mut document = open(&path);
+    let at = Pos::new(3, 2);
+    document.book.type_text(0, at, "1行目\n2行目").unwrap();
+    assert_eq!(document.book.rows_to_fit(), vec![(0, vec![3])]);
+    document.book.fit_rows(&[(0, 3, 44.)]);
+    assert!(document.losses(&path).unwrap().is_empty());
+    assert_eq!(document.changed_rows(0), Some(1));
+    let changes = document.book.changes();
+    assert_eq!(changes.iter().map(|change| change.at).collect::<Vec<_>>(), [at]);
+
+    // 文字・折り返し・高さは一緒に戻り、変更もなくなる。
+    document.book.undo().unwrap();
+    assert!(document.book.changes().is_empty());
+    assert!(!document.book.style(0).get(at).wrap);
+    assert_ne!(document.book.sizes(0).row_height(3), 44.);
+    document.book.redo().unwrap();
+    assert_eq!(document.book.changes().len(), 1);
+    assert_eq!(document.book.sizes(0).row_height(3), 44.);
+
+    document.save(0, false, &Watch::default()).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(saved, "id,memo\r\n01,\"x\"\r\n02,\"1行目\n2行目\"\r\n");
+    assert_eq!(open(&path).book.value(0, at), Value::Text("1行目\n2行目".into()));
+
+    // 1行に戻しても、残った折り返しは書式と数えない。
+    document.book.type_text(0, at, "1行").unwrap();
+    assert!(document.losses(&path).unwrap().is_empty());
+
+    // 利用者が付けた書式は、今までどおり知らせる。
+    let bold = StylePatch { bold: Some(true), ..Default::default() };
+    document.book.apply_style(0, Area::cell(at), &bold).unwrap();
+    assert_eq!(document.losses(&path).unwrap().len(), 1);
 }
 
 #[test]

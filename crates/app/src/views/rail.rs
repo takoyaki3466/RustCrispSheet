@@ -17,8 +17,8 @@ use crate::theme::Theme;
 use crate::views::panels::{chip, section_title};
 use crate::views::{EDGE, HEADER, PANEL, RAIL, ROW, Root};
 use crate::widgets::{
-    button, choices, drawing, glyph, icon, icon_button, link, motion, segment, segments, slider,
-    tip,
+    button, choices, drawing, glyph, icon, icon_button, input_box, link, motion, segment, segments,
+    slider, tip,
 };
 
 /// 開いた操作盤や見出しを、設定ファイルに書くまでの間。続けて押したときに、1回にまとめる。
@@ -29,9 +29,11 @@ fn picture(section: Section) -> &'static str {
         Section::File => drawing::FILE,
         Section::Text => drawing::TEXT,
         Section::Number => drawing::NUMBER,
+        Section::Function => drawing::FORMULA,
         Section::Table => drawing::TABLE,
         Section::Chart => drawing::CHART,
         Section::Rules => drawing::RULES,
+        Section::History => drawing::HISTORY,
         Section::Settings => drawing::SETTINGS,
     }
 }
@@ -114,6 +116,7 @@ impl Root {
     /// 描く前に、細かい設定と機能の列をそろえる。
     /// キーやセルの印から開いた設定でも、その機能の操作盤が開く。
     pub(crate) fn settle_panel(&mut self, cx: &mut Context<Self>) {
+        self.settle_history(cx);
         match self.workspace.close_stale_panels() {
             // 別のシートへ移ったら、そのシートの規則を出し直す。
             Some(SidePanel::Conditions) => {
@@ -171,7 +174,7 @@ impl Root {
     }
 
     /// 開いている機能と、たたんだ見出しを覚える。操作を待たせないように、後から裏で書く。
-    fn remember_view(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn remember_view(&mut self, cx: &mut Context<Self>) {
         self.remember_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(REMEMBER_AFTER).await;
             let Ok(settings) = this.read_with(cx, |this, _| this.settings.clone()) else { return };
@@ -264,12 +267,14 @@ impl Root {
                 self.group(Group::NumberFormat, |this, cx| Some(this.number_group(cx)), cx),
                 self.group(Group::ColumnKind, |this, cx| Some(this.kind_group(cx)), cx),
             ],
+            Section::Function => self.function_section(cx),
             Section::Table => self.table_section(cx),
             Section::Chart => self.chart_section(cx),
             Section::Rules => vec![
                 self.group(Group::Conditions, Self::conditions_panel, cx),
                 self.group(Group::Validation, Self::validation_panel, cx),
             ],
+            Section::History => self.history_section(cx),
             Section::Settings => vec![self.settings_section(cx)],
         };
         Some(
@@ -305,7 +310,7 @@ impl Root {
     }
 
     /// 折りたためる見出しと、その中身。閉じている間は、中身を作らない。
-    fn group(
+    pub(crate) fn group(
         &self,
         group: Group,
         body: impl FnOnce(&Self, &mut Context<Self>) -> Option<AnyElement>,
@@ -623,6 +628,8 @@ impl Root {
                     )
                 }),
             ))
+            .child(section_title("変更履歴に残す名前", &theme).mt(px(8.)))
+            .child(div().flex().child(input_box(&self.user_input, &theme, cx)))
             .child(section_title("ガラスの透け方", &theme).mt(px(8.)))
             .child(slider(
                 "ガラスの透け方",

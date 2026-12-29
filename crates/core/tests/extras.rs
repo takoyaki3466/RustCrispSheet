@@ -1328,3 +1328,26 @@ fn rows_waiting_to_fit_follow_later_changes() {
     assert!(book.rows_to_fit().is_empty());
     assert_eq!(book.sizes(0).row_height(4), 60.);
 }
+
+#[test]
+fn undo_measures_rows_that_shared_a_fit_again() {
+    let mut book = Book::new();
+    let text = |text: &str| Cell::from(Content::Text(text.into()));
+    // 測る前に2つの変更が続き、高さは後の変更にまとめて付く。
+    book.set_cells(0, "入力", vec![(pos("A3"), text("a\nb"))]).unwrap();
+    book.insert(0, Axis::Rows, 1, 2).unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![5])]);
+    book.fit_rows(&[(0, 5, 60.)]);
+    book.undo().unwrap();
+    assert_eq!(book.rows_to_fit(), vec![(0, vec![3])]);
+    let revision = book.revision();
+    book.fit_rows(&[(0, 3, 60.)]);
+    assert_eq!((book.sizes(0).row_height(3), book.revision()), (60., revision));
+    book.redo().unwrap();
+    assert_eq!(book.sizes(0).row_height(5), 60.);
+    book.undo().unwrap();
+    book.fit_rows(&[(0, 3, 60.)]);
+    book.undo().unwrap();
+    assert!(book.rows_to_fit().is_empty());
+    assert_eq!(book.sizes(0).row_height(3), DEFAULT_HEIGHT);
+}

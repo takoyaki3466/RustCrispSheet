@@ -1,5 +1,7 @@
 //! 左の「機能の列」と操作盤の区分け（N10）。GPUI に依存しない。
 
+use table_editor_core::help::Purpose;
+
 use crate::grid::m4::SidePanel;
 
 /// 機能の列に並ぶ機能。
@@ -8,21 +10,25 @@ pub enum Section {
     File,
     Text,
     Number,
+    Function,
     Table,
     Chart,
     Rules,
+    History,
     /// 下端に離して置く。
     Settings,
 }
 
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::File,
         Self::Text,
         Self::Number,
+        Self::Function,
         Self::Table,
         Self::Chart,
         Self::Rules,
+        Self::History,
         Self::Settings,
     ];
 
@@ -31,9 +37,11 @@ impl Section {
             Self::File => "ファイル",
             Self::Text => "文字",
             Self::Number => "数値",
+            Self::Function => "関数",
             Self::Table => "表",
             Self::Chart => "図表",
             Self::Rules => "規則",
+            Self::History => "履歴",
             Self::Settings => "設定",
         }
     }
@@ -44,9 +52,11 @@ impl Section {
             Self::File => "file",
             Self::Text => "text",
             Self::Number => "number",
+            Self::Function => "function",
             Self::Table => "table",
             Self::Chart => "chart",
             Self::Rules => "rules",
+            Self::History => "history",
             Self::Settings => "settings",
         }
     }
@@ -80,6 +90,18 @@ pub enum Group {
     Merge,
     NumberFormat,
     ColumnKind,
+    Guessed,
+    FnTotal,
+    FnLookup,
+    FnLogic,
+    FnText,
+    FnDate,
+    FnMath,
+    FnStatistics,
+    FnFinance,
+    FnArray,
+    FnEngineering,
+    FnInformation,
     Sort,
     Filter,
     Lines,
@@ -89,10 +111,12 @@ pub enum Group {
     ChartSettings,
     Conditions,
     Validation,
+    Changes,
+    Versions,
 }
 
 impl Group {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 32] = [
         Self::Books,
         Self::Csv,
         Self::Font,
@@ -102,6 +126,18 @@ impl Group {
         Self::Merge,
         Self::NumberFormat,
         Self::ColumnKind,
+        Self::Guessed,
+        Self::FnTotal,
+        Self::FnLookup,
+        Self::FnLogic,
+        Self::FnText,
+        Self::FnDate,
+        Self::FnMath,
+        Self::FnStatistics,
+        Self::FnFinance,
+        Self::FnArray,
+        Self::FnEngineering,
+        Self::FnInformation,
         Self::Sort,
         Self::Filter,
         Self::Lines,
@@ -111,10 +147,53 @@ impl Group {
         Self::ChartSettings,
         Self::Conditions,
         Self::Validation,
+        Self::Changes,
+        Self::Versions,
+    ];
+
+    /// 関数の分類のうち、初めはたたんでおく見出し。前の版の設定を読むときにも補う。
+    pub const FOLDED_FUNCTIONS: [Self; 8] = [
+        Self::FnText,
+        Self::FnDate,
+        Self::FnMath,
+        Self::FnStatistics,
+        Self::FnFinance,
+        Self::FnArray,
+        Self::FnEngineering,
+        Self::FnInformation,
     ];
 
     /// あまり使わないので、初めはたたんでおく見出し。
-    pub const FOLDED: [Self; 3] = [Self::Border, Self::Merge, Self::Freeze];
+    pub const FOLDED: [Self; 11] = [
+        Self::Border,
+        Self::Merge,
+        Self::Freeze,
+        Self::FnText,
+        Self::FnDate,
+        Self::FnMath,
+        Self::FnStatistics,
+        Self::FnFinance,
+        Self::FnArray,
+        Self::FnEngineering,
+        Self::FnInformation,
+    ];
+
+    /// 関数の目的に対応する見出し。
+    pub fn for_purpose(purpose: Purpose) -> Self {
+        match purpose {
+            Purpose::Total => Self::FnTotal,
+            Purpose::Lookup => Self::FnLookup,
+            Purpose::Logic => Self::FnLogic,
+            Purpose::Text => Self::FnText,
+            Purpose::Date => Self::FnDate,
+            Purpose::Math => Self::FnMath,
+            Purpose::Statistics => Self::FnStatistics,
+            Purpose::Finance => Self::FnFinance,
+            Purpose::Array => Self::FnArray,
+            Purpose::Engineering => Self::FnEngineering,
+            Purpose::Information => Self::FnInformation,
+        }
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -127,6 +206,18 @@ impl Group {
             Self::Merge => "中央揃えと結合",
             Self::NumberFormat => "表示形式",
             Self::ColumnKind => "この列に打つもの",
+            Self::Guessed => "推測した数式",
+            Self::FnTotal => Purpose::Total.name(),
+            Self::FnLookup => Purpose::Lookup.name(),
+            Self::FnLogic => Purpose::Logic.name(),
+            Self::FnText => Purpose::Text.name(),
+            Self::FnDate => Purpose::Date.name(),
+            Self::FnMath => Purpose::Math.name(),
+            Self::FnStatistics => Purpose::Statistics.name(),
+            Self::FnFinance => Purpose::Finance.name(),
+            Self::FnArray => Purpose::Array.name(),
+            Self::FnEngineering => Purpose::Engineering.name(),
+            Self::FnInformation => Purpose::Information.name(),
             Self::Sort => "並べ替え",
             Self::Filter => "フィルター",
             Self::Lines => "行と列",
@@ -136,6 +227,8 @@ impl Group {
             Self::ChartSettings => "選んだグラフ",
             Self::Conditions => "条件付き書式",
             Self::Validation => "入力規則",
+            Self::Changes => "変更",
+            Self::Versions => "版",
         }
     }
 
@@ -151,6 +244,18 @@ impl Group {
             Self::Merge => "merge",
             Self::NumberFormat => "format",
             Self::ColumnKind => "kind",
+            Self::Guessed => "guessed",
+            Self::FnTotal => "fn-total",
+            Self::FnLookup => "fn-lookup",
+            Self::FnLogic => "fn-logic",
+            Self::FnText => "fn-text",
+            Self::FnDate => "fn-date",
+            Self::FnMath => "fn-math",
+            Self::FnStatistics => "fn-statistics",
+            Self::FnFinance => "fn-finance",
+            Self::FnArray => "fn-array",
+            Self::FnEngineering => "fn-engineering",
+            Self::FnInformation => "fn-information",
             Self::Sort => "sort",
             Self::Filter => "filter",
             Self::Lines => "lines",
@@ -160,6 +265,8 @@ impl Group {
             Self::ChartSettings => "chart",
             Self::Conditions => "conditions",
             Self::Validation => "validation",
+            Self::Changes => "changes",
+            Self::Versions => "versions",
         }
     }
 
@@ -195,16 +302,23 @@ impl Group {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
     fn keys_are_unique_and_read_back() {
+        let mut section_keys = BTreeSet::new();
         for section in Section::ALL {
+            assert!(section_keys.insert(section.key()));
             assert_eq!(Section::from_key(section.key()), Some(section));
         }
+        let mut group_keys = BTreeSet::new();
         for group in Group::ALL {
+            assert!(group_keys.insert(group.key()));
             assert_eq!(Group::from_key(group.key()), Some(group));
         }
+        assert_eq!(Section::from_key("function"), Some(Section::Function));
         assert_eq!(Section::from_key("x"), None);
     }
 
@@ -213,6 +327,17 @@ mod tests {
         let folded = Group::FOLDED;
         assert!(Group::Font.is_open(&folded, None));
         assert!(!Group::Border.is_open(&folded, None));
+        // 関数の分類は、集計・検索と参照・条件と推測だけ初めから開く。
+        assert!(Group::Guessed.is_open(&folded, None));
+        assert!(Group::FnTotal.is_open(&folded, None));
+        assert!(Group::FnLookup.is_open(&folded, None));
+        assert!(Group::FnLogic.is_open(&folded, None));
+        for group in Group::FOLDED_FUNCTIONS {
+            assert!(!group.is_open(&folded, None));
+        }
+        for purpose in Purpose::ALL {
+            assert_eq!(Group::for_purpose(purpose).title(), purpose.name());
+        }
         // たたんであっても、細かい設定を開いている間は見せる。
         assert!(Group::Sort.is_open(&[Group::Sort], Some(SidePanel::Sort)));
         assert!(!Group::Sort.is_open(&[Group::Sort], None));
