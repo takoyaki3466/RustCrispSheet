@@ -33,6 +33,7 @@ fn picture(section: Section) -> &'static str {
         Section::Table => drawing::TABLE,
         Section::Chart => drawing::CHART,
         Section::Rules => drawing::RULES,
+        Section::Macro => drawing::FLOW,
         Section::History => drawing::HISTORY,
         Section::Settings => drawing::SETTINGS,
     }
@@ -83,7 +84,7 @@ impl Root {
 
     /// 打っている内容を確定し、入力先を表へ戻す。確定できなければ `false`。
     /// 操作盤の入力欄が消えても、キーが届くようにする。
-    fn leave_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn leave_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.workspace.is_editing() {
             if let Err(err) = self.workspace.commit_before_action() {
                 self.workspace.set_error(err.to_string());
@@ -117,6 +118,8 @@ impl Root {
     /// キーやセルの印から開いた設定でも、その機能の操作盤が開く。
     pub(crate) fn settle_panel(&mut self, cx: &mut Context<Self>) {
         self.settle_history(cx);
+        self.settle_macros(cx);
+        self.settle_breakdown();
         match self.workspace.close_stale_panels() {
             // 別のシートへ移ったら、そのシートの規則を出し直す。
             Some(SidePanel::Conditions) => {
@@ -274,6 +277,7 @@ impl Root {
                 self.group(Group::Conditions, Self::conditions_panel, cx),
                 self.group(Group::Validation, Self::validation_panel, cx),
             ],
+            Section::Macro => self.macro_section(cx),
             Section::History => self.history_section(cx),
             Section::Settings => vec![self.settings_section(cx)],
         };

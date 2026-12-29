@@ -6,6 +6,7 @@ mod filter_find;
 mod functions;
 mod header;
 mod history;
+mod macros;
 mod overlay;
 mod palette;
 mod panels;
@@ -170,6 +171,8 @@ pub struct Root {
     pub(crate) backup_failed: bool,
     pub(crate) history: history::HistoryView,
     pub(crate) sharing: sharing::Sharing,
+    pub(crate) macros: macros::MacroView,
+    pub(crate) breakdown: Option<functions::Breakdown>,
     /// 設定の「変更履歴に残す名前」と、版の名前の入力欄。
     pub(crate) user_input: Entity<TextInput>,
     pub(crate) version_input: Entity<TextInput>,
@@ -293,6 +296,8 @@ impl Root {
             backup_failed: false,
             history: Default::default(),
             sharing: Default::default(),
+            macros: Default::default(),
+            breakdown: None,
             user_input,
             version_input,
             inputs_stale: false,
@@ -311,6 +316,7 @@ impl Root {
             || self.confirm_save.is_some()
             || self.workspace.merge_prompt.is_some()
             || !self.found_backups.is_empty()
+            || self.is_macro_open()
     }
 
     /// 確認の画面を出したときと閉じたときに、入力先を移す。
@@ -332,8 +338,15 @@ impl Root {
 
     /// Esc で、確認の画面を何もせずに閉じる。
     fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
+        let asking = self.confirm_save.is_some()
+            || self.confirm_close.is_some()
+            || !self.found_backups.is_empty();
         if self.confirm_save.is_some() {
             self.cancel_save(cx);
+        }
+        // 流れ図の上に確認の画面があれば、上の1枚だけを閉じる。
+        if !asking {
+            self.close_macro(cx);
         }
         self.confirm_close = None;
         self.workspace.merge_prompt = None;
@@ -1287,7 +1300,10 @@ impl Render for Root {
                     .child(self.formula_bar(cx))
                     .child(grid_container)
                     .child(self.sheet_tabs(cx))
-                    .child(self.status_bar(cx)),
+                    .child(self.status_bar(cx))
+                    .children(
+                        self.macro_page(window.viewport_size().width.as_f32() - left - EDGE, cx),
+                    ),
             )
             .child(div().track_focus(&self.modal_focus))
             .child(self.header(window, cx))

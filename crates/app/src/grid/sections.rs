@@ -14,13 +14,14 @@ pub enum Section {
     Table,
     Chart,
     Rules,
+    Macro,
     History,
     /// 下端に離して置く。
     Settings,
 }
 
 impl Section {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::File,
         Self::Text,
         Self::Number,
@@ -28,6 +29,7 @@ impl Section {
         Self::Table,
         Self::Chart,
         Self::Rules,
+        Self::Macro,
         Self::History,
         Self::Settings,
     ];
@@ -41,6 +43,7 @@ impl Section {
             Self::Table => "表",
             Self::Chart => "図表",
             Self::Rules => "規則",
+            Self::Macro => "マクロ",
             Self::History => "履歴",
             Self::Settings => "設定",
         }
@@ -56,6 +59,7 @@ impl Section {
             Self::Table => "table",
             Self::Chart => "chart",
             Self::Rules => "rules",
+            Self::Macro => "macro",
             Self::History => "history",
             Self::Settings => "settings",
         }
@@ -90,6 +94,7 @@ pub enum Group {
     Merge,
     NumberFormat,
     ColumnKind,
+    Breakdown,
     Guessed,
     FnTotal,
     FnLookup,
@@ -117,7 +122,7 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Books,
         Self::Csv,
         Self::Font,
@@ -127,6 +132,7 @@ impl Group {
         Self::Merge,
         Self::NumberFormat,
         Self::ColumnKind,
+        Self::Breakdown,
         Self::Guessed,
         Self::FnTotal,
         Self::FnLookup,
@@ -208,6 +214,7 @@ impl Group {
             Self::Merge => "中央揃えと結合",
             Self::NumberFormat => "表示形式",
             Self::ColumnKind => "この列に打つもの",
+            Self::Breakdown => "数式の分解",
             Self::Guessed => "推測した数式",
             Self::FnTotal => Purpose::Total.name(),
             Self::FnLookup => Purpose::Lookup.name(),
@@ -247,6 +254,7 @@ impl Group {
             Self::Merge => "merge",
             Self::NumberFormat => "format",
             Self::ColumnKind => "kind",
+            Self::Breakdown => "breakdown",
             Self::Guessed => "guessed",
             Self::FnTotal => "fn-total",
             Self::FnLookup => "fn-lookup",

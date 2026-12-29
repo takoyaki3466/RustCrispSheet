@@ -114,7 +114,9 @@ impl Screen {
         }
         let state = self.with(|root, _| {
             let view = &root.history;
-            format!("{:?} {:?} {:?}", root.workspace.notice, view.counts(), view.found())
+            let (section, trouble) = (root.settings.section, root.macros.trouble());
+            let notice = &root.workspace.notice;
+            format!("{notice:?} {section:?} {trouble:?} {:?} {:?}", view.counts(), view.found())
         });
         panic!("終わらない: {what} {state}");
     }
@@ -149,6 +151,11 @@ fn on_screen_waiting(width: f32, height: f32, run: impl AsyncFnOnce(&mut Screen)
                         window.resize(size(px(width), px(height)));
                     };
                     screen.window.update(&mut screen.cx, resize).unwrap();
+                    // 同時に動くほかのテストが残した設定を、使わない。
+                    screen.with(|root, _| {
+                        root.settings = Default::default();
+                        root.workspace.side_panel = None;
+                    });
                     screen.draw();
                     run(&mut screen).await;
                 });
@@ -934,4 +941,68 @@ fn sharing_a_file_works_on_the_screen() {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), merged.replace("3,c", "9,c"));
     });
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// N9：マクロの流れ図・説明・コードが対応し、ファイルは変わらない。
+#[test]
+fn macros_are_shown_without_changing_the_file() {
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../macros/tests/data/sample.xlsm");
+    let folder = std::env::temp_dir().join(format!("te-screen-macro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("見本.xlsm");
+    std::fs::copy(sample, &path).unwrap();
+    for width in [820., 1280.] {
+        let file = path.clone();
+        on_screen_waiting(width, 700., async move |s: &mut Screen| {
+            s.press(Section::Macro);
+            assert_eq!(s.section().0, Some(Section::Macro));
+            s.until("マクロなし", |root| root.macros.procedures().is_none()).await;
+            let root = s.root.clone();
+            s.window
+                .update(&mut s.cx, |_, window, cx| {
+                    root.update(cx, |root, cx| root.open_path(file.clone(), window, cx));
+                })
+                .unwrap();
+            s.until("読む", |root| root.macros.procedures() == Some(2)).await;
+            assert_eq!(s.with(|root, _| root.macros.trouble().map(str::to_owned)), None);
+            s.window
+                .update(&mut s.cx, |_, window, cx| {
+                    root.update(cx, |root, cx| root.open_macro((2, 0), window, cx));
+                })
+                .unwrap();
+            s.draw();
+            let count = s.with(|root, _| root.macros.nodes()).unwrap();
+            assert!(count > 10);
+            // 隠れている表には、打っても入らない。
+            s.keys("5 enter delete ctrl-z");
+            assert!(!s.with(|root, _| root.workspace.doc().is_dirty()));
+            for node in 0..count {
+                s.with(|root, cx| root.pick_node(node, cx));
+                s.draw();
+            }
+            assert!(s.with(|root, _| root.macros.picked_lines()).is_some());
+            s.keys("escape");
+            assert!(!s.with(|root, _| root.is_macro_open()));
+            s.keys("down 5 enter");
+            assert!(s.with(|root, _| root.workspace.doc().is_dirty()));
+        });
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(sample).unwrap());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// N9：選んだセルの数式を分解して見せる。
+#[test]
+fn formulas_are_broken_down_on_the_screen() {
+    on_screen(1280., 800., |s| {
+        s.keys("2 enter 3 enter = a 1 + a 2 enter ctrl-home");
+        s.press(Section::Function);
+        let count = |s: &mut Screen| {
+            s.with(|root, _| root.breakdown.as_ref().map_or(0, |found| found.parts.len()))
+        };
+        assert_eq!(count(s), 0);
+        s.keys("down down");
+        assert_eq!((s.cell(), count(s)), (Pos::new(3, 1), 3));
+    });
 }

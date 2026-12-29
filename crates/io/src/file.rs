@@ -437,6 +437,11 @@ impl Document {
         }
     }
 
+    /// マクロの入れ物の中身。マクロがなければ `None`。
+    pub fn macros(&self) -> Result<Option<Vec<u8>>> {
+        self.template.as_ref().map_or(Ok(None), Template::macros)
+    }
+
     /// 拡張子と中身が合わないファイルを、Excel は開かない。
     fn check_macros(&self, kind: Kind) -> Result<()> {
         let macros = match &self.template {

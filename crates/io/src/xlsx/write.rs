@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, Seek, Write};
+use std::io::{BufRead, Read, Seek, Write};
 use std::sync::Arc;
 
 use quick_xml::Reader;
@@ -46,6 +46,8 @@ const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 /// 足した部品の名前と、その種類。
 type Added = (String, &'static str);
 
+/// 読むマクロの大きさの上限。
+const MAX_MACROS: u64 = 64 << 20;
 /// Excel のセルに入る文字の数（UTF-16 で数える）。
 const MAX_TEXT: usize = 32_767;
 const MAX_FORMULA: usize = 8_192;
@@ -176,6 +178,20 @@ impl Template {
         let mut package = Package::open(self.bytes.clone())?;
         let relations = package.relations(&self.workbook)?;
         Ok(relations.iter().any(|relation| relation.kind == "vbaProject"))
+    }
+
+    /// マクロの入れ物（`vbaProject.bin`）の中身。なければ `None`。
+    pub fn macros(&self) -> Result<Option<Vec<u8>>> {
+        let mut package = Package::open(self.bytes.clone())?;
+        let relations = package.relations(&self.workbook)?;
+        let mut found = relations.into_iter().filter(|relation| relation.kind == "vbaProject");
+        let Some(part) = found.find_map(|relation| relation.target) else { return Ok(None) };
+        let mut bytes = Vec::new();
+        package.stream(&part)?.take(MAX_MACROS + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_MACROS {
+            return Err(Error::TooBig("マクロは 64 MB まで"));
+        }
+        Ok(Some(bytes))
     }
 }
 

@@ -1,0 +1,23 @@
+name: 不具合の報告
+description: 思ったとおりに動かないとき
+body:
+  - type: markdown
+    attributes:
+      value: 表のファイルや画面写真を付けるときは、人に見せてよい内容だけにしてください。だれでも見られます。
+  - type: textarea
+    id: steps
+    attributes:
+      label: 起きたことと、その手順
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: こうなると思っていたこと
+  - type: input
+    id: version
+    attributes:
+      label: TableEditor の版と、Windows の版
+      placeholder: 0.1.0、Windows 11 25H2
+    validations:
+      required: true

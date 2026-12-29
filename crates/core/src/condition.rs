@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use formualizer::common::LiteralValue;
 use formualizer::eval::interpreter::Interpreter;
 use formualizer::eval::reference::{CellRef, Coord};
 
@@ -902,24 +903,48 @@ pub(crate) fn eval_formula(book: &Book, sheet: usize, formula: &str, at: Pos) ->
 
 /// 構文木を、ブックの中身や履歴を変えずに1回だけ評価する。
 pub(crate) fn eval_ast(book: &Book, sheet: usize, tree: &formualizer::ASTNode, at: Pos) -> Value {
-    if !at.is_valid() {
-        return Value::Error(ErrorKind::Ref);
+    match eval_literal(book, sheet, tree, at) {
+        Ok(value) => Value::from(value),
+        Err(kind) => Value::Error(kind),
     }
-    let Some(data) = book.sheets.get(sheet) else {
-        return Value::Error(ErrorKind::Ref);
-    };
+}
+
+/// `eval_ast` と同じで、結果の行と列の数も返す。
+pub(crate) fn eval_shape(
+    book: &Book,
+    sheet: usize,
+    tree: &formualizer::ASTNode,
+    at: Pos,
+) -> (usize, usize, Value) {
+    match eval_literal(book, sheet, tree, at) {
+        Ok(value) => {
+            let (rows, columns) = match &value {
+                LiteralValue::Array(rows) => (rows.len(), rows.first().map_or(0, Vec::len)),
+                _ => (1, 1),
+            };
+            (rows, columns, Value::from(value))
+        }
+        Err(kind) => (1, 1, Value::Error(kind)),
+    }
+}
+
+fn eval_literal(
+    book: &Book,
+    sheet: usize,
+    tree: &formualizer::ASTNode,
+    at: Pos,
+) -> std::result::Result<LiteralValue, ErrorKind> {
+    let data = book.sheets.get(sheet).filter(|_| at.is_valid()).ok_or(ErrorKind::Ref)?;
     let engine = book.engine.engine();
-    let Some(sheet_id) = engine.sheet_id(&data.name) else {
-        return Value::Error(ErrorKind::Ref);
-    };
+    let sheet_id = engine.sheet_id(&data.name).ok_or(ErrorKind::Ref)?;
     if book.check_references(tree).is_err() {
-        return Value::Error(ErrorKind::Ref);
+        return Err(ErrorKind::Ref);
     }
     let cell_ref = CellRef::new(sheet_id, Coord::from_excel(at.row, at.column, true, true));
     let interp = Interpreter::new_with_cell(engine, &data.name, cell_ref);
     match interp.evaluate_ast(tree) {
-        Ok(calc) => Value::from(calc.into_literal()),
-        Err(error) => Value::Error(error.kind),
+        Ok(calc) => Ok(calc.into_literal()),
+        Err(error) => Err(error.kind),
     }
 }
 

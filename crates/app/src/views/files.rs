@@ -562,6 +562,7 @@ impl Root {
                             );
                         }
                         root.history.stale = true;
+                        root.macros.stale = true;
                         // 保存中に打たれて保留していた入力を反映する（反映されれば再び変更あり）。
                         let flush = root.flush_pending_inputs(window, cx);
                         if flush.is_err() {

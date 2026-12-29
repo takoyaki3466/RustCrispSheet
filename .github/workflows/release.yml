@@ -1,0 +1,33 @@
+# タグ（v0.1.0 など）を送ると、zip を作り、リリースの下書きを作る。公開は、内容を確かめてから手で行う。
+name: リリース
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      PACKAGES: -p table_editor_core -p table_editor_io -p table_editor_macros -p table_editor
+      PYTHONUTF8: "1"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: タグと版が同じか確かめる
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" <(tr -d '\r' < Cargo.toml)
+      - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
+      - run: cargo test $PACKAGES --locked
+      - run: python scripts/package.py
+      - name: 下書きを作る
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 \
+            --draft --verify-tag --title "TableEditor ${GITHUB_REF_NAME#v}" \
+            --notes-file docs/RELEASE_NOTES.md
