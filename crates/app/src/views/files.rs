@@ -45,7 +45,6 @@ impl Root {
             self.end_backups();
             return true;
         }
-        self.options_open = false;
         self.confirm_close = Some(CloseTarget::Window);
         cx.notify();
         false
@@ -68,7 +67,6 @@ impl Root {
             return;
         }
         if self.workspace.is_doc_dirty_by_id(doc_id) {
-            self.options_open = false;
             self.confirm_close = Some(CloseTarget::Book(doc_id));
             cx.notify();
             return;
@@ -522,7 +520,6 @@ impl Root {
                 match result {
                     Ok(SaveOutcome::Ask(question)) => {
                         let _ = root.flush_pending_inputs(window, cx);
-                        root.options_open = false;
                         root.confirm_save =
                             Some(PendingSave { doc_id, path, question, consent: given });
                     }

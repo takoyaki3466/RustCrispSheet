@@ -47,6 +47,11 @@ pub mod drawing {
     pub const FIGURE: &str = include_str!("../assets/icons/figure.svg");
     pub const FLOW: &str = include_str!("../assets/icons/flow.svg");
     pub const TABLE: &str = include_str!("../assets/icons/table.svg");
+    pub const FILE: &str = include_str!("../assets/icons/file.svg");
+    pub const TEXT: &str = include_str!("../assets/icons/text.svg");
+    pub const NUMBER: &str = include_str!("../assets/icons/number.svg");
+    pub const CHART: &str = include_str!("../assets/icons/chart.svg");
+    pub const RULES: &str = include_str!("../assets/icons/rules.svg");
     pub const FORMULA: &str = include_str!("../assets/icons/formula.svg");
     pub const CODE: &str = include_str!("../assets/icons/code.svg");
     pub const LINK: &str = include_str!("../assets/icons/link.svg");
@@ -181,7 +186,7 @@ pub fn link(
         .aria_label(label.clone())
         .flex_none()
         .cursor_pointer()
-        .text_color(theme.accent)
+        .text_color(theme.accent_text)
         .hover(|style| style.underline())
         .child(label)
 }
@@ -208,7 +213,7 @@ pub fn icon_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .when(on, |d| d.text_color(theme.accent))
+        .when(on, |d| d.text_color(theme.accent_text))
         .hover(move |style| style.bg(hover))
         .tooltip(tip(label, theme))
         .child(icon(glyph, 14.))
@@ -408,6 +413,11 @@ pub fn row(
         .child(icon(glyph::RIGHT, 10.).text_color(theme.sub))
 }
 
+/// 選択肢の並び。同じ幅の列にそろえ、操作盤の左右の端に合わせる。
+pub fn choices(columns: u16) -> Div {
+    div().w_full().grid().grid_cols(columns).gap(px(4.))
+}
+
 /// 横に並んだ選択肢の1つ。
 pub fn segment(
     id: impl Into<ElementId>,
@@ -422,11 +432,13 @@ pub fn segment(
         .role(Role::RadioButton)
         .aria_label(label.clone())
         .aria_selected(on)
-        .px(px(13.))
+        .min_w_0()
+        .px(px(4.))
         .h(px(26.))
         .rounded(px(8.))
         .flex()
         .items_center()
+        .justify_center()
         .cursor_pointer()
         .when(!on, |d| d.hover(move |style| style.bg(hover)).active(|style| style.opacity(0.6)))
         .child(div().child(source(label)).with_spring(
@@ -436,7 +448,7 @@ pub fn segment(
         ))
 }
 
-/// 1つだけ選ぶものの並び。選んだ所へ、下地が滑って移る。
+/// 1つだけ選ぶものの並び。同じ幅で端まで並べる。選んだ所へ、下地が滑って移る。
 #[derive(IntoElement)]
 pub struct Segments {
     id: ElementId,
@@ -486,7 +498,7 @@ impl RenderOnce for Segments {
             .id(self.id)
             .relative()
             .flex_none()
-            .max_w_full()
+            .w_full()
             .p(px(2.))
             .rounded(px(10.))
             .bg(self.theme.ink(0.06))
@@ -494,8 +506,8 @@ impl RenderOnce for Segments {
             .child(
                 div()
                     .relative()
-                    .flex()
-                    .flex_wrap()
+                    .grid()
+                    .grid_cols(self.items.len() as u16)
                     .gap(px(2.))
                     .on_children_prepainted(move |all, _, cx| {
                         let Some(first) = all.first().map(|bounds| bounds.origin) else { return };

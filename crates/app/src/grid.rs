@@ -9,6 +9,7 @@ pub mod m4;
 pub mod m5;
 pub mod m6;
 mod paint;
+pub mod sections;
 pub mod state;
 mod state_m4;
 pub mod style_ui;

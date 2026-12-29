@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::grid::sections::{Group, Section};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
     #[default]
@@ -15,17 +17,26 @@ pub struct Settings {
     pub theme: ThemeMode,
     /// ガラスの量（0〜100）。
     pub glass: u8,
+    /// 開いている機能の操作盤。
+    pub section: Option<Section>,
+    /// 操作盤の中で、たたんである見出し。
+    pub folded: Vec<Group>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: ThemeMode::System, glass: 30 }
+        Self { theme: ThemeMode::System, glass: 30, section: None, folded: Group::FOLDED.to_vec() }
     }
 }
 
 impl Settings {
     /// 設定ファイルの場所。`APPDATA` がなければ空を返す。
     pub fn file_path() -> Option<PathBuf> {
+        // テストでは、ふだんの設定と控えに触れない。
+        if cfg!(test) {
+            let folder = format!("TableEditor-test-{}", std::process::id());
+            return Some(std::env::temp_dir().join(folder).join("settings.txt"));
+        }
         std::env::var_os("APPDATA")
             .filter(|dir| !dir.is_empty())
             .map(|dir| PathBuf::from(dir).join("TableEditor").join("settings.txt"))
@@ -56,7 +67,12 @@ impl Settings {
             ThemeMode::Light => "light",
             ThemeMode::Dark => "dark",
         };
-        format!("theme={theme}\nglass={}\n", self.glass.min(100))
+        let section = self.section.map_or("", Section::key);
+        let folded = self.folded.iter().map(|group| group.key()).collect::<Vec<_>>().join(",");
+        format!(
+            "theme={theme}\nglass={}\nsection={section}\nfolded={folded}\n",
+            self.glass.min(100)
+        )
     }
 
     pub fn parse(text: &str) -> Self {
@@ -77,6 +93,11 @@ impl Settings {
                         settings.glass = value.min(100);
                     }
                 }
+                "section" => settings.section = Section::from_key(value),
+                "folded" => {
+                    settings.folded =
+                        value.split(',').filter_map(|key| Group::from_key(key.trim())).collect();
+                }
                 _ => {}
             }
         }
@@ -90,13 +111,25 @@ mod tests {
 
     #[test]
     fn round_trip_and_invalid_values() {
-        let saved = Settings { theme: ThemeMode::Dark, glass: 65 };
+        let saved = Settings {
+            theme: ThemeMode::Dark,
+            glass: 65,
+            section: Some(Section::Table),
+            folded: vec![Group::Font, Group::Find],
+        };
         assert_eq!(Settings::parse(&saved.serialize()), saved);
 
         let clamped = Settings::parse("theme=light\nglass=250\nunknown=1\n");
-        assert_eq!(clamped, Settings { theme: ThemeMode::Light, glass: 100 });
+        assert_eq!(
+            clamped,
+            Settings { theme: ThemeMode::Light, glass: 100, ..Settings::default() }
+        );
 
-        let broken = Settings::parse("theme=weird\nglass=abc\n");
+        // すべて開いた状態も、そのまま覚える。
+        let opened = Settings { folded: Vec::new(), ..Settings::default() };
+        assert_eq!(Settings::parse(&opened.serialize()), opened);
+
+        let broken = Settings::parse("theme=weird\nglass=abc\nsection=x\n");
         assert_eq!(broken, Settings::default());
     }
 }

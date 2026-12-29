@@ -14,8 +14,9 @@ use crate::grid::m5::{
 use crate::grid::state::CsvPanel;
 use crate::theme::Theme;
 use crate::views::Root;
-use crate::views::panels::{chip, popup_overlay, section_title, side_popup_shell};
-use crate::widgets::{button, glyph, icon_button, input_box, switch};
+use crate::views::panels::{chip, section_title};
+use crate::views::rail::stack;
+use crate::widgets::{button, choices, glyph, icon_button, input_box, switch};
 
 /// CSV の区切り。
 pub(crate) const SEPARATORS: [(&str, char); 3] =
@@ -49,7 +50,6 @@ fn sample(
         .role(gpui::Role::Button)
         .aria_label(name)
         .aria_selected(selected)
-        .w(px(52.))
         .h(px(28.))
         .rounded(px(7.))
         .overflow_hidden()
@@ -62,17 +62,13 @@ fn sample(
         .cursor_pointer()
 }
 
-fn wrap() -> Div {
-    div().flex().flex_wrap().gap(px(6.))
-}
-
 /// 見出しと入力欄の1行。
 pub(crate) fn field(label: &'static str, input: Div) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(10.))
-        .child(div().w(px(76.)).flex_none().text_size(px(13.)).child(label))
+        .gap(px(8.))
+        .child(div().w(px(66.)).flex_none().text_size(px(13.)).child(label))
         .child(input)
 }
 
@@ -144,10 +140,6 @@ impl Root {
 
     fn condition_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
-        let close = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.workspace.side_panel = None;
-            cx.notify();
-        });
         let hover = theme.ink(0.05);
         let mut order: Vec<_> = self.workspace.condition_rules().into_iter().enumerate().collect();
         order.sort_by_key(|(_, rule)| rule.priority);
@@ -219,16 +211,16 @@ impl Root {
                         })),
                 )
         });
-        let panel = side_popup_shell("conditions-panel", "条件付き書式", &theme, close)
+        let panel = stack("conditions-panel")
             .child(div().flex().flex_col().gap(px(2.)).children(rows))
-            .child(actions().child(button("rule-add", "ルールを追加", true, &theme).on_click(
+            .child(actions().child(button("rule-add", "ルールを追加", false, &theme).on_click(
                 cx.listener(|this, _, window, cx| {
                     this.workspace.edit_condition(None);
                     this.sync_fields(window, cx);
                     cx.notify();
                 }),
             )));
-        popup_overlay(panel)
+        panel.into_any_element()
     }
 
     fn condition_editor(
@@ -238,26 +230,17 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
-        let title = if edit.index.is_some() {
-            "条件付き書式の編集"
-        } else {
-            "条件付き書式の追加"
-        };
-        let close = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.workspace.side_panel = None;
-            cx.notify();
-        });
-        let mut panel = side_popup_shell("condition-editor", title, &theme, close)
+        let mut panel = stack("condition-editor")
             .child(field("範囲", self.field_input(AREA, cx)))
             .child(section_title("条件", &theme))
-            .child(wrap().children(COND_KINDS.iter().enumerate().map(|(i, &(name, kind))| {
+            .child(choices(3).children(COND_KINDS.iter().enumerate().map(|(i, &(name, kind))| {
                 chip(("kind", i), name, edit.kind == kind, &theme)
                     .on_click(Self::change_condition(move |edit| edit.kind = kind, cx))
             })));
 
         match edit.kind {
             CondKind::Compare => {
-                panel = panel.child(wrap().children(COMPARES.iter().enumerate().map(
+                panel = panel.child(choices(3).children(COMPARES.iter().enumerate().map(
                     |(i, &(name, op))| {
                         chip(("op", i), name, edit.op == op, &theme)
                             .on_click(Self::change_condition(move |edit| edit.op = op, cx))
@@ -273,7 +256,7 @@ impl Root {
             }
             CondKind::Text => {
                 panel = panel
-                    .child(wrap().children(TEXT_MATCHES.iter().enumerate().map(
+                    .child(choices(3).children(TEXT_MATCHES.iter().enumerate().map(
                         |(i, &(name, op))| {
                             chip(("text-op", i), name, edit.text_op == op, &theme)
                                 .on_click(Self::change_condition(move |edit| edit.text_op = op, cx))
@@ -284,7 +267,7 @@ impl Root {
             CondKind::Rank => {
                 panel = panel
                     .child(
-                        wrap()
+                        choices(4)
                             .children(
                                 [("上位", true), ("下位", false)].into_iter().enumerate().map(
                                     |(i, (name, top))| {
@@ -294,7 +277,6 @@ impl Root {
                                     },
                                 ),
                             )
-                            .child(div().w(px(8.)))
                             .children([("件", false), ("%", true)].into_iter().enumerate().map(
                                 |(i, (name, percent))| {
                                     chip(("unit", i), name, edit.percent == percent, &theme)
@@ -308,7 +290,7 @@ impl Root {
                     .child(field("数", self.field_input(FIRST, cx)));
             }
             CondKind::Average => {
-                panel = panel.child(wrap().children(AVERAGES.iter().enumerate().map(
+                panel = panel.child(choices(3).children(AVERAGES.iter().enumerate().map(
                     |(i, &(name, average))| {
                         chip(("average", i), name, edit.average == average, &theme).on_click(
                             Self::change_condition(move |edit| edit.average = average, cx),
@@ -323,7 +305,7 @@ impl Root {
         }
 
         panel = match edit.kind {
-            CondKind::Scale => panel.child(section_title("色", &theme)).child(wrap().children(
+            CondKind::Scale => panel.child(section_title("色", &theme)).child(choices(4).children(
                 SCALES.iter().enumerate().map(|(i, &(name, colors))| {
                     let scale = m5::preset_scale(colors);
                     let on = edit.scale == scale;
@@ -335,7 +317,7 @@ impl Root {
                         ))
                 }),
             )),
-            CondKind::Bar => panel.child(section_title("色", &theme)).child(wrap().children(
+            CondKind::Bar => panel.child(section_title("色", &theme)).child(choices(4).children(
                 BARS.iter().enumerate().map(|(i, &(name, color))| {
                     let on = paint_of(edit.bar.color) == gpui::rgb(color);
                     sample(("bar", i), name, on, &theme)
@@ -349,7 +331,7 @@ impl Root {
             )),
             _ => panel
                 .child(section_title("書式", &theme))
-                .child(wrap().children(FORMATS.iter().enumerate().map(|(i, &preset)| {
+                .child(choices(5).children(FORMATS.iter().enumerate().map(|(i, &preset)| {
                     let format = m5::preset_format(preset);
                     let on = (edit.format.fill, edit.format.text) == (format.fill, format.text);
                     sample(("format", i), preset.0, on, &theme)
@@ -365,7 +347,7 @@ impl Root {
                         ))
                 })))
                 .child(
-                    wrap()
+                    choices(3)
                         .child(
                             chip("cond-bold", "太字", edit.format.bold == Some(true), &theme)
                                 .on_click(Self::change_condition(
@@ -394,7 +376,7 @@ impl Root {
                         ),
                 )
                 .child(toggle_row(
-                    "当てはまったら、後のルールを使わない",
+                    "後のルールを使わない",
                     switch("cond-stop", "当てはまったら、後のルールを使わない", edit.stop, &theme)
                         .on_click(Self::change_condition(|edit| edit.stop = !edit.stop, cx)),
                 )),
@@ -415,39 +397,37 @@ impl Root {
                         cx.notify();
                     },
                 )))
-                .child(button("cond-apply", "適用", true, &theme).on_click(cx.listener(
+                .child(button("cond-apply", "適用", false, &theme).on_click(cx.listener(
                     |this, _, _, cx| {
                         let _ = this.workspace.apply_condition();
                         cx.notify();
                     },
                 ))),
         );
-        popup_overlay(panel)
+        panel.into_any_element()
     }
 
     pub(crate) fn validation_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = self.theme;
         let check = self.workspace.check_panel.as_ref()?;
-        let close = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.workspace.side_panel = None;
-            cx.notify();
-        });
-        let mut panel = side_popup_shell("validation-panel", "入力規則", &theme, close)
+        let mut panel = stack("validation-panel")
             .child(field("範囲", self.field_input(AREA, cx)))
             .child(section_title("入力できるもの", &theme))
-            .child(wrap().children(CHECK_KINDS.iter().enumerate().map(|(i, &(name, kind))| {
-                chip(("check", i), name, check.kind == kind, &theme).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if let Some(check) = &mut this.workspace.check_panel {
-                            check.kind = kind;
-                            check.error = None;
-                        }
-                        cx.notify();
-                    },
-                ))
-            })));
+            .child(choices(3).children(CHECK_KINDS.iter().enumerate().map(
+                |(i, &(name, kind))| {
+                    chip(("check", i), name, check.kind == kind, &theme).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(check) = &mut this.workspace.check_panel {
+                                check.kind = kind;
+                                check.error = None;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                },
+            )));
         if check.compares() {
-            panel = panel.child(wrap().children(COMPARES.iter().enumerate().map(
+            panel = panel.child(choices(3).children(COMPARES.iter().enumerate().map(
                 |(i, &(name, op)): (usize, &(&'static str, Compare))| {
                     chip(("check-op", i), name, check.op == op, &theme).on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -503,16 +483,18 @@ impl Root {
                 ),
             ))
             .child(section_title("合わない入力", &theme))
-            .child(wrap().children(SEVERITIES.iter().enumerate().map(|(i, &(name, severity))| {
-                chip(("severity", i), name, check.severity == severity, &theme).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(check) = &mut this.workspace.check_panel {
-                            check.severity = severity;
-                        }
-                        cx.notify();
-                    }),
-                )
-            })))
+            .child(choices(3).children(SEVERITIES.iter().enumerate().map(
+                |(i, &(name, severity))| {
+                    chip(("severity", i), name, check.severity == severity, &theme).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(check) = &mut this.workspace.check_panel {
+                                check.severity = severity;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                },
+            )))
             .child(field("知らせる文", self.field_input(ERROR, cx)))
             .child(field("入力の案内", self.field_input(PROMPT, cx)))
             .children(check.error.as_deref().map(|message| error_text(message, &theme)))
@@ -530,14 +512,14 @@ impl Root {
                             }),
                         ))
                     })
-                    .child(button("check-apply", "適用", true, &theme).on_click(cx.listener(
+                    .child(button("check-apply", "適用", false, &theme).on_click(cx.listener(
                         |this, _, _, cx| {
                             let _ = this.workspace.apply_validation();
                             cx.notify();
                         },
                     ))),
             );
-        Some(popup_overlay(panel))
+        Some(panel.into_any_element())
     }
 
     // ---- CSV ----
@@ -558,24 +540,21 @@ impl Root {
         let csv = self.workspace.csv_panel.as_ref()?;
         let doc = self.workspace.doc();
         let can_reopen = doc.path.is_some() && !doc.is_dirty() && self.file_job.is_none();
-        let close = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.workspace.side_panel = None;
-            cx.notify();
-        });
-        let panel = side_popup_shell("csv-panel", "CSV の読み書き", &theme, close)
+        let panel = stack("csv-panel")
             .child(section_title("文字コード", &theme))
-            .child(wrap().children(Charset::CHOICES.into_iter().enumerate().map(|(i, charset)| {
-                chip(("charset", i), charset.name(), csv.style.charset == charset, &theme).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(csv) = &mut this.workspace.csv_panel {
-                            csv.style.charset = charset;
-                        }
-                        cx.notify();
-                    }),
-                )
-            })))
+            .child(choices(2).children(Charset::CHOICES.into_iter().enumerate().map(
+                |(i, charset)| {
+                    chip(("charset", i), charset.name(), csv.style.charset == charset, &theme)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(csv) = &mut this.workspace.csv_panel {
+                                csv.style.charset = charset;
+                            }
+                            cx.notify();
+                        }))
+                },
+            )))
             .child(section_title("区切り", &theme))
-            .child(wrap().children(SEPARATORS.into_iter().enumerate().map(
+            .child(choices(3).children(SEPARATORS.into_iter().enumerate().map(
                 |(i, (name, separator))| {
                     chip(("separator", i), name, csv.style.separator == separator, &theme).on_click(
                         cx.listener(move |this, _, _, cx| {
@@ -612,7 +591,7 @@ impl Root {
                         },
                     )))
                     .child(
-                        button("csv-reopen", "開き直す", true, &theme)
+                        button("csv-reopen", "開き直す", false, &theme)
                             .when(!can_reopen, |d| d.opacity(0.4))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if can_reopen {
@@ -621,7 +600,7 @@ impl Root {
                             })),
                     ),
             );
-        Some(popup_overlay(panel))
+        Some(panel.into_any_element())
     }
 }
 

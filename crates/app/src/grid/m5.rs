@@ -770,11 +770,13 @@ impl WorkspaceState {
         self.chart_error = None;
     }
 
-    /// ポップアップを出したシートから離れたら、閉じる。
-    pub fn close_stale_panels(&mut self) {
+    /// 細かい設定を出したシートから離れたら、閉じる。閉じたものを返す。
+    pub fn close_stale_panels(&mut self) -> Option<SidePanel> {
+        let mut moved = false;
         let here = (self.doc().id, self.doc().active_sheet);
         if self.home != here {
             self.home = here;
+            moved = true;
             self.selected_chart = None;
             self.chart_preview = None;
             self.suggest = None;
@@ -792,11 +794,11 @@ impl WorkspaceState {
                 .read_book(|b| self.selected_chart.is_none_or(|id| b.chart(id).is_none()))
                 .unwrap_or(false),
             Some(SidePanel::Csv) => self.csv_panel.as_ref().is_none_or(|p| p.doc_id != here.0),
+            // どちらも、範囲と列を前のシートから取っている。
+            Some(SidePanel::Sort | SidePanel::Filter) => moved,
             _ => false,
         };
-        if stale {
-            self.side_panel = None;
-        }
+        if stale { self.side_panel.take() } else { None }
     }
 
     // ---- 条件付き書式 ----

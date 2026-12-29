@@ -1,4 +1,4 @@
-//! 窓の骨組み。左に浮いたガラスのサイドバー、上に操作、中央に不透明な表、下に集計と案内。
+//! 窓の骨組み。左に機能の列と操作盤、上に操作、中央に不透明な表、下にシートの一覧と集計。
 
 mod dialogs;
 mod files;
@@ -7,10 +7,14 @@ mod header;
 mod overlay;
 mod palette;
 mod panels;
+mod rail;
 mod rules;
-mod sidebar;
+#[cfg(test)]
+mod screen_tests;
 mod status;
+mod tabs;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -18,8 +22,8 @@ use std::sync::atomic::AtomicBool;
 use gpui::{
     AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, ExternalPaths,
     FocusHandle, Focusable, FontWeight, KeyDownEvent, KeystrokeEvent, MouseButton, Pixels, Point,
-    Role, ScrollHandle, SharedString, Stateful, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    Role, ScrollHandle, Stateful, Subscription, Task, TitlebarOptions, Window, WindowBounds,
+    WindowHandle, WindowOptions, div, prelude::*, px, size,
 };
 use table_editor_core::chart::ChartKind;
 use table_editor_core::style::BorderKind;
@@ -31,6 +35,7 @@ use crate::grid::batch::{MoveDir, PasteControl};
 use crate::grid::commands::search_commands;
 use crate::grid::m4::{FilterCondKind, SidePanel};
 use crate::grid::m5::{CheckPanel, CondEdit, FIELDS};
+use crate::grid::sections::Section;
 use crate::grid::state::{
     ClosePlan, CloseTarget, EditKey, EditKeyOutcome, EditOrigin, WorkspaceState,
 };
@@ -45,11 +50,20 @@ use crate::widgets::{glyph, icon_button, motion};
 pub(crate) const NAME: &str = "TableEditor";
 /// 窓の端と、浮いた部品の間。
 pub(crate) const EDGE: f32 = 12.;
-pub(crate) const SIDEBAR: f32 = 184.;
+/// 機能の列の幅。
+pub(crate) const RAIL: f32 = 64.;
+/// 操作盤の幅。
+pub(crate) const PANEL: f32 = 264.;
 pub(crate) const HEADER: f32 = 64.;
 pub(crate) const ROW: f32 = 34.;
 
-pub fn open(cx: &mut App) {
+/// 窓を1つ開く。`path` があれば、そのファイルも開く。
+/// `shown` が偽なら、窓を画面に出さない（操作テストと速さの計測で使う）。
+pub fn open_window(
+    path: Option<PathBuf>,
+    shown: bool,
+    cx: &mut App,
+) -> Task<gpui::Result<WindowHandle<Root>>> {
     let bounds = Bounds::centered(None, size(px(1360.), px(850.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -59,16 +73,29 @@ pub fn open(cx: &mut App) {
             traffic_light_position: None,
         }),
         window_min_size: Some(size(px(820.), px(480.))),
+        focus: shown,
+        show: shown,
         ..Default::default()
     };
-    let opening = cx.open_window(options, |window, cx| {
+    cx.open_window(options, |window, cx| {
         let root = cx.new(|cx| Root::new(window, cx));
         let weak = root.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| this.on_should_close(window, cx)).unwrap_or(true)
         });
+        if let Some(path) = path {
+            root.update(cx, |_, cx| {
+                cx.defer_in(window, |this, window, cx| this.open_path(path, window, cx));
+            });
+        }
         root
-    });
+    })
+}
+
+pub fn open(cx: &mut App) {
+    // 「プログラムから開く」などで渡されたファイル。
+    let given = std::env::args_os().nth(1).map(PathBuf::from);
+    let opening = open_window(given.and_then(|path| std::path::absolute(path).ok()), true, cx);
     cx.spawn(async move |_| {
         if let Err(error) = opening.await {
             eprintln!("窓を開けない: {error}");
@@ -110,18 +137,24 @@ pub struct Root {
     pub(crate) file_job: Option<FileJob>,
     pub(crate) paste_control: Option<Arc<PasteControl>>,
     pub(crate) summary_cancel: Option<Arc<AtomicBool>>,
-    pub(crate) options_open: bool,
     pub(crate) slider_held: bool,
     pub(crate) confirm_close: Option<CloseTarget>,
     pub(crate) close_plan: Option<ClosePlan>,
     /// 保存する前に確かめていること。
     pub(crate) confirm_save: Option<PendingSave>,
     pub(crate) force_close: bool,
-    /// 右側のポップアップで使い回す入力欄。
+    /// 操作盤の細かい設定で使い回す入力欄。
     pub(crate) field_inputs: [Entity<TextInput>; FIELDS],
     pub(crate) suggest_scroll: ScrollHandle,
-    /// グラフの種類を選ぶ画面を出した場所。
-    pub(crate) chart_menu: Option<Point<Pixels>>,
+    /// 操作のメニューを出しているシートと、その場所。
+    pub(crate) sheet_menu: Option<(usize, Point<Pixels>)>,
+    pub(crate) tab_scroll: ScrollHandle,
+    /// 見出しの一覧を合わせたブックとシート。
+    pub(crate) shown_sheet: (u64, usize),
+    /// 最後に読めたシートの名前。
+    pub(crate) known_sheets: RefCell<Vec<String>>,
+    /// 開いている機能を、少し後で設定ファイルに書く処理。
+    pub(crate) remember_task: Option<Task<()>>,
     pub(crate) keeper: Keeper,
     pub(crate) found_backups: Vec<Found>,
     pub(crate) backing_up: bool,
@@ -186,11 +219,12 @@ impl Root {
         // 表と入力欄の割り当てより先に、候補の一覧と編集中の矢印を扱う。
         let weak = cx.entity().downgrade();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            crate::timing::input();
             let _ = weak.update(cx, |this, cx| this.on_keystroke(event, window, cx));
         }));
 
         let folder = Settings::file_path().map(|path| path.with_file_name("backups"));
-        let this = Self {
+        let mut this = Self {
             settings,
             theme,
             workspace: WorkspaceState::new(),
@@ -212,7 +246,6 @@ impl Root {
             file_job: None,
             paste_control: None,
             summary_cancel: None,
-            options_open: false,
             slider_held: false,
             confirm_close: None,
             close_plan: None,
@@ -220,7 +253,11 @@ impl Root {
             force_close: false,
             field_inputs,
             suggest_scroll: ScrollHandle::new(),
-            chart_menu: None,
+            sheet_menu: None,
+            tab_scroll: ScrollHandle::new(),
+            shown_sheet: (0, 0),
+            known_sheets: RefCell::default(),
+            remember_task: None,
             keeper: Keeper::new(folder),
             found_backups: Vec::new(),
             backing_up: false,
@@ -230,19 +267,14 @@ impl Root {
             input_modes: InputModes::default(),
             _subscriptions: subscriptions,
         };
+        this.open_first_detail();
         this.start_backups(window, cx);
-        // 「プログラムから開く」などで渡されたファイル。
-        let given = std::env::args_os().nth(1).map(PathBuf::from);
-        if let Some(path) = given.and_then(|path| std::path::absolute(path).ok()) {
-            cx.defer_in(window, |this, window, cx| this.open_path(path, window, cx));
-        }
         this
     }
 
     /// 答えるまで、ほかの操作を受け付けない画面を出しているか。
     fn is_modal(&self) -> bool {
-        self.options_open
-            || self.confirm_close.is_some()
+        self.confirm_close.is_some()
             || self.confirm_save.is_some()
             || self.workspace.merge_prompt.is_some()
             || !self.found_backups.is_empty()
@@ -271,7 +303,6 @@ impl Root {
             self.cancel_save(cx);
         }
         self.confirm_close = None;
-        self.options_open = false;
         self.workspace.merge_prompt = None;
         self.found_backups.clear();
         cx.notify();
@@ -470,7 +501,7 @@ impl Root {
                 return;
             }
         }
-        if !in_cell || !self.workspace.is_editing() {
+        if in_grid || !self.workspace.is_editing() {
             return;
         }
         let dir = match key {
@@ -483,10 +514,9 @@ impl Root {
             "home" | "end" | "d" | "r" if m.control => return cx.stop_propagation(),
             _ => return,
         };
+        // 左右は文字の中を動く。上下は、1行なら確定して隣のセルへ移る。
         let sideways = matches!(dir, MoveDir::Left | MoveDir::Right);
-        let overwrite =
-            self.workspace.editing.as_ref().is_some_and(|e| e.origin == EditOrigin::Overwrite);
-        if plain && overwrite {
+        if plain && !sideways {
             cx.stop_propagation();
             if self.workspace.handle_edit_key(EditKey::Arrow(dir)) == EditKeyOutcome::Committed {
                 self.finish_edit_and_focus_grid(window, cx);
@@ -529,11 +559,7 @@ impl Root {
     }
 
     fn begin_in_cell_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 打っている途中なら、打った文字を残して、矢印で中を動けるようにする。
-        if let Some(edit) = &mut self.workspace.editing {
-            if edit.origin == EditOrigin::Overwrite {
-                edit.origin = EditOrigin::InCell;
-            }
+        if self.workspace.is_editing() {
             return;
         }
         let Some(text) = self.workspace.start_edit(EditOrigin::InCell) else {
@@ -878,7 +904,8 @@ impl Render for Root {
                 crate::system::set_input_mode(on);
             }
         }
-        self.workspace.close_stale_panels();
+        self.settle_panel(cx);
+        self.follow_sheet();
         self.sync_fields(window, cx);
         self.update_modal_focus(window, cx);
         self.refresh_hidden_rows_if_needed(window, cx);
@@ -933,7 +960,12 @@ impl Render for Root {
                             window.focus(&this.grid_focus, cx);
                             cx.notify();
                         }
-                        GridMouseOutcome::FocusGrid | GridMouseOutcome::Chart => {
+                        outcome @ (GridMouseOutcome::FocusGrid | GridMouseOutcome::Chart) => {
+                            if outcome == GridMouseOutcome::Chart
+                                && this.settings.section == Some(Section::Chart)
+                            {
+                                this.workspace.open_chart_panel();
+                            }
                             window.focus(&this.grid_focus, cx);
                             cx.notify();
                         }
@@ -1063,6 +1095,8 @@ impl Render for Root {
         .child(grid_canvas)
         .children(self.cell_overlay(cx));
 
+        // 操作盤を開いている間は、表をその右へ寄せる。
+        let left = EDGE * 2. + RAIL + self.settings.section.map_or(0., |_| PANEL + EDGE);
         div()
             .id("root")
             // 確認の画面を出している間は、Ctrl+S などの割り当ても止める。
@@ -1126,8 +1160,8 @@ impl Render for Root {
                 }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &grid::OpenFormat, _, cx| {
-                this.toggle_side_panel(SidePanel::Format, cx);
+            .on_action(cx.listener(|this, _: &grid::OpenFormat, w, cx| {
+                this.toggle_section(Section::Text, w, cx);
             }))
             .on_action(cx.listener(|this, _: &grid::OpenFind, w, cx| {
                 this.open_find_panel(false, w, cx);
@@ -1169,7 +1203,7 @@ impl Render for Root {
             .child(
                 div()
                     .absolute()
-                    .left(px(EDGE * 2. + SIDEBAR))
+                    .left(px(left))
                     .right(px(EDGE))
                     .top(px(HEADER))
                     .bottom(px(EDGE))
@@ -1178,16 +1212,16 @@ impl Render for Root {
                     .gap(px(6.))
                     .child(self.formula_bar(cx))
                     .child(grid_container)
+                    .child(self.sheet_tabs(cx))
                     .child(self.status_bar(cx)),
             )
             .child(div().track_focus(&self.modal_focus))
             .child(self.header(window, cx))
-            .child(self.sidebar(cx))
-            .children(self.render_side_panel(cx))
-            .children(self.chart_menu(cx))
+            .child(self.rail(cx))
+            .children(self.section_panel(cx))
+            .children(self.sheet_menu(window, cx))
             .when(self.workspace.palette.open, |d| d.child(self.command_palette_overlay(cx)))
             .children(self.merge_dialog(cx))
-            .when(self.options_open && self.confirm_close.is_none(), |d| d.child(self.options(cx)))
             .when(!self.found_backups.is_empty(), |d| d.child(self.restore_dialog(cx)))
             .when_some(self.confirm_close, |d, target| d.child(self.close_dialog(target, cx)))
             .when_some(self.confirm_save.clone(), |d, save| d.child(self.save_dialog(save, cx)))
@@ -1230,16 +1264,6 @@ pub fn sheet(
                 )
                 .child(icon_button("close", glyph::CLOSE, "閉じる", false, theme).on_click(close)),
         )
-}
-
-/// 見出しのある1行。
-pub fn line(label: impl Into<SharedString>) -> Div {
-    div()
-        .min_h(px(40.))
-        .flex()
-        .items_center()
-        .gap(px(16.))
-        .child(div().w(px(84.)).flex_none().child(label.into()))
 }
 
 /// 後ろを暗くして、窓の中央に出す。

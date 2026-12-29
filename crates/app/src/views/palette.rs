@@ -10,7 +10,7 @@ use table_editor_core::style::{Horizontal, StylePatch};
 use table_editor_core::{Axis, sort};
 
 use crate::grid::commands::{CommandId, search_commands};
-use crate::grid::m4::SidePanel;
+use crate::grid::sections::Section;
 use crate::grid::state::WorkspaceState;
 use crate::views::{Root, centered, sheet};
 use crate::widgets::{button, input_box, motion};
@@ -31,20 +31,6 @@ impl Root {
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.palette.close();
         window.focus(&self.grid_focus, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_side_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
-        if self.workspace.side_panel == Some(panel) {
-            self.workspace.side_panel = None;
-        } else {
-            if let Err(err) = self.workspace.commit_before_action() {
-                self.workspace.set_error(err.to_string());
-                cx.notify();
-                return;
-            }
-            self.workspace.side_panel = Some(panel);
-        }
         cx.notify();
     }
 
@@ -121,7 +107,8 @@ impl Root {
                 self.workspace.toggle_strikethrough().err().map(|e| e.to_string())
             }
             CommandId::OpenFormat => {
-                self.workspace.side_panel = Some(SidePanel::Format);
+                self.workspace.palette.close();
+                self.open_section(Section::Text, window, cx);
                 None
             }
             CommandId::AlignLeft => self
@@ -330,9 +317,8 @@ impl Root {
                 return;
             }
             CommandId::OpenSettings => {
-                self.options_open = true;
-                cx.notify();
-                return;
+                self.open_section(Section::Settings, window, cx);
+                None
             }
         };
 

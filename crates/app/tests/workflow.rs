@@ -50,11 +50,17 @@ fn japanese_ime_flow_keeps_first_char_and_ignores_composing_keys() {
 }
 
 #[test]
-fn f2_edit_vs_overwrite_arrow_and_invalid_formula_recovery() {
+fn arrows_while_editing_and_invalid_formula_recovery() {
     let mut ws = WorkspaceState::new();
     ws.on_input_changed("100".into(), false, false);
-    assert_eq!(ws.handle_edit_key(EditKey::Arrow(MoveDir::Right)), EditKeyOutcome::Committed);
-    assert_eq!(ws.active_cell(), Pos::new(1, 2));
+    // 左右は文字の中を動く。上下は、1行なら確定して移り、複数行なら行の間を動く。
+    assert_eq!(ws.handle_edit_key(EditKey::Arrow(MoveDir::Right)), EditKeyOutcome::PassToInput);
+    ws.on_input_changed("1\n2".into(), false, false);
+    assert_eq!(ws.handle_edit_key(EditKey::Arrow(MoveDir::Down)), EditKeyOutcome::PassToInput);
+    ws.on_input_changed("100".into(), false, false);
+    assert_eq!(ws.handle_edit_key(EditKey::Arrow(MoveDir::Down)), EditKeyOutcome::Committed);
+    assert_eq!(ws.active_cell(), Pos::new(2, 1));
+    ws.jump_to(0, Pos::new(1, 2)).unwrap();
 
     let initial = ws.start_edit(EditOrigin::InCell);
     assert_eq!(initial.as_deref(), Some(""));

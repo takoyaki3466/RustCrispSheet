@@ -604,7 +604,7 @@ fn paint_pane(
             let bg = if active { alpha(theme.accent, 0.16) } else { theme.ink(0.06) };
             window.paint_quad(fill(btn_bounds, bg).corner_radii(px(4.)));
 
-            let fg = if active { theme.accent } else { theme.sub };
+            let fg = if active { theme.accent_text } else { theme.sub };
             let glyph_str = glyph::DOWN;
             let run = TextRun {
                 len: glyph_str.len(),

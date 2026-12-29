@@ -14,10 +14,9 @@ pub const SYNC_FILTER_ROWS: u32 = 10_000;
 /// 見出しの推測で、1行目の下に調べる行数。
 const HEADER_PROBE_ROWS: u32 = 10;
 
-/// 右側に開くポップアップの種類。
+/// 操作盤の中で開く、細かい設定の種類。同時に1つだけ開く。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidePanel {
-    Format,
     Sort,
     Filter,
     FindReplace,

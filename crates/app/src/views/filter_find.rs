@@ -1,52 +1,21 @@
 //! 右側に重なるポップアップ（フィルター・検索と置換）。表は見えたままにする。
 
-use gpui::{AnyElement, ClickEvent, Context, Role, Toggled, div, prelude::*, px};
+use gpui::{AnyElement, Context, Role, div, prelude::*, px};
 use table_editor_core::address::column_name;
 use table_editor_core::{filter, find};
 
 use crate::grid::m4::{FilterCondKind, FilterTab, FindScopeKind};
-use crate::theme::{Theme, alpha};
 use crate::views::Root;
-use crate::views::panels::{popup_overlay, section_title, side_popup_shell};
-use crate::widgets::{button, glyph, icon, input_box, link, segment, segments, switch};
-
-fn opt_chip(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<gpui::SharedString>,
-    on: bool,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    let label = label.into();
-    let hover = theme.ink(0.08);
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(px(8.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(12.))
-        .cursor_pointer()
-        .when(on, |d| d.bg(alpha(theme.accent, 0.16)).text_color(theme.accent))
-        .when(!on, |d| d.bg(theme.ink(0.05)).hover(move |s| s.bg(hover)))
-        .child(label)
-}
+use crate::views::panels::{chip, section_title};
+use crate::views::rail::stack;
+use crate::widgets::{button, choices, glyph, icon, input_box, link, segment, segments, switch};
 
 impl Root {
     pub(crate) fn filter_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.workspace.filter_panel.as_ref()?;
         let theme = self.theme;
         let col = state.column;
-        let title = format!("{} 列のフィルター", column_name(col));
-        let close = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.workspace.side_panel = None;
-            this.workspace.filter_panel = None;
-            cx.notify();
-        });
+        let title = format!("{} 列", column_name(col));
 
         let tab_idx = match state.tab {
             FilterTab::Values => 0,
@@ -78,7 +47,9 @@ impl Root {
             ],
         );
 
-        let mut panel = side_popup_shell("filter-panel", title, &theme, close).child(tabs);
+        let mut panel = stack("filter-panel")
+            .child(div().text_size(px(12.)).text_color(theme.sub).child(title))
+            .child(tabs);
 
         match state.tab {
             FilterTab::Values => {
@@ -207,9 +178,9 @@ impl Root {
                     ("文字の条件", FilterCondKind::Text),
                     ("上位・下位", FilterCondKind::TopBottom),
                 ];
-                panel = panel.child(div().flex().flex_wrap().gap(px(4.)).children(
-                    kinds.into_iter().enumerate().map(|(i, (label, kind))| {
-                        opt_chip(("fk", i), label, state.cond_kind == kind, &theme).on_click(
+                panel = panel.child(choices(3).children(kinds.into_iter().enumerate().map(
+                    |(i, (label, kind))| {
+                        chip(("fk", i), label, state.cond_kind == kind, &theme).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(p) = &mut this.workspace.filter_panel {
                                     p.cond_kind = kind;
@@ -218,8 +189,8 @@ impl Root {
                                 cx.notify();
                             }),
                         )
-                    }),
-                ));
+                    },
+                )));
 
                 match state.cond_kind {
                     FilterCondKind::Number => {
@@ -232,17 +203,18 @@ impl Root {
                             ("以下", filter::NumberOp::LessOrEqual),
                         ];
                         panel = panel
-                            .child(div().flex().flex_wrap().gap(px(4.)).children(
-                                ops.into_iter().enumerate().map(|(i, (label, op))| {
-                                    opt_chip(("fno1", i), label, state.num_op == op, &theme)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                            .child(choices(3).children(ops.into_iter().enumerate().map(
+                                |(i, (label, op))| {
+                                    chip(("fno1", i), label, state.num_op == op, &theme).on_click(
+                                        cx.listener(move |this, _, _, cx| {
                                             if let Some(p) = &mut this.workspace.filter_panel {
                                                 p.num_op = op;
                                             }
                                             cx.notify();
-                                        }))
-                                }),
-                            ))
+                                        }),
+                                    )
+                                },
+                            )))
                             .child(input_box(&self.filter_val1_input, &theme, cx))
                             .child(
                                 div()
@@ -269,11 +241,9 @@ impl Root {
                             )
                             .when(state.num_second, |d| {
                                 d.child(
-                                    div()
-                                        .flex()
-                                        .gap(px(6.))
+                                    choices(2)
                                         .child(
-                                            opt_chip(
+                                            chip(
                                                 "fn-and",
                                                 "かつ（AND）",
                                                 state.num_join == filter::Join::And,
@@ -291,7 +261,7 @@ impl Root {
                                             ),
                                         )
                                         .child(
-                                            opt_chip(
+                                            chip(
                                                 "fn-or",
                                                 "または（OR）",
                                                 state.num_join == filter::Join::Or,
@@ -309,17 +279,17 @@ impl Root {
                                             ),
                                         ),
                                 )
-                                .child(div().flex().flex_wrap().gap(px(4.)).children(
-                                    ops.into_iter().enumerate().map(|(i, (label, op))| {
-                                        opt_chip(("fno2", i), label, state.num_op2 == op, &theme)
+                                .child(choices(3).children(ops.into_iter().enumerate().map(
+                                    |(i, (label, op))| {
+                                        chip(("fno2", i), label, state.num_op2 == op, &theme)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(p) = &mut this.workspace.filter_panel {
                                                     p.num_op2 = op;
                                                 }
                                                 cx.notify();
                                             }))
-                                    }),
-                                ))
+                                    },
+                                )))
                                 .child(input_box(
                                     &self.filter_val2_input,
                                     &theme,
@@ -337,36 +307,36 @@ impl Root {
                             ("一致しない", filter::TextOp::NotEqual),
                         ];
                         panel = panel
-                            .child(div().flex().flex_wrap().gap(px(4.)).children(
-                                ops.into_iter().enumerate().map(|(i, (label, op))| {
-                                    opt_chip(("fto", i), label, state.text_op == op, &theme)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                            .child(choices(3).children(ops.into_iter().enumerate().map(
+                                |(i, (label, op))| {
+                                    chip(("fto", i), label, state.text_op == op, &theme).on_click(
+                                        cx.listener(move |this, _, _, cx| {
                                             if let Some(p) = &mut this.workspace.filter_panel {
                                                 p.text_op = op;
                                             }
                                             cx.notify();
-                                        }))
-                                }),
-                            ))
+                                        }),
+                                    )
+                                },
+                            )))
                             .child(input_box(&self.filter_val1_input, &theme, cx));
                     }
                     FilterCondKind::TopBottom => {
                         panel = panel
                             .child(
-                                div()
-                                    .flex()
-                                    .gap(px(6.))
+                                choices(4)
                                     .child(
-                                        opt_chip("ftb-top", "上位", state.top_is_top, &theme)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        chip("ftb-top", "上位", state.top_is_top, &theme).on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 if let Some(p) = &mut this.workspace.filter_panel {
                                                     p.top_is_top = true;
                                                 }
                                                 cx.notify();
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .child(
-                                        opt_chip("ftb-bot", "下位", !state.top_is_top, &theme)
+                                        chip("ftb-bot", "下位", !state.top_is_top, &theme)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(p) = &mut this.workspace.filter_panel {
                                                     p.top_is_top = false;
@@ -375,22 +345,24 @@ impl Root {
                                             })),
                                     )
                                     .child(
-                                        opt_chip("ftb-cnt", "件", !state.top_percent, &theme)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        chip("ftb-cnt", "件", !state.top_percent, &theme).on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 if let Some(p) = &mut this.workspace.filter_panel {
                                                     p.top_percent = false;
                                                 }
                                                 cx.notify();
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .child(
-                                        opt_chip("ftb-pct", "%", state.top_percent, &theme)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        chip("ftb-pct", "%", state.top_percent, &theme).on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 if let Some(p) = &mut this.workspace.filter_panel {
                                                     p.top_percent = true;
                                                 }
                                                 cx.notify();
-                                            })),
+                                            }),
+                                        ),
                                     ),
                             )
                             .child(input_box(&self.filter_val1_input, &theme, cx));
@@ -406,44 +378,34 @@ impl Root {
         }
 
         panel = panel.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    link("filter-clear-col", "この列を解除", &theme).text_size(px(12.)).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if let Err(err) = this.workspace.clear_filter_column(col) {
-                                this.workspace.set_error(err.to_string());
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(button("filter-clear-all", "すべて解除", false, &theme).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Err(err) = this.workspace.clear_filter() {
-                                    this.workspace.set_error(err.to_string());
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(button("filter-apply", "条件を適用", false, &theme).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Err(msg) = this.workspace.apply_filter_panel() {
-                                    this.workspace.set_error(msg);
-                                }
-                                cx.notify();
-                            }),
-                        )),
-                ),
+            choices(3)
+                .child(chip("filter-clear-col", "この列を解除", false, &theme).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this.workspace.clear_filter_column(col) {
+                            this.workspace.set_error(err.to_string());
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .child(chip("filter-clear-all", "すべて解除", false, &theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Err(err) = this.workspace.clear_filter() {
+                            this.workspace.set_error(err.to_string());
+                        }
+                        cx.notify();
+                    },
+                )))
+                .child(chip("filter-apply", "条件を適用", false, &theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Err(msg) = this.workspace.apply_filter_panel() {
+                            this.workspace.set_error(msg);
+                        }
+                        cx.notify();
+                    },
+                ))),
         );
 
-        Some(popup_overlay(panel))
+        Some(panel.into_any_element())
     }
 
     pub(crate) fn find_replace_panel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -452,10 +414,6 @@ impl Root {
         let replace_mode = fr.replace_mode;
         let count_label = fr.count_label();
         let status = fr.status.clone();
-        let close = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.workspace.side_panel = None;
-            cx.notify();
-        });
 
         let mode_tabs = segments(
             "fr-mode",
@@ -480,154 +438,146 @@ impl Root {
         let scopes = [
             ("選択範囲", FindScopeKind::Area),
             ("シート", FindScopeKind::Sheet),
-            ("ブック全体", FindScopeKind::Book),
+            ("ブック", FindScopeKind::Book),
         ];
         let scope_idx = scopes.iter().position(|(_, s)| *s == fr.scope);
 
         let look_ins = [("表示文字", find::LookIn::Display), ("数式", find::LookIn::Formulas)];
         let look_idx = look_ins.iter().position(|(_, l)| *l == fr.options.look_in);
 
-        let panel = side_popup_shell(
-            "find-replace-panel",
-            if replace_mode { "検索と置換" } else { "検索" },
-            &theme,
-            close,
-        )
-        .child(mode_tabs)
-        .child(input_box(&self.find_input, &theme, cx))
-        .when(replace_mode, |d| d.child(input_box(&self.replace_input, &theme, cx)))
-        .when(!count_label.is_empty(), |d| {
-            d.child(div().text_size(px(12.)).text_color(theme.sub).child(count_label))
-        })
-        .when_some(status, |d, msg| {
-            d.child(div().text_size(px(12.)).text_color(theme.accent).child(msg))
-        })
-        .child(section_title("範囲", &theme))
-        .child(segments(
-            "fr-scope",
-            &theme,
-            scope_idx,
-            scopes.into_iter().enumerate().map(|(i, (label, scope))| {
-                segment(("frs", i), label, fr.scope == scope, &theme).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.workspace.find_replace.scope = scope;
-                        if scope == FindScopeKind::Area {
-                            this.workspace.find_replace.fixed_area =
-                                Some(this.workspace.selection_area());
-                        }
-                        this.workspace.refresh_find();
-                        cx.notify();
-                    },
-                ))
-            }),
-        ))
-        .child(segments(
-            "fr-look",
-            &theme,
-            look_idx,
-            look_ins.into_iter().enumerate().map(|(i, (label, look))| {
-                segment(("frl", i), label, fr.options.look_in == look, &theme).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.workspace.find_replace.options.look_in = look;
-                        this.workspace.refresh_find();
-                        cx.notify();
-                    }),
-                )
-            }),
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(
-                    opt_chip("fr-case", "大文字・小文字を区別", fr.options.case_sensitive, &theme)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.find_replace.options.case_sensitive =
-                                !this.workspace.find_replace.options.case_sensitive;
+        let panel = stack("find-replace-panel")
+            .child(mode_tabs)
+            .child(input_box(&self.find_input, &theme, cx))
+            .when(replace_mode, |d| d.child(input_box(&self.replace_input, &theme, cx)))
+            .when(!count_label.is_empty(), |d| {
+                d.child(div().text_size(px(12.)).text_color(theme.sub).child(count_label))
+            })
+            .when_some(status, |d, msg| {
+                d.child(div().text_size(px(12.)).text_color(theme.accent_text).child(msg))
+            })
+            .child(section_title("範囲", &theme))
+            .child(segments(
+                "fr-scope",
+                &theme,
+                scope_idx,
+                scopes.into_iter().enumerate().map(|(i, (label, scope))| {
+                    segment(("frs", i), label, fr.scope == scope, &theme).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.workspace.find_replace.scope = scope;
+                            if scope == FindScopeKind::Area {
+                                this.workspace.find_replace.fixed_area =
+                                    Some(this.workspace.selection_area());
+                            }
                             this.workspace.refresh_find();
                             cx.notify();
-                        })),
-                )
-                .child(
-                    opt_chip("fr-whole", "セル全体と一致", fr.options.whole_cell, &theme).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.workspace.find_replace.options.whole_cell =
-                                !this.workspace.find_replace.options.whole_cell;
+                        },
+                    ))
+                }),
+            ))
+            .child(segments(
+                "fr-look",
+                &theme,
+                look_idx,
+                look_ins.into_iter().enumerate().map(|(i, (label, look))| {
+                    segment(("frl", i), label, fr.options.look_in == look, &theme).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.workspace.find_replace.options.look_in = look;
                             this.workspace.refresh_find();
                             cx.notify();
                         }),
+                    )
+                }),
+            ))
+            .child(
+                choices(1)
+                    .child(
+                        chip("fr-case", "大文字・小文字を区別", fr.options.case_sensitive, &theme)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.find_replace.options.case_sensitive =
+                                    !this.workspace.find_replace.options.case_sensitive;
+                                this.workspace.refresh_find();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        chip("fr-whole", "セル全体と一致", fr.options.whole_cell, &theme).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.workspace.find_replace.options.whole_cell =
+                                    !this.workspace.find_replace.options.whole_cell;
+                                this.workspace.refresh_find();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        chip("fr-wc", "ワイルドカード（* ?）", fr.options.wildcard, &theme)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.find_replace.options.wildcard =
+                                    !this.workspace.find_replace.options.wildcard;
+                                this.workspace.refresh_find();
+                                cx.notify();
+                            })),
                     ),
-                )
-                .child(
-                    opt_chip("fr-wc", "ワイルドカード（* ?）", fr.options.wildcard, &theme)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace.find_replace.options.wildcard =
-                                !this.workspace.find_replace.options.wildcard;
-                            this.workspace.refresh_find();
-                            cx.notify();
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap(px(6.))
-                .child(button("fr-prev", "前へ", false, &theme).on_click(cx.listener(
-                    |this, _, w, cx| {
-                        match this.workspace.find_prev() {
-                            Ok(true) => {
-                                this.grid.ensure_active_visible(&mut this.workspace);
-                                this.sync_inputs(w, cx);
-                            }
-                            Ok(false) => {}
-                            Err(err) => this.workspace.set_error(err.to_string()),
-                        }
-                        cx.notify();
-                    },
-                )))
-                .child(button("fr-next", "次へ", false, &theme).on_click(cx.listener(
-                    |this, _, w, cx| {
-                        match this.workspace.find_next() {
-                            Ok(true) => {
-                                this.grid.ensure_active_visible(&mut this.workspace);
-                                this.sync_inputs(w, cx);
-                            }
-                            Ok(false) => {}
-                            Err(err) => this.workspace.set_error(err.to_string()),
-                        }
-                        cx.notify();
-                    },
-                )))
-                .when(replace_mode, |d| {
-                    d.child(button("fr-rep1", "置換", false, &theme).on_click(cx.listener(
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(button("fr-prev", "前へ", false, &theme).on_click(cx.listener(
                         |this, _, w, cx| {
-                            match this.workspace.replace_current() {
-                                Ok(_) => {
+                            match this.workspace.find_prev() {
+                                Ok(true) => {
                                     this.grid.ensure_active_visible(&mut this.workspace);
                                     this.sync_inputs(w, cx);
                                 }
+                                Ok(false) => {}
                                 Err(err) => this.workspace.set_error(err.to_string()),
                             }
                             cx.notify();
                         },
                     )))
-                    .child(
-                        button("fr-repall", "すべて置換", false, &theme).on_click(cx.listener(
+                    .child(button("fr-next", "次へ", false, &theme).on_click(cx.listener(
+                        |this, _, w, cx| {
+                            match this.workspace.find_next() {
+                                Ok(true) => {
+                                    this.grid.ensure_active_visible(&mut this.workspace);
+                                    this.sync_inputs(w, cx);
+                                }
+                                Ok(false) => {}
+                                Err(err) => this.workspace.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        },
+                    )))
+                    .when(replace_mode, |d| {
+                        d.child(button("fr-rep1", "置換", false, &theme).on_click(cx.listener(
                             |this, _, w, cx| {
-                                match this.workspace.replace_all() {
-                                    Ok(_) => this.sync_inputs(w, cx),
+                                match this.workspace.replace_current() {
+                                    Ok(_) => {
+                                        this.grid.ensure_active_visible(&mut this.workspace);
+                                        this.sync_inputs(w, cx);
+                                    }
                                     Err(err) => this.workspace.set_error(err.to_string()),
                                 }
                                 cx.notify();
                             },
-                        )),
-                    )
-                }),
-        );
+                        )))
+                        .child(
+                            button("fr-repall", "すべて置換", false, &theme).on_click(cx.listener(
+                                |this, _, w, cx| {
+                                    match this.workspace.replace_all() {
+                                        Ok(_) => this.sync_inputs(w, cx),
+                                        Err(err) => this.workspace.set_error(err.to_string()),
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    }),
+            );
 
-        popup_overlay(panel)
+        panel.into_any_element()
     }
 }

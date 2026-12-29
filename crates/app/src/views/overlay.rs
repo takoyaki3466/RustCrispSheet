@@ -1,8 +1,7 @@
-//! 表に重ねるもの（グラフ、候補の一覧、入力の案内）と、グラフのポップアップ。
+//! 表に重ねるもの（グラフ、候補の一覧、入力の案内）と、グラフの設定。
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, Role, Window, deferred, div,
-    prelude::*, px,
+    AnyElement, Context, FontWeight, MouseButton, Role, Window, deferred, div, prelude::*, px,
 };
 use table_editor_core::chart::{ChartKind, StackMode};
 
@@ -15,10 +14,11 @@ use crate::grid::m6::{
 };
 use crate::grid::state::EditOrigin;
 use crate::theme::alpha;
-use crate::views::panels::{chip, popup_overlay, section_title, side_popup_shell};
+use crate::views::Root;
+use crate::views::panels::{chip, section_title};
+use crate::views::rail::stack;
 use crate::views::rules::{error_text, field};
-use crate::views::{Root, SIDEBAR};
-use crate::widgets::{button, glyph, icon, input_box, switch};
+use crate::widgets::{button, choices, glyph, icon, input_box, switch};
 
 /// 候補の一覧の幅と、1行の高さ。
 const LIST_WIDTH: f32 = 220.;
@@ -148,13 +148,8 @@ impl Root {
     pub(crate) fn chart_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = self.theme;
         let chart = self.workspace.selected_chart()?;
-        let close = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.workspace.side_panel = None;
-            cx.notify();
-        });
-        let wrap = || div().flex().flex_wrap().gap(px(6.));
-        let mut panel = side_popup_shell("chart-panel", "グラフ", &theme, close).child(
-            wrap().children(KINDS.iter().enumerate().map(|(i, &(name, kind))| {
+        let mut panel = stack("chart-panel").child(choices(3).children(
+            KINDS.iter().enumerate().map(|(i, &(name, kind))| {
                 let on = same_kind(chart.kind, kind);
                 chip(("chart-kind", i), name, on, &theme).on_click(cx.listener(
                     move |this, _, window, cx| {
@@ -167,10 +162,10 @@ impl Root {
                         cx.notify();
                     },
                 ))
-            })),
-        );
+            }),
+        ));
         if let ChartKind::Column(now) | ChartKind::Bar(now) = chart.kind {
-            panel = panel.child(wrap().children(STACKS.iter().enumerate().map(
+            panel = panel.child(choices(3).children(STACKS.iter().enumerate().map(
                 |(i, &(name, mode)): (usize, &(&'static str, StackMode))| {
                     chip(("stack", i), name, now == mode, &theme).on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -218,7 +213,7 @@ impl Root {
         }
         let panel = panel
             .child(section_title("凡例", &theme))
-            .child(wrap().children(LEGENDS.iter().enumerate().map(|(i, &(name, position))| {
+            .child(choices(3).children(LEGENDS.iter().enumerate().map(|(i, &(name, position))| {
                 chip(("legend", i), name, chart.legend == position, &theme).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.change_chart(|chart| chart.legend = position, cx);
@@ -239,7 +234,7 @@ impl Root {
                             cx.notify();
                         }),
                     ))
-                    .child(button("chart-apply", "適用", true, &theme).on_click(cx.listener(
+                    .child(button("chart-apply", "適用", false, &theme).on_click(cx.listener(
                         |this, _, window, cx| {
                             let _ = this.workspace.apply_chart();
                             this.sync_fields(window, cx);
@@ -247,7 +242,7 @@ impl Root {
                         },
                     ))),
             );
-        Some(popup_overlay(panel))
+        Some(panel.into_any_element())
     }
 
     // ---- 候補の一覧と、入力の案内 ----
@@ -428,56 +423,7 @@ impl Root {
         }
     }
 
-    // ---- グラフを選ぶ小さな画面 ----
-
-    pub(crate) fn chart_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let at = self.chart_menu?;
-        let theme = self.theme;
-        let hover = theme.ink(0.05);
-        let left = at.x.as_f32().max(SIDEBAR) - 60.;
-        Some(
-            div()
-                .id("chart-menu")
-                .role(Role::Menu)
-                .aria_label("グラフの種類")
-                .absolute()
-                .left(px(left))
-                .top(px(crate::views::HEADER - 2.))
-                .w(px(132.))
-                .p(px(5.))
-                .rounded(px(12.))
-                .bg(theme.card)
-                .border_1()
-                .border_color(theme.line)
-                .shadow_lg()
-                .occlude()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.chart_menu = None;
-                    cx.notify();
-                }))
-                .children(KINDS.iter().enumerate().map(|(i, &(name, kind))| {
-                    div()
-                        .id(("chart-new", i))
-                        .role(Role::MenuItem)
-                        .aria_label(name)
-                        .h(px(32.))
-                        .px(px(10.))
-                        .rounded(px(8.))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .child(name)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.chart_menu = None;
-                            this.insert_chart(kind, window, cx);
-                        }))
-                }))
-                .into_any_element(),
-        )
-    }
-
-    /// グラフのポップアップを閉じずに、Esc で選ぶのをやめる。
+    /// Esc で、グラフを選ぶのをやめるか、開いている細かい設定を閉じる。
     pub(crate) fn escape_grid(&mut self) {
         let ws = &mut self.workspace;
         if ws.selected_chart.is_some() {

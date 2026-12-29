@@ -865,19 +865,16 @@ impl WorkspaceState {
                 }
                 Err(_) => EditKeyOutcome::InvalidFormula,
             },
-            EditKey::Arrow(dir) => {
-                if edit.origin == EditOrigin::Overwrite {
-                    match self.commit_edit() {
-                        Ok(()) => {
-                            self.move_arrow(dir, false, false);
-                            EditKeyOutcome::Committed
-                        }
-                        Err(_) => EditKeyOutcome::InvalidFormula,
-                    }
-                } else {
-                    EditKeyOutcome::PassToInput
+            // 左右は文字の中を、複数行の上下は行の間を動く。どちらも入力欄に任せる。
+            EditKey::Arrow(MoveDir::Left | MoveDir::Right) => EditKeyOutcome::PassToInput,
+            EditKey::Arrow(_) if edit.text.contains('\n') => EditKeyOutcome::PassToInput,
+            EditKey::Arrow(dir) => match self.commit_edit() {
+                Ok(()) => {
+                    self.move_arrow(dir, false, false);
+                    EditKeyOutcome::Committed
                 }
-            }
+                Err(_) => EditKeyOutcome::InvalidFormula,
+            },
         }
     }
 

@@ -140,7 +140,7 @@ impl Root {
             } else {
                 "フィルター有効".to_owned()
             };
-            let color = if filter_status.hidden_count > 0 { theme.accent } else { theme.sub };
+            let color = if filter_status.hidden_count > 0 { theme.accent_text } else { theme.sub };
             div()
                 .flex()
                 .flex_none()
