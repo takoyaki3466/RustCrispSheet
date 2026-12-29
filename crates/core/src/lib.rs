@@ -4,6 +4,7 @@ pub mod address;
 mod arguments;
 pub mod book;
 pub mod chart;
+pub mod combine;
 pub mod condition;
 pub mod date;
 pub mod explain;

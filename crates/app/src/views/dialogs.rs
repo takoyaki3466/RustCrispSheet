@@ -77,6 +77,12 @@ impl Root {
                 "上書き",
             ),
             SaveQuestion::History => return self.history_dialog(save, cx),
+            SaveQuestion::Conflicts(conflicts) => {
+                return self.conflicts_dialog(save.clone(), conflicts, cx);
+            }
+            SaveQuestion::CannotMerge { reason, kept, theirs } => {
+                return self.cannot_merge_dialog(save.clone(), (reason, *kept, theirs), cx);
+            }
         };
         let doc_id = save.doc_id;
         centered(

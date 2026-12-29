@@ -197,6 +197,11 @@ impl Source {
         Some(Self { bytes, mark, style: style.clone(), sheet })
     }
 
+    /// 元のファイルの書き方。
+    pub fn style(&self) -> &CsvStyle {
+        &self.style
+    }
+
     /// この書き方で保存するとき、元のバイト列を使えるか。
     pub fn fits(&self, book: &Book, sheet: usize, style: &CsvStyle) -> bool {
         self.style.charset == style.charset

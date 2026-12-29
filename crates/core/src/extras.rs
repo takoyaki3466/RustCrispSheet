@@ -1052,7 +1052,7 @@ impl Book {
 
     // ---- 内部補助 ----
 
-    fn update_sheet_extras(
+    pub(crate) fn update_sheet_extras(
         &mut self,
         sheet: usize,
         label: &'static str,

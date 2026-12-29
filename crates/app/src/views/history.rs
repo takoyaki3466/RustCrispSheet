@@ -559,8 +559,10 @@ impl Root {
         if let Some(trouble) = &view.trouble {
             return vec![note(trouble.clone())];
         }
+        let sharing = self.group(Group::Sharing, |this, _| Some(this.sharing_group()), cx);
         let Some(loaded) = &view.loaded else {
             return vec![
+                sharing,
                 stack("history-off")
                     .py(px(8.))
                     .child(
@@ -572,6 +574,7 @@ impl Root {
         };
         let mut all = Vec::new();
         all.extend(self.last_change(loaded));
+        all.push(sharing);
         all.push(self.group(Group::Changes, |this, cx| this.changes_group(cx), cx));
         all.push(self.group(Group::Versions, |this, cx| this.versions_group(cx), cx));
         all.push(
@@ -915,7 +918,10 @@ impl Root {
     }
 }
 
-fn quiet(text: impl Into<gpui::SharedString>, color: impl Into<gpui::Hsla>) -> AnyElement {
+pub(super) fn quiet(
+    text: impl Into<gpui::SharedString>,
+    color: impl Into<gpui::Hsla>,
+) -> AnyElement {
     div()
         .py(px(4.))
         .text_size(px(12.))
@@ -929,7 +935,7 @@ fn heading(record: &Record) -> String {
 }
 
 /// 一覧に出すセルの内容。長いものと改行は縮める。
-fn shown(cell: &Cell) -> String {
+pub(super) fn shown(cell: &Cell) -> String {
     let form = cell.format.as_deref();
     let text = match &cell.content {
         Content::Empty => "空".to_owned(),

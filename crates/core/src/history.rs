@@ -179,6 +179,13 @@ impl History {
         self.next_revision
     }
 
+    /// まだ何も変えていないブックの版番号を、`revision` の次から始める。
+    pub fn start_after(&mut self, revision: u64) {
+        debug_assert!(self.is_empty());
+        self.next_revision = revision + 1;
+        self.revision = self.next_revision;
+    }
+
     pub fn take_undo(&mut self) -> Option<Step> {
         self.done.pop()
     }

@@ -67,6 +67,11 @@ impl Sizes {
         self.heights.get(&row).copied().unwrap_or(self.default_height)
     }
 
+    /// 標準と違う列の幅。隠した列のものも含む。
+    pub(crate) fn set_widths(&self) -> &BTreeMap<u32, f32> {
+        &self.widths
+    }
+
     /// 標準と違う高さの行。
     pub fn heights(&self) -> &BTreeMap<u32, f32> {
         &self.heights

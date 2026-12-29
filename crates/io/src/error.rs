@@ -33,6 +33,17 @@ pub enum Error {
     Edit(EditError),
 }
 
+impl Error {
+    /// ほかのアプリが使っていて、今は書けない（ERROR_SHARING_VIOLATION、ERROR_LOCK_VIOLATION）。
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Error::Io(error) if matches!(error.raw_os_error(), Some(32 | 33)))
+    }
+
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Error::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -157,6 +168,11 @@ impl Watch {
     /// 進み具合を記し、中止されていれば止める。
     pub(crate) fn step(&self, done: f32) -> Result<()> {
         self.done.store((done.clamp(0., 1.) * 1000.) as u32, Ordering::Relaxed);
+        self.check()
+    }
+
+    /// 中止されていれば止める。
+    pub(crate) fn check(&self) -> Result<()> {
         if self.cancelled.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) }
     }
 }

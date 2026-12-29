@@ -111,12 +111,13 @@ pub enum Group {
     ChartSettings,
     Conditions,
     Validation,
+    Sharing,
     Changes,
     Versions,
 }
 
 impl Group {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Books,
         Self::Csv,
         Self::Font,
@@ -147,6 +148,7 @@ impl Group {
         Self::ChartSettings,
         Self::Conditions,
         Self::Validation,
+        Self::Sharing,
         Self::Changes,
         Self::Versions,
     ];
@@ -227,6 +229,7 @@ impl Group {
             Self::ChartSettings => "選んだグラフ",
             Self::Conditions => "条件付き書式",
             Self::Validation => "入力規則",
+            Self::Sharing => "共有",
             Self::Changes => "変更",
             Self::Versions => "版",
         }
@@ -265,6 +268,7 @@ impl Group {
             Self::ChartSettings => "chart",
             Self::Conditions => "conditions",
             Self::Validation => "validation",
+            Self::Sharing => "sharing",
             Self::Changes => "changes",
             Self::Versions => "versions",
         }

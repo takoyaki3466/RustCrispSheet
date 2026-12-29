@@ -35,17 +35,17 @@ enum Occur {
     Many,
 }
 
-struct RowHash {
+pub(crate) struct RowHash {
     a: u64,
     b: u64,
 }
 
 impl RowHash {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { a: 0xcbf2_9ce4_8422_2325, b: 0x9e37_79b9_7f4a_7c15 }
     }
 
-    fn write_u8(&mut self, byte: u8) {
+    pub(crate) fn write_u8(&mut self, byte: u8) {
         self.a ^= u64::from(byte);
         self.a = self.a.wrapping_mul(0x0000_0100_0000_01b3);
         self.b = self.b.rotate_left(7) ^ u64::from(byte).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -93,7 +93,7 @@ impl RowHash {
         }
     }
 
-    fn write_value(&mut self, value: &Value) {
+    pub(crate) fn write_value(&mut self, value: &Value) {
         match value {
             Value::Empty => self.write_u8(0),
             Value::Number(number) => {
@@ -154,7 +154,7 @@ impl RowHash {
         }
     }
 
-    fn finish(self) -> u128 {
+    pub(crate) fn finish(self) -> u128 {
         (u128::from(self.a) << 64) | u128::from(self.b)
     }
 }
@@ -180,7 +180,7 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn same_cell(a: &Cell, b: &Cell) -> bool {
+pub(crate) fn same_cell(a: &Cell, b: &Cell) -> bool {
     if a.format != b.format {
         return false;
     }
@@ -193,7 +193,7 @@ fn same_cell(a: &Cell, b: &Cell) -> bool {
     }
 }
 
-fn hash_row(used: &[Used]) -> Option<u128> {
+pub(crate) fn hash_row(used: &[Used]) -> Option<u128> {
     let mut hasher = RowHash::new();
     let mut non_empty = false;
     for item in used {
@@ -384,7 +384,7 @@ fn compare_sheet(
     }
 }
 
-fn collect_selected_rows(
+pub(crate) fn collect_selected_rows(
     book: &Book,
     sheet: usize,
     wanted: &HashSet<u32>,
@@ -573,7 +573,7 @@ fn unique_anchors(
     anchors
 }
 
-fn longest_increasing(anchors: &[(usize, usize)]) -> Vec<(usize, usize)> {
+pub(crate) fn longest_increasing(anchors: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if anchors.is_empty() {
         return Vec::new();
     }

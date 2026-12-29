@@ -79,6 +79,8 @@ impl Root {
                     }),
                 ))
                 .into_any_element()
+        } else if let Some(waiting) = self.waiting_status(cx) {
+            waiting
         } else if let Some(exp) = self.workspace.active_error() {
             let detail = match exp.causes.first() {
                 Some(cause) => format!("{}  {}  {}", exp.title, cause, exp.fix),
@@ -194,6 +196,7 @@ impl Root {
             .gap(px(16.))
             .child(div().flex_1().min_w_0().child(left))
             .children(filter_indicator)
+            .children(self.sharing_status(cx))
             .children(csv)
             .child(
                 div()

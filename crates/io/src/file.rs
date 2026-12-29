@@ -62,6 +62,13 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
+    /// 読んだ、または書いた中身の印。
+    pub(crate) fn of_bytes(bytes: &[u8], modified: Option<SystemTime>) -> Self {
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write(bytes);
+        Self { modified, length: bytes.len() as u64, hash: hasher.finish() }
+    }
+
     fn of(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let data = file.metadata()?;
@@ -79,11 +86,19 @@ impl Stamp {
     }
 }
 
+/// 最後に開いた（または保存した）ときの、ファイルの中身。保存のときの統合で比べる元にする（N7）。
+#[derive(Clone)]
+pub(crate) enum Origin {
+    Text(Arc<Vec<u8>>),
+    Zip(xlsx::Bytes),
+}
+
 /// 開いているファイルと、その内容。
 pub struct Document {
     pub book: Book,
     pub(crate) path: Option<PathBuf>,
     pub(crate) stamp: Option<Stamp>,
+    pub(crate) origin: Option<Origin>,
     /// xlsx の元のファイル。
     template: Option<Template>,
     /// CSV の書き方。
@@ -95,9 +110,11 @@ pub struct Document {
     /// 最後に保存したときの、ブックの番号。控えから戻したものは `None`。
     pub(crate) saved: Option<u64>,
     /// 開いた（または保存した）ときの、シートの名前。変更の追跡はここから始まる。
-    base_sheets: Vec<String>,
+    pub(crate) base_sheets: Vec<String>,
     /// `Book::changes` が、元のファイルからの変更をすべて持つか。
-    traced: bool,
+    pub(crate) traced: bool,
+    /// ほかの人の変更を取り込んだ後、まだ保存していない。
+    pub(crate) merged: bool,
 }
 
 impl Default for Document {
@@ -115,10 +132,12 @@ impl Document {
         Self {
             base_sheets: book.sheet_names().map(str::to_owned).collect(),
             traced: true,
+            merged: false,
             saved: Some(book.revision()),
             book,
             path: None,
             stamp: None,
+            origin: None,
             template: None,
             csv: None,
             source: None,
@@ -128,29 +147,42 @@ impl Document {
 
     pub fn open(path: &Path, choice: CsvChoice, watch: &Watch) -> Result<Self> {
         let kind = Kind::of(path)?;
-        let length = fs::metadata(path)?.len();
-        if length > MAX_FILE {
-            return Err(Error::TooBig("ファイルは 2 GB まで"));
-        }
-        let stamp = Stamp::of(path)?;
-        let bytes = fs::read(path)?;
-        let mut document = if kind.is_text() {
-            let name = sheet_name(path);
-            let loaded = csv::read(&bytes, &name, kind.separator(), choice, watch)?;
-            let mut document = Self::from_book(loaded.book);
-            document.source = csv::Source::new(Arc::new(bytes), &loaded.style, 0);
-            document.csv = Some(loaded.style);
-            document.notes = loaded.notes;
-            document
-        } else {
-            let opened = xlsx::open(bytes.into(), watch)?;
-            let mut document = Self::from_book(opened.book);
-            document.template = Some(opened.template);
-            document.notes = opened.notes;
-            document
+        let (bytes, modified) = read_file(path)?;
+        let stamp = Stamp::of_bytes(&bytes, modified);
+        let origin =
+            if kind.is_text() { Origin::Text(Arc::new(bytes)) } else { Origin::Zip(bytes.into()) };
+        let mut document = Self::read(path, origin, choice, watch)?;
+        document.stamp = Some(stamp);
+        Ok(document)
+    }
+
+    /// `path` にあった中身 `origin` を読む。
+    pub(crate) fn read(
+        path: &Path,
+        origin: Origin,
+        choice: CsvChoice,
+        watch: &Watch,
+    ) -> Result<Self> {
+        let mut document = match &origin {
+            Origin::Text(bytes) => {
+                let separator = Kind::of(path)?.separator();
+                let loaded = csv::read(bytes, &sheet_name(path), separator, choice, watch)?;
+                let mut document = Self::from_book(loaded.book);
+                document.source = csv::Source::new(bytes.clone(), &loaded.style, 0);
+                document.csv = Some(loaded.style);
+                document.notes = loaded.notes;
+                document
+            }
+            Origin::Zip(bytes) => {
+                let opened = xlsx::open(bytes.clone(), watch)?;
+                let mut document = Self::from_book(opened.book);
+                document.template = Some(opened.template);
+                document.notes = opened.notes;
+                document
+            }
         };
         document.path = Some(path.to_owned());
-        document.stamp = Some(stamp);
+        document.origin = Some(origin);
         Ok(document)
     }
 
@@ -162,6 +194,7 @@ impl Document {
     pub fn detach(&mut self) {
         self.path = None;
         self.stamp = None;
+        self.origin = None;
         self.saved = None;
     }
 
@@ -176,10 +209,16 @@ impl Document {
         self.traced
     }
 
+    /// 保存していない内容に、ほかの人の変更を取り込んだものがあるか。
+    pub fn is_merged(&self) -> bool {
+        self.merged
+    }
+
     /// `current` のファイルの、保存していない内容になる。版へ戻すときに使う。
     pub fn standing_in(mut self, current: &Self) -> Self {
         self.path.clone_from(&current.path);
         self.stamp = current.stamp;
+        self.origin.clone_from(&current.origin);
         self.csv.clone_from(&current.csv);
         self.source.clone_from(&current.source);
         self.saved = None;
@@ -210,6 +249,11 @@ impl Document {
 
     /// 開いた後（または保存した後）に、ほかで変更されたか。消されていれば `true`。
     pub fn changed_outside(&self) -> Result<bool> {
+        self.differs_from_disk(false)
+    }
+
+    /// `strict` なら、大きさと日時が同じでも、中身まで比べる。
+    fn differs_from_disk(&self, strict: bool) -> Result<bool> {
         let (Some(path), Some(old)) = (&self.path, &self.stamp) else { return Ok(false) };
         let data = match fs::metadata(path) {
             Ok(data) => data,
@@ -220,7 +264,7 @@ impl Document {
             return Ok(true);
         }
         // 日時だけが変わったのなら、中身を比べる。
-        Ok(data.modified().ok() != old.modified && Stamp::of(path)?.hash != old.hash)
+        Ok((strict || data.modified().ok() != old.modified) && Stamp::of(path)?.hash != old.hash)
     }
 
     /// `path` に保存すると失われるもの。空なら、すべて残る。
@@ -309,12 +353,19 @@ impl Document {
         } else {
             self.check_macros(kind)?;
         }
-        let written = self.put(path, sheet, style.as_ref(), guard, watch)?;
-        // 保存はもう済んでいる。印を取れなくても、失敗にはしない。
-        self.stamp = Stamp::of(path).ok();
+        let (written, modified) = self.put(path, sheet, style.as_ref(), guard, watch)?;
+        // 書いた中身から印を取る。直後にほかの人が保存しても、その変更に気づける。
+        self.stamp = Some(Stamp::of_bytes(&written, modified));
         self.path = Some(path.to_owned());
-        self.source =
-            style.as_ref().and_then(|style| csv::Source::new(Arc::new(written), style, sheet));
+        self.source = None;
+        self.origin = Some(match &style {
+            Some(style) => {
+                let written = Arc::new(written);
+                self.source = csv::Source::new(written.clone(), style, sheet);
+                Origin::Text(written)
+            }
+            None => Origin::Zip(written.into()),
+        });
         if style.is_some() {
             self.csv = style;
         }
@@ -323,10 +374,11 @@ impl Document {
         self.book.clear_changes();
         self.base_sheets = self.book.sheet_names().map(str::to_owned).collect();
         self.traced = true;
+        self.merged = false;
         Ok(())
     }
 
-    /// 内容を `path` に書く。CSV なら、書いたバイト列を返す。
+    /// 内容を `path` に書き、書いたバイト列と日時を返す。
     fn put(
         &self,
         path: &Path,
@@ -334,12 +386,12 @@ impl Document {
         style: Option<&CsvStyle>,
         guard: bool,
         watch: &Watch,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, Option<SystemTime>)> {
         let source = style.and_then(|style| {
             self.source.as_ref().filter(|source| source.fits(&self.book, sheet, style))
         });
         let mut written = Vec::new();
-        replace(path, |file| {
+        let write = |mut file: &File| {
             let mut out = BufWriter::with_capacity(1 << 17, file);
             match style {
                 Some(style) => {
@@ -356,12 +408,22 @@ impl Document {
                 }
             }
             out.flush()?;
-            if guard && self.changed_outside()? {
-                return Err(Error::ChangedOutside);
+            drop(out);
+            if style.is_none() {
+                file.rewind()?;
+                file.read_to_end(&mut written)?;
             }
             Ok(())
+        };
+        // 同じファイルへ同時に保存しても、確かめてから置き換えるまでを1人ずつにする。
+        let modified = replace_checked(path, write, || {
+            let lock = SaveLock::hold(path)?;
+            if guard && self.differs_from_disk(true)? {
+                return Err(Error::ChangedOutside);
+            }
+            Ok(lock)
         })?;
-        Ok(written)
+        Ok((written, modified))
     }
 
     pub(crate) fn write_backup<W: Write + Seek>(&self, out: W, watch: &Watch) -> Result<W> {
@@ -452,6 +514,93 @@ fn sheet_name(path: &Path) -> String {
     if name.is_empty() { "Sheet1".to_owned() } else { name.to_owned() }
 }
 
+/// ファイルの中身と、更新日時。読んでいる間に大きくなっても、上限を超えては読まない。
+pub(crate) fn read_file(path: &Path) -> Result<(Vec<u8>, Option<SystemTime>)> {
+    let file = File::open(path)?;
+    let data = file.metadata()?;
+    if data.len() > MAX_FILE {
+        return Err(Error::TooBig("ファイルは 2 GB まで"));
+    }
+    let mut bytes = Vec::with_capacity(data.len() as usize);
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(Error::TooBig("ファイルは 2 GB まで"));
+    }
+    Ok((bytes, data.modified().ok()))
+}
+
+/// 今、このファイルを置き換えられるか。Excel などが開いている間は `false`。
+pub fn is_free(path: &Path) -> bool {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // 置き換えに要る DELETE と、読み取りの権限。
+        options.access_mode(0x0001_0000 | 0x8000_0000);
+    }
+    match options.open(path) {
+        Ok(_) => true,
+        Err(error) => !matches!(error.raw_os_error(), Some(32 | 33)),
+    }
+}
+
+/// 同じファイルへの保存を、1人ずつにする錠。共有フォルダの上でも効く。
+/// 異常終了しても、Windows が消す。
+struct SaveLock {
+    _file: File,
+    #[cfg(not(windows))]
+    place: PathBuf,
+}
+
+impl SaveLock {
+    /// 待つ長さの上限。置き換えだけの間なので、普通はすぐに空く。
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn hold(path: &Path) -> Result<Self> {
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let name = path.file_name().ok_or(Error::Unsupported("保存先を選んでください"))?;
+        let place = path.with_file_name(format!("~{}.lock", name.to_string_lossy()));
+        let started = std::time::Instant::now();
+        loop {
+            let mut options = File::options();
+            options.write(true).create_new(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                // だれとも共有せず（0）、閉じたら消す（FILE_FLAG_DELETE_ON_CLOSE）。
+                options.access_mode(0x4000_0000 | 0x0001_0000);
+                options.share_mode(0).custom_flags(0x0400_0000);
+            }
+            match options.open(&place) {
+                Ok(file) => {
+                    return Ok(Self {
+                        _file: file,
+                        #[cfg(not(windows))]
+                        place,
+                    });
+                }
+                // 消えかけの錠は、権限のエラー（5）に見える。
+                Err(error)
+                    if started.elapsed() < Self::PATIENCE
+                        && (error.kind() == std::io::ErrorKind::AlreadyExists
+                            || matches!(error.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.place);
+    }
+}
+
 /// 一時ファイル。使い終わる前に失敗したら消す。
 struct Temporary(PathBuf);
 
@@ -464,6 +613,16 @@ impl Drop for Temporary {
 /// 一時ファイルに書き、最後まで書けてから `path` と置き換える。
 /// 途中で失敗しても、元のファイルは変わらない。
 pub(crate) fn replace(path: &Path, write: impl FnOnce(&File) -> Result<()>) -> Result<()> {
+    replace_checked(path, write, || Ok(())).map(drop)
+}
+
+/// `check` は、書き終わって置き換える直前に呼ぶ。返したものは、置き換えが終わるまで持つ。
+/// 置き換えたファイルの更新日時を返す。
+fn replace_checked<T>(
+    path: &Path,
+    write: impl FnOnce(&File) -> Result<()>,
+    check: impl FnOnce() -> Result<T>,
+) -> Result<Option<SystemTime>> {
     // 別の場所を指すリンクなら、指している先を置き換える。
     let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if fs::metadata(path).is_ok_and(|data| data.permissions().readonly()) {
@@ -474,7 +633,12 @@ pub(crate) fn replace(path: &Path, write: impl FnOnce(&File) -> Result<()>) -> R
     let folder = folder.unwrap_or(Path::new("."));
     let mut number = 0;
     let (temporary, file) = loop {
-        let name = format!("~{}.{}-{number}.tmp", name.to_string_lossy(), std::process::id());
+        // ほかのパソコンや、同じアプリの別の処理の一時ファイルと、名前が重ならないようにする。
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos() as u64);
+        let id = std::process::id();
+        let name = format!("~{}.{id}-{unique:x}-{number}.tmp", name.to_string_lossy());
         let place = folder.join(name);
         match File::options().read(true).write(true).create_new(true).open(&place) {
             Ok(file) => break (Temporary(place), file),
@@ -486,8 +650,10 @@ pub(crate) fn replace(path: &Path, write: impl FnOnce(&File) -> Result<()>) -> R
     };
     write(&file)?;
     file.sync_all()?;
-    let length = file.metadata()?.len();
+    let data = file.metadata()?;
+    let (length, modified) = (data.len(), data.modified().ok());
     drop(file);
+    let _held = check()?;
     // ウイルス対策などが、書いたばかりのファイルを少しの間つかむことがある。待ってやり直す。
     let existed = path.exists();
     let mut tries = 0;
@@ -510,7 +676,7 @@ pub(crate) fn replace(path: &Path, write: impl FnOnce(&File) -> Result<()>) -> R
     if temporary.0.exists() || fs::metadata(path)?.len() != length {
         return Err(Error::Blocked);
     }
-    Ok(())
+    Ok(modified)
 }
 
 /// 権限や作成日時を引き継いで置き換える。
@@ -541,6 +707,11 @@ fn put(from: &Path, to: &Path) -> std::io::Result<()> {
         // 下の番号は、ほかの呼び出しで書き換わる前に取り出してある。
         Err(error) if !from.exists() => {
             Err(std::io::Error::from_raw_os_error(error.code().0 & 0xFFFF))
+        }
+        // Excel などが開いている。普通の置き換えを試すと、権限のエラーに見えてしまう。
+        // 1175 は ERROR_UNABLE_TO_REMOVE_REPLACED。
+        Err(error) if matches!(error.code().0 & 0xFFFF, 32 | 33 | 1175) && !is_free(to) => {
+            Err(std::io::Error::from_raw_os_error(32))
         }
         // 対応していない場所（一部のネットワークなど）では、普通の置き換えを使う。
         Err(_) => fs::rename(from, to),

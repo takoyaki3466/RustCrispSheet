@@ -13,6 +13,7 @@ mod rail;
 mod rules;
 #[cfg(test)]
 mod screen_tests;
+mod sharing;
 mod status;
 mod tabs;
 mod writing;
@@ -168,6 +169,7 @@ pub struct Root {
     pub(crate) backup_watch: std::sync::Arc<table_editor_io::Watch>,
     pub(crate) backup_failed: bool,
     pub(crate) history: history::HistoryView,
+    pub(crate) sharing: sharing::Sharing,
     /// 設定の「変更履歴に残す名前」と、版の名前の入力欄。
     pub(crate) user_input: Entity<TextInput>,
     pub(crate) version_input: Entity<TextInput>,
@@ -290,6 +292,7 @@ impl Root {
             backup_watch: Default::default(),
             backup_failed: false,
             history: Default::default(),
+            sharing: Default::default(),
             user_input,
             version_input,
             inputs_stale: false,
@@ -298,6 +301,7 @@ impl Root {
         };
         this.open_first_detail();
         this.start_backups(window, cx);
+        this.start_sharing(window, cx);
         this
     }
 

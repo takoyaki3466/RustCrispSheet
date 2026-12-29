@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use table_editor_core::layout::Structure;
 use table_editor_core::{Cell, Content};
 use table_editor_io::csv::{CsvChoice, CsvStyle};
 use table_editor_io::diff::{self, Difference};
 use table_editor_io::journal::{self, Entry, Journal, Record};
+use table_editor_io::merge::{self, Merged};
 use table_editor_io::side::Side;
 use table_editor_io::versions::{self, Version};
 use table_editor_io::{Document, Error, Result, Watch};
@@ -25,6 +27,10 @@ const MAX_DIFFERENCES: usize = 100_000;
 /// 1件の記録に入れるセルの数と、文字の量の目安。大きい記録は、読む側が断る。
 const RECORD_CELLS: usize = 50_000;
 const RECORD_BYTES: usize = 8 << 20;
+/// 統合できなかったときに、版に残す自分の内容の名前。
+pub const UNMERGED: &str = "統合できなかった自分の内容";
+/// 統合している間にまた保存されたときに、やり直す回数。
+const MERGES: usize = 5;
 
 /// 履歴に名前を残す人と、残さないと答えたフォルダ。
 #[derive(Clone, Debug, Default)]
@@ -64,9 +70,125 @@ pub struct Saved {
     pub trouble: Option<Error>,
 }
 
+/// 保存の前に取り込んだ、ほかの人の変更。その後で保存に失敗しても、ブックには入っている。
+#[derive(Debug, Default)]
+pub struct Taken {
+    /// 取り込んだか。取り込むと、ブックの中身が入れ替わることがある。
+    pub any: bool,
+    /// 取り込んだ変更の数。
+    pub count: usize,
+    /// 相手の変更で動いた行と列。シートの番号は、取り込む前のもの。
+    pub moved: Vec<Structure>,
+}
+
 /// `path` に保存し、認められていれば変更履歴と版を残す。
 /// 履歴を残せなくても、保存は成功とする。
+/// 開いた後にほかの人が変えていれば、その変更をセルごとに取り込んでから保存する（N7）。
 pub fn save(
+    file: &mut Document,
+    path: &Path,
+    sheet: usize,
+    consent: &SaveConsent,
+    keeping: &Keeping,
+    watch: &Watch,
+    taken: &mut Taken,
+) -> Result<Saved> {
+    let ask = |question| Ok(Saved { outcome: SaveOutcome::Ask(question), trouble: None });
+    // 失われるものがあれば、先にそちらを確かめる。
+    let losses = file.losses(path)?;
+    if losses.iter().any(|lost| !consent.losses.contains(lost)) {
+        return ask(SaveQuestion::Losses(losses));
+    }
+    let kept = keeping.side(path).is_some() || keeping.declines(path);
+    if !kept && consent.history.is_none() {
+        return ask(SaveQuestion::History);
+    }
+    let same = file.path().is_some_and(|current| same_file(current, path));
+    for turn in 1.. {
+        // 消されたファイルとは、統合できない。
+        let merges = same && !consent.overwrite && turn <= MERGES && path.exists();
+        if merges
+            && file.changed_outside()?
+            && let Some(question) = take_outside(file, path, sheet, consent, keeping, watch, taken)?
+        {
+            return ask(question);
+        }
+        let saved = save_once(file, path, sheet, consent, keeping, watch)?;
+        if merges && saved.outcome == SaveOutcome::Ask(SaveQuestion::ChangedOutside) {
+            continue;
+        }
+        return Ok(saved);
+    }
+    unreachable!("上の繰り返しは、必ず返る")
+}
+
+/// ほかの人の変更を取り込む。確かめることがあれば返す。
+fn take_outside(
+    file: &mut Document,
+    path: &Path,
+    sheet: usize,
+    consent: &SaveConsent,
+    keeping: &Keeping,
+    watch: &Watch,
+    taken: &mut Taken,
+) -> Result<Option<SaveQuestion>> {
+    // 相手の変更は、相手のものとして履歴に残す。残せなくても、統合は続ける。
+    match note_outside(path, keeping, watch) {
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(error) => crate::log::failed("変更履歴", &error),
+        Ok(_) => {}
+    }
+    match file.merge_outside(sheet, &consent.picks, watch) {
+        Ok(Merged::Done { taken: count, moved }) => {
+            taken.any = true;
+            taken.count += count;
+            taken.moved.extend(moved);
+            Ok(None)
+        }
+        Ok(Merged::Ask(conflicts)) => Ok(Some(SaveQuestion::Conflicts(conflicts))),
+        Ok(Merged::Refused(refusal)) => {
+            let kept = match keeping.side(path) {
+                Some(side) => {
+                    keep_unsaved(file, path, sheet, &side, &keeping.user, UNMERGED, watch)
+                        .inspect_err(|error| crate::log::failed("版", error))
+                        .is_ok()
+                }
+                None => false,
+            };
+            let (reason, theirs) = (refusal.reason, refusal.theirs);
+            Ok(Some(SaveQuestion::CannotMerge { reason, kept, theirs }))
+        }
+        // 相手のファイルが壊れているなど。上書きするかどうかは、利用者が決める。
+        Err(Error::Damaged(_) | Error::Unsupported(_) | Error::TooBig(_)) => {
+            Ok(Some(SaveQuestion::ChangedOutside))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// 保存していない内容を、名前を付けた版として残す。CSV に書けないものがあれば断る。
+fn keep_unsaved(
+    file: &Document,
+    path: &Path,
+    sheet: usize,
+    side: &Side,
+    user: &str,
+    name: &str,
+    watch: &Watch,
+) -> Result<()> {
+    let lost = file.losses(path)?;
+    if !lost.is_empty() {
+        return Err(Error::Unwritable(format!(
+            "今の内容のうち、{}は版に残せません。別の名前で .xlsx に保存してから、戻してください",
+            lost.join("、")
+        )));
+    }
+    let scratch = Scratch::new(path)?;
+    file.write_copy(&scratch.file, sheet, watch)?;
+    versions::keep(side, &scratch.file, user, Some(name)).map(drop)
+}
+
+fn save_once(
     file: &mut Document,
     path: &Path,
     sheet: usize,
@@ -76,16 +198,6 @@ pub fn save(
 ) -> Result<Saved> {
     let found = keeping.side(path);
     let wanted = found.is_some() || (consent.history == Some(true) && !keeping.declines(path));
-    if !wanted && consent.history.is_none() && !keeping.declines(path) {
-        // 失われるものがあれば、先にそちらを確かめる。
-        let losses = file.losses(path)?;
-        let question = if losses.iter().any(|lost| !consent.losses.contains(lost)) {
-            SaveQuestion::Losses(losses)
-        } else {
-            SaveQuestion::History
-        };
-        return Ok(Saved { outcome: SaveOutcome::Ask(question), trouble: None });
-    }
     if !wanted {
         let outcome = files::save(file, path, sheet, consent, watch)?;
         return Ok(Saved { outcome, trouble: None });
@@ -109,9 +221,10 @@ pub fn save(
         } else if path.exists() {
             match open_like(path, file.csv_style(), watch) {
                 Ok(old) => {
+                    let label = if file.is_merged() { merge::LABEL } else { "戻す" };
                     entries = diff::compare(&old.book, &file.book, MAX_DIFFERENCES)
                         .into_iter()
-                        .map(|found| Entry { label: "戻す".to_owned(), ..Entry::from(found) })
+                        .map(|found| Entry { label: label.to_owned(), ..Entry::from(found) })
                         .collect();
                 }
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
@@ -308,16 +421,7 @@ pub fn go_back(
     keep_existing(side, path)?;
     if file.is_changed() {
         // CSV の版には値しか残らない。残せないものがあれば、消える前に断る。
-        let lost = file.losses(path)?;
-        if !lost.is_empty() {
-            return Err(Error::Unwritable(format!(
-                "今の内容のうち、{}は版に残せません。別の名前で .xlsx に保存してから、戻してください",
-                lost.join("、")
-            )));
-        }
-        let scratch = Scratch::new(path)?;
-        file.write_copy(&scratch.file, sheet, watch)?;
-        versions::keep(side, &scratch.file, user, Some(BEFORE_RETURN))?;
+        keep_unsaved(file, path, sheet, side, user, BEFORE_RETURN, watch)?;
     }
     Ok(open_version(side, version, path, file.csv_style(), watch)?.standing_in(file))
 }
@@ -399,7 +503,8 @@ mod tests {
         who: &Keeping,
     ) -> SaveOutcome {
         let consent = SaveConsent { history, ..SaveConsent::default() };
-        let saved = save(file, path, 0, &consent, who, &Watch::default()).unwrap();
+        let watch = Watch::default();
+        let saved = save(file, path, 0, &consent, who, &watch, &mut Taken::default()).unwrap();
         assert!(saved.trouble.is_none(), "{:?}", saved.trouble);
         saved.outcome
     }
@@ -463,7 +568,8 @@ mod tests {
         let watch = Watch::default();
         watch.cancel();
         let consent = SaveConsent { history: Some(true), ..SaveConsent::default() };
-        assert!(save(&mut file, &path, 0, &consent, &keeping(), &watch).is_err());
+        let mut taken = Taken::default();
+        assert!(save(&mut file, &path, 0, &consent, &keeping(), &watch, &mut taken).is_err());
         assert_eq!(file.book.changes().len(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), b"1\r\n");
         assert!(Journal::read(&Side::find(&path).unwrap()).unwrap().records.is_empty());
@@ -580,6 +686,112 @@ mod tests {
         let all = versions::list(&side).unwrap();
         assert_eq!(all.len(), 3);
         assert!(all.contains(&named));
+    }
+
+    fn save_as(
+        file: &mut Document,
+        path: &Path,
+        user: &str,
+        picks: Vec<(merge::Conflict, merge::Pick)>,
+    ) -> (SaveOutcome, Taken) {
+        let who = Keeping { user: user.to_owned(), writer: format!("{user}@PC"), ..keeping() };
+        let consent = SaveConsent { picks, history: Some(true), ..SaveConsent::default() };
+        let mut taken = Taken::default();
+        let saved = save(file, path, 0, &consent, &who, &Watch::default(), &mut taken).unwrap();
+        assert!(saved.trouble.is_none(), "{:?}", saved.trouble);
+        (saved.outcome, taken)
+    }
+
+    /// 同じファイルを、2人が開いたところ。
+    fn two_people(path: &Path) -> (Document, Document) {
+        let mut file = Document::new();
+        for row in 1..=4 {
+            put(&mut file, (row, 1), &format!("{row}"));
+            put(&mut file, (row, 2), &format!("品目{row}"));
+        }
+        save_as(&mut file, path, "佐藤", Vec::new());
+        (open(path), open(path))
+    }
+
+    #[test]
+    fn two_people_can_save_the_same_file() {
+        let folder = Folder::new("together");
+        for name in ["表.csv", "表.xlsx"] {
+            let path = folder.0.join(name);
+            let (mut mine, mut theirs) = two_people(&path);
+            put(&mut theirs, (1, 1), "相手");
+            save_as(&mut theirs, &path, "鈴木", Vec::new());
+            put(&mut mine, (3, 2), "自分");
+            let (saved, taken) = save_as(&mut mine, &path, "山田", Vec::new());
+            assert!(matches!(saved, SaveOutcome::Saved(_)), "{saved:?}");
+            assert_eq!((taken.any, taken.count), (true, 1));
+            for file in [&open(&path), &mine] {
+                assert_eq!(file.book.value(0, Pos::new(1, 1)), Value::Text("相手".into()));
+                assert_eq!(file.book.value(0, Pos::new(3, 2)), Value::Text("自分".into()));
+            }
+            // だれの変更かは、混ざらない。
+            let side = Side::find(&path).unwrap();
+            let journal = Journal::read(&side).unwrap();
+            let who = |user: &str| {
+                let records = journal.records.iter().filter(|record| record.user == user);
+                records.flat_map(|record| record.entries.iter().map(|e| e.at)).collect::<Vec<_>>()
+            };
+            assert_eq!(who("鈴木"), [Pos::new(1, 1)], "{name}");
+            assert_eq!(who("山田"), [Pos::new(3, 2)], "{name}");
+            assert!(journal.records.iter().all(|record| !record.outside), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_same_cell_is_asked_about_before_anything_is_written() {
+        let folder = Folder::new("conflict");
+        for name in ["表.csv", "表.xlsx"] {
+            for (pick, expected) in [(merge::Pick::Mine, "自分"), (merge::Pick::Theirs, "相手")]
+            {
+                let path = folder.0.join(name);
+                let (mut mine, mut theirs) = two_people(&path);
+                put(&mut theirs, (2, 2), "相手");
+                save_as(&mut theirs, &path, "鈴木", Vec::new());
+                put(&mut mine, (2, 2), "自分");
+                let before = std::fs::read(&path).unwrap();
+                let (asked, taken) = save_as(&mut mine, &path, "山田", Vec::new());
+                let SaveOutcome::Ask(SaveQuestion::Conflicts(all)) = asked else {
+                    panic!("{asked:?}")
+                };
+                assert_eq!((all.len(), all[0].at), (1, Some(Pos::new(2, 2))));
+                assert!(!taken.any && std::fs::read(&path).unwrap() == before);
+                let picks = all.into_iter().map(|conflict| (conflict, pick)).collect();
+                let (saved, _) = save_as(&mut mine, &path, "山田", picks);
+                assert!(matches!(saved, SaveOutcome::Saved(_)), "{saved:?}");
+                let value = open(&path).book.value(0, Pos::new(2, 2));
+                assert_eq!(value, Value::Text(expected.into()));
+            }
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_merged_is_kept_as_a_version() {
+        let folder = Folder::new("refused");
+        let path = folder.0.join("表.csv");
+        let (mut mine, mut theirs) = two_people(&path);
+        theirs.book.insert(0, table_editor_core::Axis::Rows, 2, 1).unwrap();
+        put(&mut theirs, (2, 2), "足した行");
+        save_as(&mut theirs, &path, "鈴木", Vec::new());
+        mine.book.insert(0, table_editor_core::Axis::Rows, 4, 1).unwrap();
+        put(&mut mine, (4, 2), "自分の行");
+        let before = std::fs::read(&path).unwrap();
+        let (asked, taken) = save_as(&mut mine, &path, "山田", Vec::new());
+        let SaveOutcome::Ask(SaveQuestion::CannotMerge { kept, theirs, .. }) = asked else {
+            panic!("{asked:?}")
+        };
+        assert!(kept && !theirs.is_empty() && !taken.any);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(mine.book.value(0, Pos::new(4, 2)), Value::Text("自分の行".into()));
+        let side = Side::find(&path).unwrap();
+        let all = versions::list(&side).unwrap();
+        let version = all.iter().find(|v| v.name.as_deref() == Some(UNMERGED)).unwrap();
+        let old = open_version(&side, version, &path, mine.csv_style(), &Watch::default()).unwrap();
+        assert_eq!(old.book.value(0, Pos::new(4, 2)), Value::Text("自分の行".into()));
     }
 
     #[test]

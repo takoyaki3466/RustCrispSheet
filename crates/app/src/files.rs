@@ -3,21 +3,33 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use table_editor_io::diff::Difference;
+use table_editor_io::merge::{Conflict, Pick};
 use table_editor_io::{Document, Error, Result, Watch};
 
 /// 保存する前に、利用者に確かめること。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SaveQuestion {
     /// 保存すると失われるものがある。
     Losses(Vec<String>),
-    /// 開いた後に、ほかのアプリが変更した。
+    /// 開いた後に、ほかのアプリが変更した。読めないなどで、統合を試せない。
     ChangedOutside,
+    /// ほかの人と同じ所を変えた。どちらを使うか。
+    Conflicts(Vec<Conflict>),
+    /// 安全に統合できない。
+    CannotMerge {
+        reason: String,
+        /// 自分の内容を、版に残したか。
+        kept: bool,
+        /// 相手の変更。
+        theirs: Vec<Difference>,
+    },
     /// このフォルダに、変更履歴と版を残すか。
     History,
 }
 
 /// 利用者が、承知のうえで保存すると答えたこと。1回の保存にだけ使い、次の保存では改めて確かめる。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SaveConsent {
     /// 失われてもよいと答えたもの。これ以外が失われるときは、もう一度確かめる。
     pub losses: Vec<String>,
@@ -25,9 +37,11 @@ pub struct SaveConsent {
     pub overwrite: bool,
     /// 変更履歴と版を残すか。まだ答えていなければ `None`。
     pub history: Option<bool>,
+    /// ほかの人と同じ所を変えたときに、選んだほう。
+    pub picks: Vec<(Conflict, Pick)>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum SaveOutcome {
     /// 保存した。値は、保存した内容の `Book::revision()`。
     Saved(u64),

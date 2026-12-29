@@ -853,3 +853,85 @@ fn s_text(root: &Root) -> String {
     let doc = root.workspace.doc();
     doc.read_book(|b| cell_edit_text(b, doc.active_sheet, Pos::new(1, 1))).unwrap()
 }
+
+/// N7：ほかの人と同じ所を変えたら選び、ほかのアプリが開いていれば待つ。
+#[test]
+fn sharing_a_file_works_on_the_screen() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use table_editor_io::merge::Pick;
+    use table_editor_io::presence::Presence;
+    use table_editor_io::side::Side;
+
+    let folder = std::env::temp_dir().join(format!("te-screen-share-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("表.csv");
+    std::fs::write(&path, "1,a\r\n2,b\r\n3,c\r\n").unwrap();
+    crate::history::start(&path).unwrap();
+    let file = path.clone();
+    on_screen_waiting(1280., 800., async move |s: &mut Screen| {
+        let root = s.root.clone();
+        let (open, target) = (root.clone(), file.clone());
+        s.window
+            .update(&mut s.cx, |_, window, cx| {
+                open.update(cx, |root, cx| root.open_path(target, window, cx));
+            })
+            .unwrap();
+        s.until("開く", |root| root.workspace.doc().path.is_some()).await;
+        let id = s.with(|root, _| root.workspace.doc().id);
+
+        // ほかの人が開いていると分かる。
+        let side = Side::find(&file).unwrap();
+        let other = Presence::join(&side, "鈴木", "鈴木@PC2").unwrap();
+        s.with(|root, cx| root.look_around(cx));
+        s.until("開いている人", |root| root.sharing.names(id) == ["鈴木"]).await;
+        s.press(Section::History);
+        drop(other);
+
+        // 相手が行を足し、同じセルも変えた。選ぶまで、保存しない。
+        s.keys("ctrl-home 7 enter 8 enter");
+        let theirs = "先頭,x\r\n1,a\r\n相手,b\r\n3,c\r\n";
+        std::fs::write(&file, theirs).unwrap();
+        s.keys("ctrl-s");
+        s.until("食い違い", |root| root.confirm_save.is_some()).await;
+        let answer = |s: &mut Screen, pick: Option<Pick>| {
+            s.window
+                .update(&mut s.cx, |_, window, cx| {
+                    root.update(cx, |root, cx| {
+                        if let Some(pick) = pick {
+                            root.sharing.pick_all(pick);
+                        }
+                        let save = root.confirm_save.clone().unwrap();
+                        root.accept_save(save, window, cx);
+                    });
+                })
+                .unwrap();
+        };
+        // 選ばずに進めても、また聞く。
+        answer(s, None);
+        s.until("もう一度", |root| root.confirm_save.is_some() && root.file_job.is_none()).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+        answer(s, Some(Pick::Theirs));
+        s.until("統合", |root| !root.workspace.doc().is_dirty()).await;
+        let merged = "先頭,x\r\n7,a\r\n相手,b\r\n3,c\r\n";
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), merged);
+        // 選んでいたセルは、足された行の分だけ下がる。
+        assert_eq!(s.cell(), Pos::new(4, 1));
+
+        // ほかのアプリが開いている間は、変更を持ったまま待つ。
+        s.keys("9 enter");
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        s.keys("ctrl-s");
+        s.until("待つ", |root| root.sharing.waiting.is_some()).await;
+        assert!(s.with(|root, _| root.workspace.doc().is_dirty()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), merged);
+        drop(held);
+        s.until("空いた", |root| root.sharing.waiting.as_ref().is_some_and(|w| w.free)).await;
+        s.keys("ctrl-s");
+        s.until("保存", |root| !root.workspace.doc().is_dirty()).await;
+        assert!(s.with(|root, _| root.sharing.waiting.is_none()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), merged.replace("3,c", "9,c"));
+    });
+    let _ = std::fs::remove_dir_all(&folder);
+}

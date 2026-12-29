@@ -19,7 +19,7 @@ use crate::grid::batch::{
 use crate::grid::fit::fit_rows;
 use crate::grid::m4::SYNC_FILTER_ROWS;
 use crate::grid::state::{CloseAction, ClosePlan, CloseTarget};
-use crate::history;
+use crate::history::{self, Taken};
 use crate::log;
 use crate::views::{PendingSave, Root};
 
@@ -202,6 +202,7 @@ impl Root {
                             root.sync_inputs(window, cx);
                             window.focus(&root.grid_focus, cx);
                             root.look_for_outside_changes(cx);
+                            root.look_around(cx);
                             if !notes.is_empty() {
                                 root.workspace.set_info(notes);
                             }
@@ -459,7 +460,10 @@ impl Root {
         let mut consent = save.consent;
         match save.question {
             SaveQuestion::Losses(losses) => consent.losses = losses,
-            SaveQuestion::ChangedOutside => consent.overwrite = true,
+            SaveQuestion::ChangedOutside | SaveQuestion::CannotMerge { .. } => {
+                consent.overwrite = true;
+            }
+            SaveQuestion::Conflicts(conflicts) => self.picked(conflicts, &mut consent),
             SaveQuestion::History => consent.history = Some(true),
         }
         self.save_to_path(save.doc_id, save.path, consent, window, cx);
@@ -505,6 +509,8 @@ impl Root {
         let shared = doc.shared_file();
         let sheet = doc.active_sheet;
         let given = consent.clone();
+        let names: Vec<String> =
+            doc.read_book(|b| b.sheet_names().map(str::to_owned).collect()).unwrap_or_default();
         let job = FileJob::new(JobKind::Save, path.clone());
         let watch = job.watch.clone();
         self.file_job = Some(job);
@@ -514,17 +520,27 @@ impl Root {
         let save_path = path.clone();
         let keeping = self.keeping();
         let run = move || {
-            let mut file = shared
-                .lock()
-                .map_err(|_| Error::Damaged("ブックの状態が壊れています".to_owned()))?;
-            history::save(&mut file, &save_path, sheet, &consent, &keeping, &watch)
+            let mut taken = Taken::default();
+            let saved = match shared.lock() {
+                Ok(mut file) => {
+                    let to = &save_path;
+                    history::save(&mut file, to, sheet, &consent, &keeping, &watch, &mut taken)
+                }
+                Err(_) => Err(Error::Damaged("ブックの状態が壊れています".to_owned())),
+            };
+            Ok((saved, taken))
         };
         let task = cx.background_executor().spawn(async move { history::with_room(run) });
         self.poll_progress(window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let (result, taken) = task.await.unwrap_or_else(|error| (Err(error), Taken::default()));
             let _ = this.update_in(cx, |root, window, cx| {
                 root.file_job = None;
+                // 保存できなくても、取り込んだ変更はブックに入っている。
+                let dropped = root.follow_merge(doc_id, &names, &taken);
+                if taken.any && !root.workspace.is_editing() {
+                    root.sync_inputs(window, cx);
+                }
                 let (result, trouble) = match result {
                     Ok(saved) => (Ok(saved.outcome), saved.trouble),
                     Err(error) => (Err(error), None),
@@ -532,10 +548,12 @@ impl Root {
                 match result {
                     Ok(SaveOutcome::Ask(question)) => {
                         let _ = root.flush_pending_inputs(window, cx);
+                        root.sharing.start_picking(&question);
                         root.confirm_save =
                             Some(PendingSave { doc_id, path, question, consent: given });
                     }
                     Ok(SaveOutcome::Saved(saved_revision)) => {
+                        root.sharing.saved(doc_id);
                         if let Some(pos) = root.workspace.doc_index_by_id(doc_id) {
                             root.workspace.docs[pos].mark_saved_revision(
                                 saved_revision,
@@ -552,7 +570,7 @@ impl Root {
                             plan.on_saved(doc_id);
                             root.advance_close_plan(window, cx);
                         } else {
-                            root.workspace.set_info("保存しました");
+                            root.workspace.set_info(Root::saved_notice(&taken));
                         }
                         if let Some(error) = trouble {
                             log::failed("変更履歴", &error);
@@ -568,9 +586,20 @@ impl Root {
                         // 1冊でも失敗したら閉じない。
                         root.close_plan = None;
                         let _ = root.flush_pending_inputs(window, cx);
-                        root.workspace.set_error(err.to_string());
+                        if err.is_busy() {
+                            // 変更はそのまま持ち、空くのを待つ。
+                            root.wait_to_save(doc_id, path, window, cx);
+                        } else {
+                            root.workspace.set_error(err.to_string());
+                        }
                     }
                 }
+                if dropped > 0 {
+                    root.workspace.set_error(
+                        "保存中に入力したセルを、ほかの人が消していたため、入力できませんでした",
+                    );
+                }
+                root.look_around(cx);
                 cx.notify();
             });
         })
