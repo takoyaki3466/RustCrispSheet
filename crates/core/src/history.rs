@@ -103,6 +103,27 @@ impl Edit {
             Edit::MoveSheet { from, to } => Structure::MoveSheet { from: *from, to: *to },
         })
     }
+
+    /// この変更を元に戻したときの構造の変更。
+    pub fn inverse_structure(&self) -> Option<Structure> {
+        Some(match self {
+            Edit::Cells { .. } | Edit::Kind { .. } | Edit::Extras(_) => return None,
+            Edit::Insert { sheet, axis, at, count, .. } => {
+                Structure::Delete { sheet: *sheet, axis: *axis, at: *at, count: *count }
+            }
+            Edit::Delete { sheet, axis, at, count, .. } => {
+                Structure::Insert { sheet: *sheet, axis: *axis, at: *at, count: *count }
+            }
+            Edit::AddSheet { index, .. } => Structure::DeleteSheet { index: *index },
+            Edit::DeleteSheet { index, saved, .. } => {
+                Structure::AddSheet { index: *index, name: saved.name.clone() }
+            }
+            Edit::RenameSheet { index, before, .. } => {
+                Structure::RenameSheet { index: *index, name: before.clone() }
+            }
+            Edit::MoveSheet { from, to } => Structure::MoveSheet { from: *to, to: *from },
+        })
+    }
 }
 
 /// 利用者の1回の操作。
@@ -149,6 +170,10 @@ impl History {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn next_revision(&self) -> u64 {
+        self.next_revision
     }
 
     pub fn take_undo(&mut self) -> Option<Step> {

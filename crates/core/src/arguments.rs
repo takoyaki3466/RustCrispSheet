@@ -129,6 +129,13 @@ pub(crate) fn names() -> impl Iterator<Item = &'static str> {
     COUNTS.iter().flat_map(|(.., names)| names.split_whitespace())
 }
 
+/// 値の数の、下限・上限・刻み。決まりを持っていない関数は `None`。
+#[cfg(test)]
+pub(crate) fn count(name: &str) -> Option<(usize, usize, usize)> {
+    let known = |(.., names): &&(usize, usize, usize, &str)| names.split(' ').any(|n| n == name);
+    COUNTS.iter().find(known).map(|(least, most, step, _)| (*least, *most, *step))
+}
+
 /// Excel が受け取らない所があれば、その理由。
 pub(crate) fn refused(tree: &ASTNode) -> Option<String> {
     let mut reason = None;

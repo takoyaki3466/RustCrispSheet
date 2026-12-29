@@ -126,9 +126,24 @@ fn main() {
                 s.click(600. + (turn % 5) as f32 * 40., 200. + (turn % 9) as f32 * 30.).await;
             }
             good &= s.report("選ぶ（10万行の表）");
+            // 表の下で「=」を打つと、列の全体を調べて推測する。
+            for turn in 0..40 {
+                s.key("ctrl-end").await;
+                s.key("down").await;
+                for _ in 0..turn % 7 {
+                    s.key("left").await;
+                }
+                s.times.truncate(s.times.len() - 2 - turn % 7);
+                for key in ["=", "s", "u"] {
+                    s.key(key).await;
+                }
+                s.key("escape").await;
+                s.key("escape").await;
+            }
+            good &= s.report("数式を打つ（10万行の表）");
             for turn in 0..210 {
                 // 機能の列を上から順に押す。
-                s.click(44., 43. + 52. * (turn % 6) as f32).await;
+                s.click(44., 43. + 52. * (turn % 8) as f32).await;
             }
             good &= s.report("操作盤を開く（10万行の表）");
             println!("{}", if good { "目標を満たした" } else { "目標を満たさない" });

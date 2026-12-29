@@ -24,7 +24,9 @@ sequenceDiagram
     ブック-->>画面: 見える範囲の値
     裏->>ファイル: 10秒ごとに控えを書く
     画面->>裏: 保存
+    裏->>ブック: 保存からの変更を取り出す
     裏->>ファイル: 一時ファイルに書き、元と置き換える
+    裏->>ファイル: 変更履歴と版を .TableEditor に書く
     裏-->>画面: 結果
 ```
 
@@ -35,10 +37,18 @@ sequenceDiagram
 | `core/src/extras.rs` | 書式、結合、フィルター、条件付き書式、入力規則、グラフの置き場所 |
 | `core/src/input.rs` | 打った文字を、数・日付・文字のどれと読むか |
 | `core/src/explain.rs` | 数式のエラーの説明 |
+| `core/src/help.rs`、`help/` | 関数の説明と引数の名前 |
+| `core/src/suggest.rs` | 周りの表から数式を推測する |
+| `core/src/merged.rs` | 結合を1つのセルと数える、並べ替え・貼り付けの計算 |
+| `core/src/track.rs` | 保存してからの変更を、行や列が動いても追う |
 | `core/src/chart.rs` | グラフの範囲を推定し、描く値と目盛りを求める |
 | `io/src/file.rs` | 開く、保存する、置き換える |
+| `io/src/csv/keep.rs` | 元のバイト列と突き合わせ、変えた欄だけを書き直す |
+| `io/src/side.rs`、`journal.rs`、`versions.rs` | 隠しフォルダ、変更履歴、版 |
+| `io/src/diff.rs` | 2つのブックのセルの違い |
 | `io/src/xlsx/` | 元の部品を残し、変えた所だけを書き直す |
 | `io/src/backup.rs` | 控えと復元 |
+| `app/src/history.rs` | 保存・開く・版へ戻すときの、履歴と版の手順 |
 | `app/src/views.rs` | 窓の全体と、キーとマウスの振り分け |
 | `app/src/grid/` | 表の状態と描画（見える範囲だけを描く） |
 | `app/src/views/` | 上の帯、機能の列と操作盤（`rail.rs`）、シートの一覧（`tabs.rs`）、確認の窓 |

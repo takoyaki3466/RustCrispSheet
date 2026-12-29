@@ -12,6 +12,7 @@ use gpui::{
 use table_editor_core::address::Pos;
 use table_editor_core::sort;
 
+use super::history::VersionUse;
 use super::{EDGE, HEADER, PANEL, RAIL, Root};
 use crate::grid::commands::CommandId;
 use crate::grid::document::cell_edit_text;
@@ -100,6 +101,19 @@ impl Screen {
         })
     }
 
+    /// 裏の読み書きが終わり、`ready` になるまで待つ。
+    async fn until(&mut self, what: &str, ready: impl Fn(&Root) -> bool) {
+        for _ in 0..400 {
+            if self.with(|root, _| root.file_job.is_none() && ready(root)) {
+                self.draw();
+                return;
+            }
+            self.cx.background_executor().timer(Duration::from_millis(20)).await;
+            self.draw();
+        }
+        panic!("終わらない: {what}");
+    }
+
     fn section(&mut self) -> (Option<Section>, Option<SidePanel>) {
         self.with(|root, _| (root.settings.section, root.workspace.side_panel))
     }
@@ -107,6 +121,11 @@ impl Screen {
 
 /// 見えない窓を作って `run` を動かす。失敗は、呼び出し元へ伝える。
 fn on_screen(width: f32, height: f32, run: impl FnOnce(&mut Screen) + Send + 'static) {
+    on_screen_waiting(width, height, async move |s: &mut Screen| run(s));
+}
+
+/// 途中で、裏の読み書きが終わるのを待てる `on_screen`。
+fn on_screen_waiting(width: f32, height: f32, run: impl AsyncFnOnce(&mut Screen) + Send + 'static) {
     let (send, receive) = mpsc::channel();
     // GPUI は、メイン以外のスレッドの終わりに片付けの順を誤ることがある。
     // 結果だけを受け取り、スレッドはテストが終わるまで残す。
@@ -120,14 +139,23 @@ fn on_screen(width: f32, height: f32, run: impl FnOnce(&mut Screen) + Send + 'st
                 let window = opening.await.expect("窓を作れない");
                 let root = window.update(cx, |_, _, cx| cx.entity()).unwrap();
                 let mut screen = Screen { window: window.into(), root, cx: cx.clone() };
-                let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut steps = Box::pin(async move {
                     let resize = |_, window: &mut Window, _: &mut App| {
                         window.resize(size(px(width), px(height)));
                     };
                     screen.window.update(&mut screen.cx, resize).unwrap();
                     screen.draw();
-                    run(&mut screen);
-                }));
+                    run(&mut screen).await;
+                });
+                // 待つ前と後のどちらで失敗しても、呼び出し元へ伝える。
+                let result = std::future::poll_fn(|cx| {
+                    match catch_unwind(AssertUnwindSafe(|| steps.as_mut().poll(cx))) {
+                        Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+                        Ok(std::task::Poll::Ready(())) => std::task::Poll::Ready(Ok(())),
+                        Err(panic) => std::task::Poll::Ready(Err(panic)),
+                    }
+                })
+                .await;
                 let _ = send.send(result);
             })
             .detach();
@@ -380,4 +408,259 @@ fn panels_follow_the_sheet(s: &mut Screen) {
     s.draw();
     // 並べ替えの範囲は前のシートのものなので、残さない。
     assert_eq!(s.section(), (Some(Section::Table), None));
+}
+
+/// N1・N2：推測した数式、矢印の有無による Enter、引数の案内、操作盤の「関数」。
+#[test]
+fn functions_and_suggestions_work_on_the_screen() {
+    on_screen(1280., 800., |s| {
+        // 列 A に項目と「合計」、列 B に数（B1:B3）を置き、B4 で SUM が推測される形を作る。
+        s.with(|root, cx| {
+            root.workspace
+                .doc_mut()
+                .write_book(|b| {
+                    for (row, col, text) in [
+                        (1, 1, "りんご"),
+                        (1, 2, "10"),
+                        (2, 1, "みかん"),
+                        (2, 2, "20"),
+                        (3, 1, "ぶどう"),
+                        (3, 2, "30"),
+                        (4, 1, "合計"),
+                    ] {
+                        b.type_text(0, Pos::new(row, col), text).unwrap();
+                    }
+                })
+                .unwrap();
+            root.workspace.select_cell(Pos::new(4, 2), false);
+            cx.notify();
+        });
+        s.draw();
+
+        let b4_value = |s: &mut Screen| {
+            s.with(|root, _| {
+                root.workspace.doc().read_book(|b| b.value(0, Pos::new(4, 2))).unwrap()
+            })
+        };
+
+        // 「=」だけで推測が出て、Tab で確定せずに数式全体が入る。
+        s.keys("=");
+        let guessed = s.with(|root, _| {
+            let suggest = root.workspace.suggest.as_ref().expect("推測が出る");
+            assert!(suggest.guesses >= 1 && !suggest.picked);
+            assert!(suggest.items[0].to_ascii_uppercase().starts_with("=SUM("));
+            suggest.items[0].clone()
+        });
+        s.keys("tab");
+        assert!(s.with(|root, _| root.workspace.is_editing()));
+        assert!(s.with(|root, _| root.workspace.suggest.is_none()));
+        assert_eq!(
+            s.with(|root, _| root.workspace.editing.as_ref().unwrap().text.clone()),
+            guessed
+        );
+        s.keys("enter");
+        assert_eq!(s.cell(), Pos::new(5, 2));
+        assert_eq!(b4_value(s), table_editor_core::Value::Number(60.));
+
+        // 矢印なしの Enter は、候補が出ていても打った文字をそのまま確定して移動する。
+        s.with(|root, cx| {
+            root.workspace.select_cell(Pos::new(10, 5), false);
+            cx.notify();
+        });
+        s.draw();
+        s.keys("= s u");
+        assert!(s.with(|root, _| {
+            let suggest = root.workspace.suggest.as_ref().unwrap();
+            !suggest.items.is_empty() && !suggest.picked
+        }));
+        s.keys("enter");
+        assert!(!s.with(|root, _| root.workspace.is_editing()));
+        assert!(s.text(10, 5).eq_ignore_ascii_case("=su"));
+        assert_eq!(s.cell(), Pos::new(11, 5));
+
+        // 矢印ありの Enter は候補を入れる。関数なら「名前(」で編集を続ける。
+        s.keys("= s u down");
+        let chosen = s.with(|root, _| {
+            let suggest = root.workspace.suggest.as_ref().unwrap();
+            assert!(suggest.picked && suggest.selected == 1);
+            suggest.items[1].clone()
+        });
+        s.keys("enter");
+        assert!(s.with(|root, _| root.workspace.is_editing()));
+        assert_eq!(
+            s.with(|root, _| root.workspace.editing.as_ref().unwrap().text.clone()),
+            format!("={chosen}(")
+        );
+        s.keys("escape");
+
+        // 推測の数式を矢印で選んで Enter を押すと、そのまま確定して移動する。
+        s.with(|root, cx| {
+            root.workspace.select_cell(Pos::new(4, 2), false);
+            root.workspace.clear_selection().unwrap();
+            cx.notify();
+        });
+        s.draw();
+        s.keys("= down up enter");
+        assert!(!s.with(|root, _| root.workspace.is_editing()));
+        assert_eq!(s.cell(), Pos::new(5, 2));
+        assert_eq!(b4_value(s), table_editor_core::Value::Number(60.));
+
+        // 引数の案内が、いま打っている引数（文字列中の「,」を除外）を指す。数式バーでも働く。
+        s.with(|root, cx| {
+            root.workspace.select_cell(Pos::new(12, 5), false);
+            cx.notify();
+        });
+        s.draw();
+        s.keys("= s u m i f (");
+        assert_eq!(
+            s.with(|root, cx| root.active_argument_hint(cx).map(|(h, i)| (h.name, i))),
+            Some(("SUMIF", Some(0)))
+        );
+        s.keys("a 1 : a 3 ,");
+        assert_eq!(
+            s.with(|root, cx| root.active_argument_hint(cx).map(|(h, i)| (h.name, i))),
+            Some(("SUMIF", Some(1)))
+        );
+        s.keys("\" 1 , 2 \" ,");
+        assert_eq!(
+            s.with(|root, cx| root.active_argument_hint(cx).map(|(h, i)| (h.name, i))),
+            Some(("SUMIF", Some(2)))
+        );
+        s.keys("left left");
+        assert_eq!(
+            s.with(|root, cx| root.active_argument_hint(cx).map(|(h, i)| (h.name, i))),
+            Some(("SUMIF", Some(1)))
+        );
+        s.keys("escape");
+
+        let (width, _) = s.size();
+        s.click(width / 2., HEADER + 19.);
+        s.keys("= s u m i f ( a 1 ,");
+        assert_eq!(
+            s.with(|root, cx| root.active_argument_hint(cx).map(|(h, i)| (h.name, i))),
+            Some(("SUMIF", Some(1)))
+        );
+        s.keys("escape");
+
+        // 操作盤の「関数」から、関数と推測した数式を入れられる。
+        s.with(|root, cx| {
+            root.workspace.select_cell(Pos::new(13, 5), false);
+            cx.notify();
+        });
+        s.draw();
+        s.press(Section::Function);
+        assert_eq!(s.section().0, Some(Section::Function));
+        let (x, y) = (EDGE * 2. + RAIL + PANEL / 2., HEADER + 6. + 34. + 4. + 15.);
+        s.click(x, y);
+        let first = s.with(|root, _| {
+            let text = root.workspace.editing.as_ref().expect("編集が始まる").text.clone();
+            assert!(text.starts_with('=') && text.ends_with('('), "{text}");
+            text
+        });
+        s.click(x, y);
+        let nested = s.with(|root, _| root.workspace.editing.as_ref().unwrap().text.clone());
+        assert_eq!(nested, format!("{first}{}", &first[1..]));
+        s.keys("escape");
+
+        // 「推測した数式」の見出しからも入れられる。
+        s.with(|root, cx| {
+            root.workspace.select_cell(Pos::new(4, 2), false);
+            root.workspace.clear_selection().unwrap();
+            cx.notify();
+        });
+        s.draw();
+        s.click(x, y);
+        assert!(s.with(|root, _| {
+            root.workspace
+                .editing
+                .as_ref()
+                .is_some_and(|e| e.text.to_ascii_uppercase().starts_with("=SUM("))
+        }));
+        s.keys("enter");
+        assert_eq!(b4_value(s), table_editor_core::Value::Number(60.));
+    });
+}
+
+/// N5・N7：保存の前に1回だけ確かめ、変更と版を残し、画面から戻す。
+#[test]
+fn history_and_versions_work_on_the_screen() {
+    let folder = std::env::temp_dir().join(format!("te-screen-history-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("表.csv");
+    std::fs::write(&path, "1,a\r\n2,b\r\n").unwrap();
+    let file = path.clone();
+    on_screen_waiting(1280., 800., async move |s: &mut Screen| {
+        let root = s.root.clone();
+        let (open, target) = (root.clone(), file.clone());
+        s.window
+            .update(&mut s.cx, |_, window, cx| {
+                open.update(cx, |root, cx| root.open_path(target, window, cx));
+            })
+            .unwrap();
+        s.until("開く", |root| root.workspace.doc().path.is_some()).await;
+
+        // 初めての保存では確かめる。Esc なら、何も書かない。
+        s.keys("7 enter ctrl-s");
+        s.until("確認", |root| root.confirm_save.is_some()).await;
+        s.keys("escape");
+        assert!(s.with(|root, _| root.confirm_save.is_none()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"1,a\r\n2,b\r\n");
+        s.keys("ctrl-s");
+        s.until("確認", |root| root.confirm_save.is_some()).await;
+        s.window
+            .update(&mut s.cx, |_, window, cx| {
+                root.update(cx, |root, cx| {
+                    let save = root.confirm_save.clone().unwrap();
+                    assert_eq!(save.question, crate::files::SaveQuestion::History);
+                    root.accept_save(save, window, cx);
+                });
+            })
+            .unwrap();
+        s.until("保存", |root| !root.workspace.doc().is_dirty()).await;
+        assert_eq!(std::fs::read(&file).unwrap(), b"7,a\r\n2,b\r\n");
+
+        // 履歴を開く。一番上に、選んだセルの最後の変更が出る。
+        s.keys("ctrl-home");
+        s.press(Section::History);
+        s.until("履歴", |root| root.history.counts() == Some((1, 2))).await;
+        // 2回目の保存では、確かめない。保存した後に足した行の分も、場所を直して移る。
+        s.with(|root, cx| {
+            let doc = root.workspace.doc_mut();
+            doc.write_book(|b| b.insert(0, table_editor_core::Axis::Rows, 1, 1)).unwrap().unwrap();
+            root.workspace.select_cell(Pos::new(5, 5), false);
+            cx.notify();
+        });
+        s.draw();
+        let step = |s: &mut Screen, run: fn(&mut Root, &mut Window, &mut gpui::Context<Root>)| {
+            let root = s.root.clone();
+            s.window
+                .update(&mut s.cx, |_, window, cx| {
+                    root.update(cx, |root, cx| run(root, window, cx))
+                })
+                .unwrap();
+            s.draw();
+        };
+        step(s, |root, window, cx| root.revert_change(0, 0, window, cx));
+        assert_eq!((s.cell(), s.text(2, 1).as_str()), (Pos::new(2, 1), "1"));
+        s.keys("ctrl-z");
+        assert_eq!(s.text(2, 1), "7");
+        s.keys("ctrl-s");
+        s.until("2回目の保存", |root| {
+            !root.workspace.doc().is_dirty() && root.history.counts() == Some((2, 3))
+        })
+        .await;
+
+        // はじめの版と比べ、戻す。ファイルは、保存するまで変わらない。
+        s.with(|root, cx| root.history.pick_last(cx));
+        step(s, |root, window, cx| root.use_version(VersionUse::WithNow, window, cx));
+        s.until("比較", |root| root.history.found() == Some(1)).await;
+        let saved = std::fs::read(&file).unwrap();
+        step(s, |root, window, cx| root.use_version(VersionUse::Return, window, cx));
+        s.until("戻す", |root| root.workspace.doc().is_dirty()).await;
+        assert_eq!((s.text(1, 1).as_str(), s.text(2, 1).as_str()), ("1", "2"));
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        s.until("読み直し", |root| root.history.counts().is_some()).await;
+    });
+    let _ = std::fs::remove_dir_all(&folder);
 }

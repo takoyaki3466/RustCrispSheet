@@ -27,6 +27,11 @@ pub fn starting_with(prefix: &str, limit: usize) -> Vec<&'static str> {
     found
 }
 
+/// 使える関数すべて。順番は決まっていない。
+pub fn usable() -> impl Iterator<Item = &'static str> {
+    names()
+}
+
 /// Excel にある関数。
 pub fn excel_names() -> impl Iterator<Item = &'static str> {
     crate::arguments::names()

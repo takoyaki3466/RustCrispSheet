@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::hash::Hasher;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use table_editor_core::{Book, Content, SheetExtras};
@@ -16,7 +17,7 @@ use crate::error::{Error, Result, Watch};
 use crate::xlsx::{self, Template};
 
 /// 読むファイルの大きさの上限。
-const MAX_FILE: u64 = 2 << 30;
+pub(crate) const MAX_FILE: u64 = 2 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -87,10 +88,16 @@ pub struct Document {
     template: Option<Template>,
     /// CSV の書き方。
     pub(crate) csv: Option<CsvStyle>,
+    /// CSV の、最後に開いた（または保存した）ときのバイト列。
+    pub(crate) source: Option<csv::Source>,
     /// 開いたときに、利用者へ知らせること。
     pub notes: Vec<String>,
     /// 最後に保存したときの、ブックの番号。控えから戻したものは `None`。
     pub(crate) saved: Option<u64>,
+    /// 開いた（または保存した）ときの、シートの名前。変更の追跡はここから始まる。
+    base_sheets: Vec<String>,
+    /// `Book::changes` が、元のファイルからの変更をすべて持つか。
+    traced: bool,
 }
 
 impl Default for Document {
@@ -106,12 +113,15 @@ impl Document {
 
     fn from_book(book: Book) -> Self {
         Self {
+            base_sheets: book.sheet_names().map(str::to_owned).collect(),
+            traced: true,
             saved: Some(book.revision()),
             book,
             path: None,
             stamp: None,
             template: None,
             csv: None,
+            source: None,
             notes: Vec::new(),
         }
     }
@@ -128,6 +138,7 @@ impl Document {
             let name = sheet_name(path);
             let loaded = csv::read(&bytes, &name, kind.separator(), choice, watch)?;
             let mut document = Self::from_book(loaded.book);
+            document.source = csv::Source::new(Arc::new(bytes), &loaded.style, 0);
             document.csv = Some(loaded.style);
             document.notes = loaded.notes;
             document
@@ -152,6 +163,39 @@ impl Document {
         self.path = None;
         self.stamp = None;
         self.saved = None;
+    }
+
+    /// 開いた（または保存した）ときの、シートの名前。
+    pub fn base_sheets(&self) -> &[String] {
+        &self.base_sheets
+    }
+
+    /// 元のファイルからの変更を、すべて追えているか。
+    /// 控えや版から戻したブックは追えないので、元のファイルと比べる。
+    pub fn is_traced(&self) -> bool {
+        self.traced
+    }
+
+    /// `current` のファイルの、保存していない内容になる。版へ戻すときに使う。
+    pub fn standing_in(mut self, current: &Self) -> Self {
+        self.path.clone_from(&current.path);
+        self.stamp = current.stamp;
+        self.csv.clone_from(&current.csv);
+        self.source.clone_from(&current.source);
+        self.saved = None;
+        self.traced = false;
+        self
+    }
+
+    /// 今の内容の写しを、`path` に書く。開いているファイルと、変更の有無はそのまま。
+    pub fn write_copy(&self, path: &Path, sheet: usize, watch: &Watch) -> Result<()> {
+        let style = match Kind::of(path)? {
+            kind if kind.is_text() => {
+                Some(self.csv.clone().unwrap_or_else(|| CsvStyle::new(kind.separator())))
+            }
+            _ => None,
+        };
+        self.put(path, sheet, style.as_ref(), false, watch).map(drop)
     }
 
     /// CSV として開いたファイルの書き方。
@@ -229,6 +273,16 @@ impl Document {
         self.write(path, sheet, false, watch)
     }
 
+    /// CSV に保存すると、元のファイルから変わる行の数。
+    /// CSV でないときと、書き方を変えてすべてを書き直すときは `None`。
+    pub fn changed_rows(&self, sheet: usize) -> Option<usize> {
+        let (style, source) = (self.csv.as_ref()?, self.source.as_ref()?);
+        if !source.fits(&self.book, sheet, style) {
+            return None;
+        }
+        source.changed_rows(&self.book, sheet, style)
+    }
+
     /// CSV の書き方を変える。次の保存から使う。
     pub fn set_csv_style(&mut self, style: CsvStyle) {
         self.csv = Some(style);
@@ -253,11 +307,46 @@ impl Document {
         } else {
             self.check_macros(kind)?;
         }
+        let written = self.put(path, sheet, style.as_ref(), guard, watch)?;
+        // 保存はもう済んでいる。印を取れなくても、失敗にはしない。
+        self.stamp = Stamp::of(path).ok();
+        self.path = Some(path.to_owned());
+        self.source =
+            style.as_ref().and_then(|style| csv::Source::new(Arc::new(written), style, sheet));
+        if style.is_some() {
+            self.csv = style;
+        }
+        self.saved = Some(self.book.revision());
+        // 変更の追跡（N5）と、CSV の列の対応は、保存した所から数え直す。
+        self.book.clear_changes();
+        self.base_sheets = self.book.sheet_names().map(str::to_owned).collect();
+        self.traced = true;
+        Ok(())
+    }
+
+    /// 内容を `path` に書く。CSV なら、書いたバイト列を返す。
+    fn put(
+        &self,
+        path: &Path,
+        sheet: usize,
+        style: Option<&CsvStyle>,
+        guard: bool,
+        watch: &Watch,
+    ) -> Result<Vec<u8>> {
+        let source = style.and_then(|style| {
+            self.source.as_ref().filter(|source| source.fits(&self.book, sheet, style))
+        });
+        let mut written = Vec::new();
         replace(path, |file| {
             let mut out = BufWriter::with_capacity(1 << 17, file);
-            match &style {
+            match style {
                 Some(style) => {
-                    csv::write(&self.book, sheet, style, &mut out, watch)?;
+                    // 次の保存で使うので、書いたものを持っておく。
+                    let mut both = Both { file: &mut out, copy: &mut written };
+                    match source {
+                        Some(source) => source.write(&self.book, sheet, style, &mut both, watch)?,
+                        None => csv::write(&self.book, sheet, style, &mut both, watch)?,
+                    }
                 }
                 None => {
                     out = self
@@ -270,14 +359,7 @@ impl Document {
             }
             Ok(())
         })?;
-        // 保存はもう済んでいる。印を取れなくても、失敗にはしない。
-        self.stamp = Stamp::of(path).ok();
-        self.path = Some(path.to_owned());
-        if style.is_some() {
-            self.csv = style;
-        }
-        self.saved = Some(self.book.revision());
-        Ok(())
+        Ok(written)
     }
 
     pub(crate) fn write_backup<W: Write + Seek>(&self, out: W, watch: &Watch) -> Result<W> {
@@ -315,6 +397,7 @@ impl Document {
         document.template = Some(opened.template);
         document.notes = opened.notes;
         document.saved = None;
+        document.traced = false;
         Ok(document)
     }
 
@@ -331,6 +414,24 @@ impl Document {
                     });
                     any
                 }))
+    }
+}
+
+/// ファイルに書きながら、写しを取る。
+struct Both<'a, W> {
+    file: &'a mut W,
+    copy: &'a mut Vec<u8>,
+}
+
+impl<W: Write> Write for Both<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = self.file.write(bytes)?;
+        self.copy.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
     }
 }
 

@@ -1,5 +1,6 @@
 //! 表の画面の状態と操作。GPUI に依存せず、単体テスト・結合テストで直接検証できる。
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ use crate::grid::m4::{
     FilterPanelState, FindReplaceState, HiddenRowsCache, HiddenRowsKey, MergePromptState,
     SidePanel, SortPanelState,
 };
-use crate::grid::m5::{CheckPanel, ConditionPanel, FIELDS, Suggest, enter_text};
+use crate::grid::m5::{CheckPanel, ConditionPanel, FIELDS, GuessCache, Suggest, enter_text};
 use crate::grid::m6::ChartBox;
 use crate::grid::style_ui::{
     next_visible_row, selection_extended_for_merges, selection_for_cell, step_arrow_target,
@@ -204,6 +205,7 @@ pub struct WorkspaceState {
     pub check_panel: Option<CheckPanel>,
     pub csv_panel: Option<CsvPanel>,
     pub suggest: Option<Suggest>,
+    pub(crate) guess_cache: RefCell<GuessCache>,
     pub selected_chart: Option<ChartId>,
     /// 動かしている間のグラフの場所。
     pub chart_preview: Option<(ChartId, ChartBox)>,
@@ -219,6 +221,8 @@ pub struct WorkspaceState {
 pub struct CsvPanel {
     pub doc_id: u64,
     pub style: CsvStyle,
+    /// 数えたときの表の番号と、保存で変わる行の数。`None` は、すべての行。
+    pub changed: Option<(u64, Option<usize>)>,
 }
 
 impl Default for WorkspaceState {
@@ -254,6 +258,7 @@ impl WorkspaceState {
             check_panel: None,
             csv_panel: None,
             suggest: None,
+            guess_cache: RefCell::default(),
             selected_chart: None,
             chart_preview: None,
             chart_error: None,
@@ -448,6 +453,7 @@ impl WorkspaceState {
     pub fn replace_book(&mut self, doc_id: u64, file: FileDocument) {
         let Some(index) = self.doc_index_by_id(doc_id) else { return };
         self.editing = None;
+        self.suggest = None;
         self.pending_commits.retain(|p| p.doc_id != doc_id);
         let id = self.next_id;
         self.next_id += 1;
@@ -472,6 +478,7 @@ impl WorkspaceState {
             self.commit_before_action()?;
         } else if self.editing.as_ref().is_some_and(|e| e.doc_id == id) {
             self.editing = None;
+            self.suggest = None;
         }
         let Some(index) = self.doc_index_by_id(id) else {
             return Ok(());

@@ -125,6 +125,55 @@ impl Plan {
     pub fn row_order(&self, range: std::ops::RangeInclusive<u32>) -> Vec<u32> {
         range.map(|dest| self.source_row(dest)).collect()
     }
+
+    /// 元の行の連続区間 `first..=last` が移動する先の連続区間（昇順・隣接マージ済み）を返す。
+    fn dest_spans(&self, first: u32, last: u32) -> Vec<(u32, u32)> {
+        if first > last {
+            return Vec::new();
+        }
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        let start_idx = self.ranked_dest.partition_point(|&(row, _)| row < first);
+        let mut cursor = first;
+        let mut idx = start_idx;
+        while idx < self.ranked_dest.len() && self.ranked_dest[idx].0 <= last {
+            let (r, offset) = self.ranked_dest[idx];
+            if cursor < r {
+                let shift = (self.ranked_dest.len() - idx) as u32;
+                spans.push((cursor + shift, (r - 1) + shift));
+            }
+            let dest = self.area.first.row + offset;
+            spans.push((dest, dest));
+            cursor = r + 1;
+            idx += 1;
+        }
+        if cursor <= last {
+            let shift = (self.ranked_dest.len() - idx) as u32;
+            spans.push((cursor + shift, last + shift));
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for (s, e) in spans {
+            if let Some(prev) = merged.last_mut()
+                && s <= prev.1.saturating_add(1)
+            {
+                prev.1 = prev.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        merged
+    }
+}
+
+/// 結合セルを保ったまま並べ替える計画。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergedPlan {
+    /// 行の移動とセルの変更内容。
+    pub plan: Plan,
+    /// 並べ替え後にデータ範囲へ設定し直す結合の一覧。
+    pub merges: Vec<Area>,
+    /// 並べ替え後に行が離れて元の形に戻せなくなる結合（元の場所）。
+    pub breaks: Vec<Area>,
 }
 
 /// 範囲の並べ替えを計画する。シート自体は変えない。
@@ -297,6 +346,362 @@ pub fn plan(
         ranked: plan_stub.ranked,
         ranked_dest: plan_stub.ranked_dest,
     })
+}
+
+/// 結合セルを保ったまま範囲の並べ替えを計画する。シート自体は変えない。
+/// 範囲の外にはみ出す結合、または見出し行とデータ行にまたがる結合は `SortError::HasMerges` で断る。
+pub fn plan_merged(
+    book: &Book,
+    sheet: usize,
+    area: Area,
+    keys: &[Key],
+    options: Options,
+    merges: &Merges,
+) -> Result<MergedPlan, SortError> {
+    if book.sheet_names().nth(sheet).is_none() {
+        return Err(SortError::NoSuchSheet);
+    }
+    let area = normalize_area(area).ok_or(SortError::OutOfRange)?;
+    if keys.is_empty() {
+        return Err(SortError::EmptyKeys);
+    }
+    for key in keys {
+        if !(area.first.column..=area.last.column).contains(&key.column) {
+            return Err(SortError::KeyOutOfRange(key.column));
+        }
+    }
+
+    let first_row =
+        if options.has_header { area.first.row.saturating_add(1) } else { area.first.row };
+    let mut blocking = Vec::new();
+    let mut data_merges = Vec::new();
+    for m in merges.intersecting(area) {
+        let inside = area.contains(m.first) && area.contains(m.last);
+        let crosses_header =
+            options.has_header && m.first.row == area.first.row && m.last.row > area.first.row;
+        if !inside || crosses_header {
+            blocking.push(m);
+        } else if m.first.row >= first_row {
+            data_merges.push(m);
+        }
+    }
+    if !blocking.is_empty() {
+        return Err(SortError::HasMerges {
+            reason: "範囲の外にはみ出す結合、または見出しとデータにまたがる結合があるため、並べ替えできません"
+                .to_owned(),
+            merges: blocking,
+        });
+    }
+
+    if data_merges.is_empty() {
+        let plain = plan(book, sheet, area, keys, options, &Merges::new())?;
+        return Ok(MergedPlan { plan: plain, merges: Vec::new(), breaks: Vec::new() });
+    }
+    if first_row >= area.last.row {
+        return Ok(MergedPlan {
+            plan: Plan {
+                area: Area {
+                    first: Pos::new(first_row.min(area.last.row), area.first.column),
+                    last: area.last,
+                },
+                moves: Vec::new(),
+                cells: Vec::new(),
+                ranked: Vec::new(),
+                ranked_dest: Vec::new(),
+            },
+            merges: data_merges,
+            breaks: Vec::new(),
+        });
+    }
+
+    let data_area = Area { first: Pos::new(first_row, area.first.column), last: area.last };
+    let merge_index = MergeIndex::new(&data_merges);
+
+    let merge_origins: Vec<(Area, Cell, Value)> = data_merges
+        .iter()
+        .map(|&m| {
+            let cell = book.cell(sheet, m.first);
+            let value = cell_value(book, sheet, m.first, &cell);
+            (m, cell, value)
+        })
+        .collect();
+
+    let mut key_cols: Vec<u32> = keys.iter().map(|k| k.column).collect();
+    key_cols.sort_unstable();
+    key_cols.dedup();
+    let key_indices: Vec<usize> =
+        keys.iter().map(|k| key_cols.binary_search(&k.column).unwrap_or(0)).collect();
+
+    // キー列ごとの結合一覧（同一列内の結合は非重複かつ `first.row` 昇順）。
+    let mut key_col_merges: Vec<Vec<usize>> = vec![Vec::new(); key_cols.len()];
+    for (m_idx, m) in data_merges.iter().enumerate() {
+        let lo = key_cols.partition_point(|&c| c < m.first.column);
+        let hi = key_cols.partition_point(|&c| c <= m.last.column);
+        for list in &mut key_col_merges[lo..hi] {
+            list.push(m_idx);
+        }
+    }
+
+    let mut active_cells: BTreeMap<u32, BTreeMap<u32, Cell>> = BTreeMap::new();
+    let mut raw_keys: BTreeMap<u32, Vec<Value>> = BTreeMap::new();
+    let mut put_raw_key = |row: u32, col: u32, val: Value| {
+        if val != Value::Empty
+            && let Ok(index) = key_cols.binary_search(&col)
+        {
+            let entry = raw_keys.entry(row).or_insert_with(|| vec![Value::Empty; key_cols.len()]);
+            entry[index] = val;
+        }
+    };
+
+    book.visit_rows(sheet, |row, used| {
+        if row < first_row {
+            return true;
+        }
+        if row > area.last.row {
+            return false;
+        }
+        for item in used {
+            if !(area.first.column..=area.last.column).contains(&item.column) {
+                continue;
+            }
+            if item.cell != Cell::default() {
+                active_cells.entry(row).or_default().insert(item.column, item.cell.clone());
+            }
+            if merge_index.find(Pos::new(row, item.column)).is_none() {
+                put_raw_key(row, item.column, used_value(item));
+            }
+        }
+        true
+    });
+    for (at, kept) in book.kept(sheet) {
+        if data_area.contains(at) {
+            active_cells
+                .entry(at.row)
+                .or_default()
+                .entry(at.column)
+                .or_insert_with(|| book.cell(sheet, at));
+            if merge_index.find(at).is_none() {
+                put_raw_key(at.row, at.column, kept.value.clone());
+            }
+        }
+    }
+
+    // どれか1つでも空でないキーを持つ行（非結合セルまたはキー列を含む非空結合）を昇順に集める。
+    let mut key_intervals: Vec<(u32, u32)> = merge_origins
+        .iter()
+        .filter(|(m, _, val)| {
+            *val != Value::Empty
+                && key_cols.iter().any(|col| (m.first.column..=m.last.column).contains(col))
+        })
+        .map(|(m, _, _)| (m.first.row, m.last.row))
+        .collect();
+    key_intervals.sort_unstable();
+    let mut merged_intervals: Vec<(u32, u32)> = Vec::new();
+    for (s, e) in key_intervals {
+        if let Some(prev) = merged_intervals.last_mut()
+            && s <= prev.1.saturating_add(1)
+        {
+            prev.1 = prev.1.max(e);
+        } else {
+            merged_intervals.push((s, e));
+        }
+    }
+
+    let mut ranked: Vec<u32> = Vec::with_capacity(raw_keys.len());
+    let mut raw_iter = raw_keys.keys().copied().peekable();
+    for (s, e) in merged_intervals {
+        while let Some(&r) = raw_iter.peek() {
+            if r < s {
+                ranked.push(r);
+                raw_iter.next();
+            } else if r <= e {
+                raw_iter.next();
+            } else {
+                break;
+            }
+        }
+        ranked.extend(s..=e);
+    }
+    ranked.extend(raw_iter);
+
+    let lookup = |row: u32, key_idx: usize| -> &Value {
+        if let Some(m_idx) = find_col_merge(&key_col_merges[key_idx], &data_merges, row) {
+            return &merge_origins[m_idx].2;
+        }
+        raw_keys.get(&row).and_then(|vals| vals.get(key_idx)).unwrap_or(&Value::Empty)
+    };
+    ranked.sort_by(|&a, &b| {
+        for (key, &key_idx) in keys.iter().zip(&key_indices) {
+            let ord = cmp_values(
+                lookup(a, key_idx),
+                lookup(b, key_idx),
+                key.order,
+                options.case_sensitive,
+            );
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    });
+    let mut ranked_dest: Vec<(u32, u32)> =
+        ranked.iter().enumerate().map(|(offset, &row)| (row, offset as u32)).collect();
+    ranked_dest.sort_unstable_by_key(|&(row, _)| row);
+
+    let plan_stub =
+        Plan { area: data_area, moves: Vec::new(), cells: Vec::new(), ranked, ranked_dest };
+
+    // 各結合の移動先から、結合し直す範囲と分かれた結合（breaks）を求める。
+    let mut new_merges: Vec<Area> = Vec::new();
+    let mut breaks: Vec<Area> = Vec::new();
+    let mut new_merge_heads: BTreeMap<Pos, usize> = BTreeMap::new();
+    for (m_idx, &m) in data_merges.iter().enumerate() {
+        let runs = plan_stub.dest_spans(m.first.row, m.last.row);
+        if runs.len() > 1 {
+            breaks.push(m);
+        }
+        for (d_start, d_end) in runs {
+            let run_area = Area {
+                first: Pos::new(d_start, m.first.column),
+                last: Pos::new(d_end, m.last.column),
+            };
+            if run_area.first != run_area.last {
+                new_merges.push(run_area);
+            }
+            new_merge_heads.insert(run_area.first, m_idx);
+        }
+    }
+    new_merges.sort_by_key(|a| (a.first, a.last));
+
+    let mut touched_dests: BTreeSet<u32> = BTreeSet::new();
+    for &row in active_cells.keys() {
+        touched_dests.insert(row);
+        touched_dests.insert(plan_stub.dest_row(row));
+    }
+    for (offset, &src) in plan_stub.ranked.iter().enumerate() {
+        let dest = first_row + offset as u32;
+        touched_dests.insert(dest);
+        touched_dests.insert(src);
+    }
+    for &head in new_merge_heads.keys() {
+        touched_dests.insert(head.row);
+    }
+    for &m in &data_merges {
+        touched_dests.insert(m.first.row);
+        touched_dests.insert(plan_stub.dest_row(m.first.row));
+    }
+
+    let mut moves = Vec::new();
+    for &dest in &touched_dests {
+        let src = plan_stub.source_row(dest);
+        if src != dest {
+            moves.push((src, dest));
+        }
+    }
+
+    // 変更が生じうるセルだけを集めて、元の内容と違うものだけ出力する。
+    let mut candidate_cells: BTreeSet<Pos> = BTreeSet::new();
+    for (&row, cols) in &active_cells {
+        let dest = plan_stub.dest_row(row);
+        for &col in cols.keys() {
+            if col <= MAX_COLUMNS {
+                candidate_cells.insert(Pos::new(row, col));
+                candidate_cells.insert(Pos::new(dest, col));
+            }
+        }
+    }
+    for &head in new_merge_heads.keys() {
+        candidate_cells.insert(head);
+    }
+    for &m in &data_merges {
+        candidate_cells.insert(m.first);
+    }
+
+    let mut cells = Vec::new();
+    for pos in candidate_cells {
+        if pos.column > MAX_COLUMNS {
+            continue;
+        }
+        let src = plan_stub.source_row(pos.row);
+        let src_pos = Pos::new(src, pos.column);
+        let wanted = if let Some(&m_idx) = new_merge_heads.get(&pos) {
+            translate_cell(&merge_origins[m_idx].1, merge_origins[m_idx].0.first, pos)
+        } else if merge_index.find(src_pos).is_some() {
+            Cell::default()
+        } else {
+            active_cells
+                .get(&src)
+                .and_then(|cols| cols.get(&pos.column))
+                .map(|cell| translate_cell(cell, src_pos, pos))
+                .unwrap_or_default()
+        };
+        let current = active_cells
+            .get(&pos.row)
+            .and_then(|cols| cols.get(&pos.column))
+            .cloned()
+            .unwrap_or_default();
+        if wanted != current {
+            cells.push((pos, wanted));
+        }
+    }
+
+    Ok(MergedPlan {
+        plan: Plan {
+            area: plan_stub.area,
+            moves,
+            cells,
+            ranked: plan_stub.ranked,
+            ranked_dest: plan_stub.ranked_dest,
+        },
+        merges: new_merges,
+        breaks,
+    })
+}
+
+struct MergeIndex<'a> {
+    merges: &'a [Area],
+    prefix_max_last_row: Vec<u32>,
+}
+
+impl<'a> MergeIndex<'a> {
+    fn new(merges: &'a [Area]) -> Self {
+        let mut prefix_max_last_row = Vec::with_capacity(merges.len());
+        let mut max_row = 0u32;
+        for m in merges {
+            max_row = max_row.max(m.last.row);
+            prefix_max_last_row.push(max_row);
+        }
+        Self { merges, prefix_max_last_row }
+    }
+
+    fn find(&self, at: Pos) -> Option<usize> {
+        let hi = self.merges.partition_point(|m| m.first.row <= at.row);
+        if hi == 0 {
+            return None;
+        }
+        let lo = self.prefix_max_last_row[..hi].partition_point(|&max_r| max_r < at.row);
+        (lo..hi).find(|&i| self.merges[i].contains(at))
+    }
+}
+
+fn find_col_merge(col_merges: &[usize], data_merges: &[Area], row: u32) -> Option<usize> {
+    let idx = col_merges.partition_point(|&m_idx| data_merges[m_idx].first.row <= row);
+    if idx == 0 {
+        return None;
+    }
+    let m_idx = col_merges[idx - 1];
+    (data_merges[m_idx].last.row >= row).then_some(m_idx)
+}
+
+fn cell_value(book: &Book, sheet: usize, at: Pos, cell: &Cell) -> Value {
+    match &cell.content {
+        Content::Empty | Content::Formula(_) => book.value(sheet, at),
+        Content::Kept(kept) => kept.value.clone(),
+        Content::Number(n) => Value::Number(*n),
+        Content::Text(s) => Value::Text(s.clone()),
+        Content::Bool(b) => Value::Bool(*b),
+        Content::Error(e) => Value::Error(*e),
+    }
 }
 
 fn used_value(item: &crate::book::Used) -> Value {
@@ -637,5 +1042,113 @@ mod tests {
             ),
             Err(SortError::KeyOutOfRange(3))
         );
+    }
+
+    #[test]
+    fn plan_merged_rejects_outside_and_header_crossing_merges() {
+        let mut book = Book::new();
+        book.type_text(0, pos("A1"), "見出し").unwrap();
+        book.type_text(0, pos("A2"), "1").unwrap();
+        book.type_text(0, pos("A3"), "2").unwrap();
+
+        // 範囲の外にはみ出す結合は HasMerges で断る。
+        let mut merges = Merges::new();
+        merges.add(area("B2:C2")).unwrap();
+        let err = plan_merged(
+            &book,
+            0,
+            area("A1:B3"),
+            &[Key { column: 1, order: Order::Ascending }],
+            Options { has_header: true, case_sensitive: false },
+            &merges,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SortError::HasMerges { merges: m, .. } if m == vec![area("B2:C2")]));
+
+        // 見出し行とデータ行にまたがる結合も HasMerges で断る。
+        let mut merges = Merges::new();
+        merges.add(area("A1:A2")).unwrap();
+        let err = plan_merged(
+            &book,
+            0,
+            area("A1:B3"),
+            &[Key { column: 1, order: Order::Ascending }],
+            Options { has_header: true, case_sensitive: false },
+            &merges,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SortError::HasMerges { merges: m, .. } if m == vec![area("A1:A2")]));
+
+        // 見出し行の中だけの横結合は許される。
+        let mut merges = Merges::new();
+        merges.add(area("A1:B1")).unwrap();
+        let ok = plan_merged(
+            &book,
+            0,
+            area("A1:B3"),
+            &[Key { column: 1, order: Order::Descending }],
+            Options { has_header: true, case_sensitive: false },
+            &merges,
+        )
+        .unwrap();
+        assert!(ok.breaks.is_empty());
+        assert_eq!(ok.plan.row_order(2..=3), vec![3, 2]);
+    }
+
+    #[test]
+    fn plan_merged_remerges_keeps_separate_same_value_and_reports_breaks() {
+        let mut book = Book::new();
+        // A2:A3="東京"(B=30,40), A4:A5="東京"(B=10,20) の別々の2結合。
+        book.set_cells(
+            0,
+            "準備",
+            vec![
+                (pos("A1"), Cell::from(Content::Text("拠点".into()))),
+                (pos("B1"), Cell::from(Content::Text("値".into()))),
+                (pos("A2"), Cell::from(Content::Text("東京".into()))),
+                (pos("B2"), Cell::from(Content::Number(30.0))),
+                (pos("B3"), Cell::from(Content::Number(40.0))),
+                (pos("A4"), Cell::from(Content::Text("東京".into()))),
+                (pos("B4"), Cell::from(Content::Number(10.0))),
+                (pos("B5"), Cell::from(Content::Number(20.0))),
+            ],
+        )
+        .unwrap();
+        let mut merges = Merges::new();
+        merges.add(area("A2:A3")).unwrap();
+        merges.add(area("A4:A5")).unwrap();
+
+        // 2キー（拠点昇順・値昇順）：同じ値の別結合が隣り合っても別々のまま。
+        let planned = plan_merged(
+            &book,
+            0,
+            area("A1:B5"),
+            &[
+                Key { column: 1, order: Order::Ascending },
+                Key { column: 2, order: Order::Ascending },
+            ],
+            Options { has_header: true, case_sensitive: false },
+            &merges,
+        )
+        .unwrap();
+        assert!(planned.breaks.is_empty());
+        assert_eq!(planned.merges, vec![area("A2:A3"), area("A4:A5")]);
+        assert_eq!(planned.plan.row_order(2..=5), vec![4, 5, 2, 3]);
+
+        // 3行目の値を 5 にすると、A2:A3 の行が 2行目と5行目に分かれて壊れる。
+        book.type_text(0, pos("B3"), "5").unwrap();
+        let broken = plan_merged(
+            &book,
+            0,
+            area("A1:B5"),
+            &[Key { column: 2, order: Order::Ascending }],
+            Options { has_header: true, case_sensitive: false },
+            &merges,
+        )
+        .unwrap();
+        assert_eq!(broken.breaks, vec![area("A2:A3")]);
+        assert_eq!(broken.plan.row_order(2..=5), vec![3, 4, 5, 2]);
+        // A4:A5 は 3..=4 にまとまって残り、A2:A3 は 2行目と5行目に分かれて結合なしになる。
+        assert_eq!(broken.merges, vec![area("A3:A4")]);
     }
 }

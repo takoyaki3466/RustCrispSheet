@@ -3,7 +3,9 @@
 mod dialogs;
 mod files;
 mod filter_find;
+mod functions;
 mod header;
+mod history;
 mod overlay;
 mod palette;
 mod panels;
@@ -161,6 +163,10 @@ pub struct Root {
     /// 控えを止めるためのもの。編集に譲らない控えも、終わるときには止める。
     pub(crate) backup_watch: std::sync::Arc<table_editor_io::Watch>,
     pub(crate) backup_failed: bool,
+    pub(crate) history: history::HistoryView,
+    /// 設定の「変更履歴に残す名前」と、版の名前の入力欄。
+    pub(crate) user_input: Entity<TextInput>,
+    pub(crate) version_input: Entity<TextInput>,
     /// 裏の処理のために読めず、数式バーを合わせられなかった。
     inputs_stale: bool,
     input_modes: InputModes,
@@ -194,6 +200,11 @@ impl Root {
 
         window.focus(&grid_focus, cx);
 
+        let user_input = cx.new(|cx| TextInput::new("Windows の利用者名", cx));
+        let version_input = cx.new(|cx| TextInput::new("版の名前", cx));
+        user_input.update(cx, |input, cx| input.set_text_silent(&settings.user, true, window, cx));
+        let sub_user = cx.subscribe_in(&user_input, window, Self::on_user_input_changed);
+
         let field_inputs = std::array::from_fn(|_| cx.new(|cx| TextInput::new("", cx)));
         let mut subscriptions = vec![
             sub_cell,
@@ -204,6 +215,7 @@ impl Root {
             sub_fsearch,
             sub_fv1,
             sub_fv2,
+            sub_user,
         ];
         for (index, input) in field_inputs.iter().enumerate() {
             subscriptions.push(cx.subscribe_in(
@@ -222,6 +234,14 @@ impl Root {
             crate::timing::input();
             let _ = weak.update(cx, |this, cx| this.on_keystroke(event, window, cx));
         }));
+        // 編集中のカーソル移動で引数の案内を更新する。
+        for input in [&cell_input, &formula_input] {
+            subscriptions.push(cx.observe(input, |this, _, cx| {
+                if this.workspace.is_editing() {
+                    cx.notify();
+                }
+            }));
+        }
 
         let folder = Settings::file_path().map(|path| path.with_file_name("backups"));
         let mut this = Self {
@@ -263,6 +283,9 @@ impl Root {
             backing_up: false,
             backup_watch: Default::default(),
             backup_failed: false,
+            history: Default::default(),
+            user_input,
+            version_input,
             inputs_stale: false,
             input_modes: InputModes::default(),
             _subscriptions: subscriptions,
@@ -480,6 +503,7 @@ impl Root {
         let plain = !m.control && !m.alt && !m.platform && !m.shift;
         if plain && self.workspace.suggest.is_some() {
             let list = !self.workspace.is_editing();
+            let picked = self.workspace.suggest.as_ref().is_some_and(|s| s.picked);
             let taken = match key {
                 "up" => self.workspace.move_suggest(-1),
                 "down" => self.workspace.move_suggest(1),
@@ -490,6 +514,17 @@ impl Root {
                 }
                 "enter" if list => {
                     self.accept_suggest(None, window, cx);
+                    true
+                }
+                "enter" if picked => {
+                    let commit = self.workspace.suggest.as_ref().is_some_and(|s| s.is_guess(None));
+                    self.accept_suggest(None, window, cx);
+                    if commit
+                        && self.workspace.handle_edit_key(EditKey::Enter { shift: false })
+                            == EditKeyOutcome::Committed
+                    {
+                        self.finish_edit_and_focus_grid(window, cx);
+                    }
                     true
                 }
                 _ => false,
@@ -503,6 +538,10 @@ impl Root {
         }
         if in_grid || !self.workspace.is_editing() {
             return;
+        }
+        if self.workspace.suggest.is_some() && matches!(key, "left" | "right" | "home" | "end") {
+            self.workspace.suggest = None;
+            cx.notify();
         }
         let dir = match key {
             "up" => MoveDir::Up,
@@ -602,6 +641,8 @@ impl Root {
             || self.filter_search_input.read(cx).is_composing()
             || self.filter_val1_input.read(cx).is_composing()
             || self.filter_val2_input.read(cx).is_composing()
+            || self.user_input.read(cx).is_composing()
+            || self.version_input.read(cx).is_composing()
             || self.field_inputs.iter().any(|input| input.read(cx).is_composing())
     }
 
@@ -623,6 +664,9 @@ impl Root {
                 }
                 _ => {}
             }
+            return;
+        }
+        if self.on_history_key(key, window, cx) {
             return;
         }
         if self.workspace.side_panel == Some(SidePanel::FindReplace)

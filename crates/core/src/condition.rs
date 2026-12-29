@@ -887,10 +887,21 @@ fn shift_rules(rules: &mut Vec<Rule>, axis: Axis, at: u32, count: u32, insert: b
     });
 }
 
-// ---- validation.rs とも共用する内部関数 ----
+// ---- validation.rs・suggest.rs とも共用する内部関数 ----
 
 /// ブックの中身や履歴を変えずに、指定したセルの位置で数式を1回だけ評価する。
 pub(crate) fn eval_formula(book: &Book, sheet: usize, formula: &str, at: Pos) -> Value {
+    if !at.is_valid() || book.sheets.get(sheet).is_none() {
+        return Value::Error(ErrorKind::Ref);
+    }
+    let Ok(tree) = formualizer::parse::parser::parse(formula) else {
+        return Value::Error(ErrorKind::Value);
+    };
+    eval_ast(book, sheet, &tree, at)
+}
+
+/// 構文木を、ブックの中身や履歴を変えずに1回だけ評価する。
+pub(crate) fn eval_ast(book: &Book, sheet: usize, tree: &formualizer::ASTNode, at: Pos) -> Value {
     if !at.is_valid() {
         return Value::Error(ErrorKind::Ref);
     }
@@ -901,15 +912,12 @@ pub(crate) fn eval_formula(book: &Book, sheet: usize, formula: &str, at: Pos) ->
     let Some(sheet_id) = engine.sheet_id(&data.name) else {
         return Value::Error(ErrorKind::Ref);
     };
-    let Ok(tree) = formualizer::parse::parser::parse(formula) else {
-        return Value::Error(ErrorKind::Value);
-    };
-    if book.check_references(&tree).is_err() {
+    if book.check_references(tree).is_err() {
         return Value::Error(ErrorKind::Ref);
     }
     let cell_ref = CellRef::new(sheet_id, Coord::from_excel(at.row, at.column, true, true));
     let interp = Interpreter::new_with_cell(engine, &data.name, cell_ref);
-    match interp.evaluate_ast(&tree) {
+    match interp.evaluate_ast(tree) {
         Ok(calc) => Value::from(calc.into_literal()),
         Err(error) => Value::Error(error.kind),
     }

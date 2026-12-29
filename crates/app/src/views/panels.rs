@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use gpui::{AnyElement, Context, Div, FontWeight, Role, Stateful, Toggled, div, prelude::*, px};
-use table_editor_core::ColumnKind;
 use table_editor_core::address::column_name;
 use table_editor_core::sort;
 use table_editor_core::style::{Border, BorderKind, Color, Horizontal, StylePatch, Vertical};
+use table_editor_core::{Area, ColumnKind};
 
 use crate::grid::style_ui::{
     COLOR_SWATCHES, FONT_PRESETS, FONT_SIZE_PRESETS, NUMBER_FORMAT_PRESETS,
@@ -479,8 +479,12 @@ impl Root {
         let area_text = state.area.to_string();
         let has_header = state.has_header;
         let case_sensitive = state.case_sensitive;
-        let has_merges = !state.blocking_merges.is_empty();
-        let merge_count = state.blocking_merges.len();
+        let broken = state.broken_merges();
+        let mut places = broken.iter().take(5).map(Area::to_string).collect::<Vec<_>>().join("、");
+        if broken.len() > 5 {
+            places.push_str(" など");
+        }
+        let broken_text = format!("{} か所の結合が分かれます。{places}", broken.len());
         let key_count = state.keys.len();
 
         let key_rows: Vec<_> = state
@@ -553,9 +557,13 @@ impl Root {
             .collect();
 
         let panel = stack("sort-panel")
-            .child(div().text_size(px(12.)).text_color(theme.sub).child(format!("対象範囲  {area_text}")))
-            // P8：結合セルがあるときの事前通知と解除提案
-            .when(has_merges, |d| {
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.sub)
+                    .child(format!("対象範囲  {area_text}")),
+            )
+            .when(!broken.is_empty(), |d| {
                 d.child(
                     div()
                         .p(px(10.))
@@ -564,24 +572,16 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
+                        .child(div().text_size(px(12.5)).text_color(theme.text).child(broken_text))
                         .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(theme.text)
-                                .child(format!(
-                                    "範囲に結合セルが {merge_count} 件含まれているため、このままでは並べ替えできません。"
-                                )),
-                        )
-                        .child(
-                            button("sort-unmerge-run", "結合を解除して並べ替える", false, &theme)
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    if let Err(err) = this.workspace.unmerge_and_execute_sort() {
-                                        this.workspace.set_error(err.to_string());
-                                    } else {
+                            button("sort-anyway", "このまま並べ替える", false, &theme).on_click(
+                                cx.listener(|this, _, w, cx| {
+                                    if this.workspace.execute_sort_anyway().is_ok() {
                                         this.sync_inputs(w, cx);
                                     }
                                     cx.notify();
-                                })),
+                                }),
+                            ),
                         ),
                 )
             })
@@ -591,13 +591,15 @@ impl Root {
                     .items_center()
                     .justify_between()
                     .child(div().text_size(px(13.)).child("先頭行を見出しとして扱う"))
-                    .child(switch("sort-header", "先頭行を見出しとして扱う", has_header, &theme)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(p) = &mut this.workspace.sort_panel {
-                                p.has_header = !p.has_header;
-                            }
-                            cx.notify();
-                        }))),
+                    .child(
+                        switch("sort-header", "先頭行を見出しとして扱う", has_header, &theme)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &mut this.workspace.sort_panel {
+                                    p.has_header = !p.has_header;
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -625,20 +627,18 @@ impl Root {
                     cx.notify();
                 }),
             ))
-            .child(
-                div().flex().justify_end().gap(px(8.)).child(
-                    button("sort-run", "並べ替える", false, &theme)
-                        .when(has_merges, |d| d.opacity(0.4))
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            if let Err(err) = this.workspace.execute_sort() {
-                                this.workspace.set_error(err.to_string());
-                            } else {
-                                this.sync_inputs(w, cx);
-                            }
-                            cx.notify();
-                        })),
-                ),
-            );
+            .child(div().flex().justify_end().gap(px(8.)).child(
+                button("sort-run", "並べ替える", false, &theme).on_click(cx.listener(
+                    |this, _, w, cx| {
+                        if let Err(err) = this.workspace.execute_sort() {
+                            this.workspace.set_error(err.to_string());
+                        } else {
+                            this.sync_inputs(w, cx);
+                        }
+                        cx.notify();
+                    },
+                )),
+            ));
 
         panel.into_any_element()
     }

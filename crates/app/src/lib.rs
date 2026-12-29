@@ -6,6 +6,7 @@ pub mod editor;
 pub mod files;
 pub mod glass;
 pub mod grid;
+pub mod history;
 pub mod input;
 pub mod log;
 pub mod settings;

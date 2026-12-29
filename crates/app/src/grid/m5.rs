@@ -4,7 +4,9 @@ use table_editor_core::condition::{
     Average, Color, ColorScale, ColorStop, Compare, Condition, DataBar, Format, Rank, Rule,
     RuleKind, TextMatch, Threshold,
 };
+use table_editor_core::help;
 use table_editor_core::input::{Input, interpret};
+use table_editor_core::suggest::{self, Guess};
 use table_editor_core::validation::{
     self, BookSource, Kind, ListSource, Message, Outcome, Severity, Source as _,
 };
@@ -724,7 +726,20 @@ pub fn enter_text(
 pub struct Suggest {
     pub kind: SuggestKind,
     pub items: Vec<String>,
+    /// 各行の右側に薄く出す説明（関数なら1行の説明、推測なら計算結果）。一覧では空。
+    pub notes: Vec<String>,
+    /// 先頭からいくつが推測した完成済みの数式か。
+    pub guesses: usize,
     pub selected: usize,
+    /// 上下の矢印で候補を選んだか。文字を打ち直すと偽に戻る。
+    pub picked: bool,
+}
+
+impl Suggest {
+    /// `index` 番目（省くと選択中）が、推測した完成済みの数式か。
+    pub fn is_guess(&self, index: Option<usize>) -> bool {
+        index.unwrap_or(self.selected) < self.guesses
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -735,19 +750,242 @@ pub enum SuggestKind {
     Function { start: usize, end: usize },
 }
 
-/// 数式の中で、カーソルの直前にある打ちかけの関数名。
-fn function_word(text: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
-    let before = text.get(..cursor)?;
-    if !text.starts_with('=') || before.matches('"').count() % 2 == 1 {
+/// 推測した数式と、列や見出しに合わせて整えた結果の表示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedGuess {
+    pub formula: String,
+    pub display: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuessKey {
+    doc_id: u64,
+    sheet: usize,
+    cell: Pos,
+    revision: u64,
+}
+
+/// 推測した数式の控え。セルと Book の版が同じ間は再計算しない。
+#[derive(Clone, Debug, Default)]
+pub struct GuessCache {
+    key: Option<GuessKey>,
+    items: Vec<CachedGuess>,
+}
+
+/// カーソルが入っている関数呼び出しと、いま打っている引数の番号（0 から）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveCall {
+    pub name: String,
+    pub argument: usize,
+}
+
+/// 文字列（`"..."`）やシート名（`'...'`）の途中で終わっているか。
+fn inside_quotes(before: &str) -> bool {
+    let mut in_string = false;
+    let mut in_sheet = false;
+    let mut chars = before.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    in_string = false;
+                }
+            }
+        } else if in_sheet {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    in_sheet = false;
+                }
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == '\'' {
+            in_sheet = true;
+        }
+    }
+    in_string || in_sheet
+}
+
+fn preceding_function_name(before_paren: &str) -> Option<&str> {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_';
+    let start = before_paren
+        .rfind(|c| !is_part(c))
+        .map_or(0, |at| at + before_paren[at..].chars().next().map_or(1, char::len_utf8));
+    let name = &before_paren[start..];
+    let first = name.chars().next()?;
+    if !first.is_ascii_alphabetic() && first != '_' {
         return None;
     }
-    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_';
+    if let Some(prev) = before_paren[..start].chars().next_back()
+        && matches!(prev, '!' | '$' | '\'')
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// 数式の中で、`cursor`（バイト位置）が入っている一番内側の関数呼び出しと引数番号を調べる。
+/// 文字列の中の `,`・`(`、シート名の `'`、`{}` の中の `,` は数えない。
+pub fn active_call(text: &str, cursor: usize) -> Option<ActiveCall> {
+    let before = text.get(..cursor)?;
+    if !before.starts_with('=') {
+        return None;
+    }
+    enum Frame {
+        Call { name: String, arg: usize },
+        Group,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut in_string = false;
+    let mut in_sheet = false;
+    let mut brace_depth = 0usize;
+    let mut chars = before.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        if in_string {
+            if c == '"' {
+                if chars.peek().is_some_and(|&(_, next)| next == '"') {
+                    chars.next();
+                } else {
+                    in_string = false;
+                }
+            }
+            continue;
+        }
+        if in_sheet {
+            if c == '\'' {
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    chars.next();
+                } else {
+                    in_sheet = false;
+                }
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '\'' => in_sheet = true,
+            '{' => brace_depth = brace_depth.saturating_add(1),
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '(' if brace_depth == 0 => {
+                if let Some(name) = preceding_function_name(&before[..index]) {
+                    stack.push(Frame::Call { name: name.to_owned(), arg: 0 });
+                } else {
+                    stack.push(Frame::Group);
+                }
+            }
+            ')' if brace_depth == 0 => {
+                stack.pop();
+            }
+            ',' if brace_depth == 0 => {
+                if let Some(Frame::Call { arg, .. }) = stack.last_mut() {
+                    *arg = arg.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    stack.into_iter().rev().find_map(|frame| match frame {
+        Frame::Call { name, arg } => Some(ActiveCall { name, argument: arg }),
+        Frame::Group => None,
+    })
+}
+
+fn non_general_format(book: &Book, sheet: usize, at: Pos) -> Option<String> {
+    book.cell(sheet, at).format.as_deref().filter(|fmt| !format::is_general(fmt)).map(str::to_owned)
+}
+
+fn is_percent_heading(text: &str) -> bool {
+    const WORDS: [&str; 9] =
+        ["割合", "構成比", "前年比", "増減率", "達成率", "比率", "率", "%", "％"];
+    WORDS.iter().any(|word| text.contains(word))
+}
+
+fn heading_texts(book: &Book, sheet: usize, at: Pos) -> Vec<String> {
+    let mut found = Vec::new();
+    if at.column > 1 {
+        for col in (at.column.saturating_sub(20).max(1)..at.column).rev() {
+            if let Value::Text(text) = book.value(sheet, Pos::new(at.row, col))
+                && !text.trim().is_empty()
+            {
+                found.push(text);
+                break;
+            }
+        }
+    }
+    if at.row > 1 {
+        for row in (at.row.saturating_sub(200).max(1)..at.row).rev() {
+            if let Value::Text(text) = book.value(sheet, Pos::new(row, at.column))
+                && !text.trim().is_empty()
+            {
+                found.push(text);
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn guess_display_format(book: &Book, sheet: usize, at: Pos, formula: &str) -> Option<String> {
+    if let Some(fmt) = non_general_format(book, sheet, at) {
+        return Some(fmt);
+    }
+    let upper = formula.trim_start_matches('=').trim_start().to_ascii_uppercase();
+    if upper.starts_with("COUNT") {
+        return None;
+    }
+    if at.row > 1 {
+        for row in (at.row.saturating_sub(20).max(1)..at.row).rev() {
+            let pos = Pos::new(row, at.column);
+            if let Some(fmt) = non_general_format(book, sheet, pos) {
+                return Some(fmt);
+            }
+            if matches!(book.value(sheet, pos), Value::Text(_)) {
+                break;
+            }
+        }
+    }
+    if heading_texts(book, sheet, at).iter().any(|text| is_percent_heading(text)) {
+        return Some("0.0%".to_owned());
+    }
+    if at.column > 1 {
+        for col in (at.column.saturating_sub(20).max(1)..at.column).rev() {
+            let pos = Pos::new(at.row, col);
+            if let Some(fmt) = non_general_format(book, sheet, pos) {
+                return Some(fmt);
+            }
+            if matches!(book.value(sheet, pos), Value::Text(_)) {
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// 推測した数式の結果を、セル・列・見出しに合う表示形式で文字にする。
+pub fn format_guess_value(book: &Book, sheet: usize, at: Pos, guess: &Guess) -> String {
+    let fmt = guess_display_format(book, sheet, at, &guess.formula);
+    format::display(&guess.value, fmt.as_deref())
+}
+
+/// 数式の中で、カーソルの直前にある打ちかけの関数名（日本語の検索語も含む）。
+fn function_word(text: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
+    let before = text.get(..cursor)?;
+    if !text.starts_with('=') || inside_quotes(before) {
+        return None;
+    }
+    let is_part = |c: char| {
+        c.is_ascii_alphanumeric() || c == '.' || c == '_' || (!c.is_ascii() && c.is_alphabetic())
+    };
     let start = before
         .rfind(|c| !is_part(c))
         .map_or(0, |at| at + before[at..].chars().next().map_or(1, char::len_utf8));
     let previous = before[..start].chars().next_back()?;
     let inside = text[cursor..].chars().next().is_some_and(|c| is_part(c) || c == '(');
-    let starts = before[start..].starts_with(|c: char| c.is_ascii_alphabetic());
+    let starts = before[start..].starts_with(char::is_alphabetic);
     (starts && !inside && !matches!(previous, '!' | '$' | '\'') && previous.is_ascii())
         .then_some(start..cursor)
 }
@@ -969,21 +1207,98 @@ impl WorkspaceState {
         };
         let now = format::display(&now, None);
         let selected = items.iter().position(|item| *item == now).unwrap_or(0);
-        self.suggest = Some(Suggest { kind: SuggestKind::List(at), items, selected });
+        self.suggest = Some(Suggest {
+            kind: SuggestKind::List(at),
+            items,
+            notes: Vec::new(),
+            guesses: 0,
+            selected,
+            picked: false,
+        });
         true
     }
 
-    /// 数式の打ちかけの関数名に合う候補を出す。
+    /// セル `cell` に対する推測した数式。セルと Book の版が変わったときだけ計算し直す。
+    pub fn guesses_for(&self, cell: Pos) -> Vec<CachedGuess> {
+        let doc = self.doc();
+        let key = GuessKey {
+            doc_id: doc.id,
+            sheet: doc.active_sheet,
+            cell,
+            revision: doc.current_revision(),
+        };
+        let mut cache = self.guess_cache.borrow_mut();
+        if cache.key == Some(key) {
+            return cache.items.clone();
+        }
+        let Some(items) = doc.read_book(|book| {
+            suggest::guess(book, key.sheet, cell)
+                .into_iter()
+                .map(|guess| {
+                    let display = format_guess_value(book, key.sheet, cell, &guess);
+                    CachedGuess { formula: guess.formula, display }
+                })
+                .collect::<Vec<_>>()
+        }) else {
+            return Vec::new();
+        };
+        cache.key = Some(key);
+        cache.items = items.clone();
+        items
+    }
+
+    /// 推測した数式と、打ちかけの関数名に合う候補を出す。
     pub fn update_functions(&mut self, text: &str, cursor: usize) {
-        self.suggest = function_word(text, cursor).and_then(|word| {
+        if !text.starts_with('=') || text.get(..cursor).is_none() {
+            self.suggest = None;
+            return;
+        }
+        let cell = self.editing.as_ref().map_or_else(|| self.active_cell(), |e| e.cell);
+        let sheet = self.doc().active_sheet;
+        let mut items = Vec::new();
+        let mut notes = Vec::new();
+
+        if cursor == text.len() && !text.contains('(') {
+            for guess in self.guesses_for(cell) {
+                if guess.formula.len() > text.len()
+                    && guess.formula.is_char_boundary(text.len())
+                    && guess.formula[..text.len()].eq_ignore_ascii_case(text)
+                {
+                    items.push(guess.formula);
+                    notes.push(guess.display);
+                }
+            }
+        }
+        let guesses = items.len();
+
+        let word = function_word(text, cursor);
+        if let Some(word) = &word {
             let typed = &text[word.clone()];
-            let items = functions::starting_with(typed, FUNCTION_LIMIT);
-            let only = items.len() == 1 && items[0].eq_ignore_ascii_case(typed);
-            (!items.is_empty() && !only).then(|| Suggest {
-                kind: SuggestKind::Function { start: word.start, end: word.end },
-                items: items.into_iter().map(str::to_owned).collect(),
-                selected: 0,
-            })
+            let found = self
+                .doc()
+                .read_book(|b| suggest::functions(b, sheet, cell, typed, FUNCTION_LIMIT))
+                .unwrap_or_else(|| functions::starting_with(typed, FUNCTION_LIMIT));
+            let only = guesses == 0 && found.len() == 1 && found[0].eq_ignore_ascii_case(typed);
+            if !only {
+                for name in found {
+                    items.push(name.to_owned());
+                    notes.push(help::find(name).map_or("", |h| h.summary).to_owned());
+                }
+            }
+        }
+
+        if items.is_empty() {
+            self.suggest = None;
+            return;
+        }
+        let (start, end) = word.map_or((cursor, cursor), |range| (range.start, range.end));
+        self.suggest = Some(Suggest {
+            kind: SuggestKind::Function { start, end },
+            items,
+            notes,
+            guesses,
+            selected: 0,
+            picked: false,
         });
     }
 
@@ -992,12 +1307,14 @@ impl WorkspaceState {
         let Some(suggest) = &mut self.suggest else { return false };
         let last = suggest.items.len().saturating_sub(1);
         suggest.selected = suggest.selected.saturating_add_signed(delta).min(last);
+        suggest.picked = true;
         true
     }
 
     /// 候補の一覧で選んだものをセルに入れる。出していなければ `false`。
     pub fn accept_list(&mut self, index: Option<usize>) -> bool {
-        let Some(Suggest { kind: SuggestKind::List(at), items, selected }) = self.suggest.clone()
+        let Some(Suggest { kind: SuggestKind::List(at), items, selected, .. }) =
+            self.suggest.clone()
         else {
             return false;
         };
@@ -1012,20 +1329,29 @@ impl WorkspaceState {
         true
     }
 
-    /// 選んだ関数名を入れた後の、数式全体とカーソルの場所。
+    /// 選んだ関数名（または推測した数式）を入れた後の、数式全体とカーソルの場所。
     pub fn complete_function(&mut self, index: Option<usize>) -> Option<(String, usize)> {
-        let Some(Suggest { kind: SuggestKind::Function { start, end }, items, selected }) =
-            self.suggest.clone()
+        let Some(Suggest {
+            kind: SuggestKind::Function { start, end },
+            items,
+            guesses,
+            selected,
+            ..
+        }) = self.suggest.clone()
         else {
             return None;
         };
         self.suggest = None;
         let edit = self.editing.as_ref()?;
-        let name = items.get(index.unwrap_or(selected))?;
+        let chosen = index.unwrap_or(selected);
+        let item = items.get(chosen)?;
+        if chosen < guesses {
+            return Some((item.clone(), item.len()));
+        }
         let mut text = edit.text.clone();
         text.get(start..end)?;
-        text.replace_range(start..end, &format!("{name}("));
-        Some((text, start + name.len() + 1))
+        text.replace_range(start..end, &format!("{item}("));
+        Some((text, start + item.len() + 1))
     }
 }
 
@@ -1202,6 +1528,129 @@ mod tests {
         let sum = names.iter().position(|name| name == "SUM").unwrap();
         assert_eq!(ws.complete_function(Some(sum)), Some(("=1+SUM(".to_owned(), 7)));
         assert_eq!(ws.suggest, None);
+    }
+
+    #[test]
+    fn active_call_tracks_nesting_quotes_sheets_and_arrays() {
+        let call = |text: &str| active_call(text, text.len());
+        assert_eq!(call("SUM(A1"), None);
+        assert_eq!(call("=SUM(A1:A3)"), None);
+        assert_eq!(call("=SUMIF("), Some(ActiveCall { name: "SUMIF".to_owned(), argument: 0 }));
+        assert_eq!(
+            call("=SUMIF(A1:A5, \">10\""),
+            Some(ActiveCall { name: "SUMIF".to_owned(), argument: 1 })
+        );
+        // 文字列の中の「,」「(」と、エスケープした「""」は数えない。
+        assert_eq!(
+            call("=SUMIF(A1:A5, \"a, (b) \"\"c,d\"\"\", B1:B5"),
+            Some(ActiveCall { name: "SUMIF".to_owned(), argument: 2 })
+        );
+        assert_eq!(
+            call("=SUMIF(A1:A5, \"未閉じ, (x"),
+            Some(ActiveCall { name: "SUMIF".to_owned(), argument: 1 })
+        );
+        // シート名の中の「,」「(」「''」は数えない。
+        assert_eq!(
+            call("=SUM('売上, (2026)''s'!A1:A5, B1"),
+            Some(ActiveCall { name: "SUM".to_owned(), argument: 1 })
+        );
+        assert_eq!(
+            call("=SUM('売上, (2026"),
+            Some(ActiveCall { name: "SUM".to_owned(), argument: 0 })
+        );
+        // 配列定数 `{}` の中の「,」は数えない。
+        assert_eq!(
+            call("=INDEX({1,2;3,4}, 2, 1"),
+            Some(ActiveCall { name: "INDEX".to_owned(), argument: 2 })
+        );
+        assert_eq!(call("=INDEX({1,2"), Some(ActiveCall { name: "INDEX".to_owned(), argument: 0 }));
+        // 入れ子なら一番内側を返す。括弧だけのグループは無視する。
+        assert_eq!(
+            call("=IF(SUM(A1:A3, B1"),
+            Some(ActiveCall { name: "SUM".to_owned(), argument: 1 })
+        );
+        assert_eq!(
+            call("=IF(SUM(A1:A3)>10, (A1+B1), \"低\""),
+            Some(ActiveCall { name: "IF".to_owned(), argument: 2 })
+        );
+        assert_eq!(call("=SUM((A1,B1)"), Some(ActiveCall { name: "SUM".to_owned(), argument: 0 }));
+        assert_eq!(call("=SUM((A1+B1"), Some(ActiveCall { name: "SUM".to_owned(), argument: 0 }));
+        // カーソルが途中にあっても正しく指す。不正なバイト位置でも落ちない。
+        let formula = "=SUMIF(A1:A5, \"りんご\", B1:B5)";
+        let first_comma = formula.find(',').unwrap();
+        assert_eq!(
+            active_call(formula, first_comma),
+            Some(ActiveCall { name: "SUMIF".to_owned(), argument: 0 })
+        );
+        assert_eq!(
+            active_call(formula, first_comma + 1),
+            Some(ActiveCall { name: "SUMIF".to_owned(), argument: 1 })
+        );
+        let ja_pos = formula.find("りんご").unwrap();
+        assert_eq!(active_call(formula, ja_pos + 1), None);
+        assert_eq!(active_call(formula, formula.len() + 10), None);
+    }
+
+    #[test]
+    fn japanese_word_and_picked_flag_and_guess_completion() {
+        let word = |text: &str| function_word(text, text.len()).map(|r| text[r].to_owned());
+        assert_eq!(word("=合計").as_deref(), Some("合計"));
+        assert_eq!(word("=1+条件").as_deref(), Some("条件"));
+        assert_eq!(word("='売上 合計"), None);
+
+        let mut ws = WorkspaceState::new();
+        ws.on_input_changed("=su".to_owned(), false, false);
+        ws.update_functions("=su", 3);
+        assert!(!ws.suggest.as_ref().unwrap().picked);
+        ws.move_suggest(1);
+        assert!(ws.suggest.as_ref().unwrap().picked);
+        // 文字を打ち直すと picked が消える。
+        ws.update_functions("=sum", 4);
+        assert!(!ws.suggest.as_ref().unwrap().picked);
+
+        // 推測の数式は、数式全体に置き換わる。
+        ws.on_input_changed("=".to_owned(), false, false);
+        ws.suggest = Some(Suggest {
+            kind: SuggestKind::Function { start: 1, end: 1 },
+            items: vec!["=SUM(B1:B3)".to_owned(), "SUM".to_owned()],
+            notes: vec!["60".to_owned(), "合計".to_owned()],
+            guesses: 1,
+            selected: 0,
+            picked: true,
+        });
+        assert!(ws.suggest.as_ref().unwrap().is_guess(None));
+        assert!(!ws.suggest.as_ref().unwrap().is_guess(Some(1)));
+        assert_eq!(ws.complete_function(None), Some(("=SUM(B1:B3)".to_owned(), 11)));
+    }
+
+    #[test]
+    fn guess_value_uses_column_and_heading_format() {
+        let mut book = Book::new();
+        let mut c1 = book.read_input(0, Pos::new(2, 2), "1000");
+        c1.format = Some("¥#,##0".into());
+        let mut c2 = book.read_input(0, Pos::new(3, 2), "2000");
+        c2.format = Some("¥#,##0".into());
+        book.set_cells(
+            0,
+            "入力",
+            vec![
+                (Pos::new(1, 2), book.read_input(0, Pos::new(1, 2), "金額")),
+                (Pos::new(1, 3), book.read_input(0, Pos::new(1, 3), "構成比")),
+                (Pos::new(2, 2), c1),
+                (Pos::new(3, 2), c2),
+                (Pos::new(4, 1), book.read_input(0, Pos::new(4, 1), "合計")),
+            ],
+        )
+        .unwrap();
+
+        let sum = Guess { formula: "=SUM(B2:B3)".to_owned(), value: Value::Number(3000.) };
+        assert_eq!(format_guess_value(&book, 0, Pos::new(4, 2), &sum), "¥3,000");
+
+        let count = Guess { formula: "=COUNT(B2:B3)".to_owned(), value: Value::Number(2.) };
+        assert_eq!(format_guess_value(&book, 0, Pos::new(4, 2), &count), "2");
+
+        let ratio = Guess { formula: "=B2/$B$4".to_owned(), value: Value::Number(0.25) };
+        assert_eq!(format_guess_value(&book, 0, Pos::new(2, 3), &ratio), "25.0%");
     }
 
     #[test]
