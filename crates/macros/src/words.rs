@@ -2,10 +2,15 @@
 
 use std::collections::HashSet;
 
-use crate::source::{date_end, is_word, keyword, keywords, split_at_word, string_end};
+use crate::source::{
+    date_end, is_word, keyword, keywords, outside_strings, split_at_word, string_end,
+};
 
 /// 式の入れ子の上限。壊れたコードで、スタックを使い切らないため。
 const MAX_DEPTH: usize = 40;
+/// 1つの文の長さ（VBA では 1,023 字が 25 行まで）と、続けてつなげる部品の数の上限。
+const MAX_TEXT: usize = 80_000;
+const MAX_LINKS: usize = 200;
 
 /// 説明に使う、周りの情報。
 pub struct Context<'a> {
@@ -129,6 +134,7 @@ struct Reader<'a> {
     all: Vec<Lexeme<'a>>,
     at: usize,
     depth: usize,
+    links: usize,
 }
 
 /// 二項の演算子と、結び付きの強さ。
@@ -155,7 +161,16 @@ const OPERATORS: [(&str, u8); 18] = [
 
 impl<'a> Reader<'a> {
     fn new(source: &'a str) -> Option<Self> {
-        Some(Self { source, all: lex(source)?, at: 0, depth: 0 })
+        if source.len() > MAX_TEXT {
+            return None;
+        }
+        Some(Self { source, all: lex(source)?, at: 0, depth: 0, links: 0 })
+    }
+
+    /// 部品を1つつなげる。1つごとに元のコードを写すので、数を限る。
+    fn link(&mut self) -> Option<()> {
+        self.links += 1;
+        (self.links <= MAX_LINKS).then_some(())
     }
 
     fn peek(&self) -> Option<Lexeme<'a>> {
@@ -194,6 +209,7 @@ impl<'a> Reader<'a> {
             let known = OPERATORS.iter().find(|(name, _)| name.eq_ignore_ascii_case(next.text));
             let Some(&(name, power)) = known.filter(|(_, power)| *power >= least) else { break };
             self.at += 1;
+            self.link()?;
             let right = self.expr(power + 1)?;
             let node = Node::Two(name, Box::new(left), Box::new(right));
             left = Expr { node, text: self.text(from) };
@@ -265,6 +281,7 @@ impl<'a> Reader<'a> {
             } else {
                 return Some(made);
             };
+            self.link()?;
             made = Expr { node, text: self.text(from) };
         }
     }
@@ -685,10 +702,25 @@ impl Context<'_> {
         let calls = self.call(text);
         let said = self.declared(text).or_else(|| self.special(text));
         if let Some(name) = calls {
-            let put = self.assigned(text).map(|(to, _)| to);
+            let put = self.assigned(text);
+            // 値が呼び出しだけか、計算の一部として使っているか。
+            let only = |value: &Expr| match &value.node {
+                Node::Word => true,
+                Node::Call(of, _) => {
+                    !matches!(of.node, Node::Call(..))
+                        && of.text.to_lowercase().ends_with(&name.to_lowercase())
+                }
+                Node::Member(..) => value.text.to_lowercase().ends_with(&name.to_lowercase()),
+                _ => false,
+            };
             let text = match (said, put) {
                 (Some(said), _) => said,
-                (None, Some(to)) => format!("手続き「{name}」を呼び出し、結果を {to} に入れる"),
+                (None, Some((to, value))) if !only(&value) => {
+                    format!("手続き「{name}」を使って計算し、結果を {to} に入れる")
+                }
+                (None, Some((to, _))) => {
+                    format!("手続き「{name}」を呼び出し、結果を {to} に入れる")
+                }
                 (None, None) => format!("手続き「{name}」を呼び出す"),
             };
             return Said { text: Some(text), calls: Some(name) };
@@ -952,22 +984,26 @@ impl Context<'_> {
 
 /// 宣言の中の名前。型や初めの値は省く。
 fn names(text: &str) -> Option<Vec<String>> {
-    let mut depth = 0;
-    let parts = text.split(|c| {
+    let (mut depth, mut from, mut parts) = (0, 0, Vec::new());
+    for (at, c) in outside_strings(text) {
         match c {
             '(' => depth += 1,
             ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&text[from..at]);
+                from = at + 1;
+            }
             _ => {}
         }
-        c == ',' && depth == 0
-    });
+    }
+    parts.push(&text[from..]);
     let first = |part: &str| {
         let part = part.trim();
         let part = keyword(part, "WithEvents").unwrap_or(part).trim_start();
         let end = part.find(|c| !is_word(c)).unwrap_or(part.len());
         (end > 0).then(|| part[..end].to_owned())
     };
-    parts.map(first).collect()
+    parts.into_iter().map(first).collect()
 }
 
 fn listed(parts: &[String]) -> String {

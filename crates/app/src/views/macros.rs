@@ -58,6 +58,23 @@ struct Page {
     code: UniformListScrollHandle,
 }
 
+impl Page {
+    fn new(at: (usize, usize), procedure: &Procedure, tab: Tab) -> Self {
+        let chart = procedure.chart().map(Arc::new);
+        let code = UniformListScrollHandle::new();
+        code.scroll_to_item(*procedure.lines.start(), ScrollStrategy::Top);
+        Self {
+            at,
+            tab: if chart.is_some() { tab } else { Tab::Code },
+            chart,
+            picked: None,
+            flow: ScrollHandle::new(),
+            story: ListState::new(procedure.story.len(), ListAlignment::Top, px(400.)),
+            code,
+        }
+    }
+}
+
 type Found = Result<Option<Arc<Project>>, String>;
 
 #[derive(Default)]
@@ -133,12 +150,13 @@ impl Root {
                     return;
                 }
                 (view.loading, view.key) = (None, Some(id));
-                // 読み直しても同じ手続きがなければ、画面を閉じる。
-                let at = view.page.as_ref().map(|page| page.at);
-                if at.is_some_and(|at| find(found.as_ref().ok(), at).is_none()) {
-                    view.page = None;
+                // 中身が変わっていたら、同じ名前の手続きを開き直す。なければ画面を閉じる。
+                let before = view.found.replace(found);
+                if let Some(page) = view.page.take() {
+                    let now = view.found.as_ref().and_then(|found| found.as_ref().ok()?.as_ref());
+                    let old = before.as_ref().and_then(|found| found.as_ref().ok()?.as_ref());
+                    view.page = old.zip(now).and_then(|(old, now)| follow(page, old, now));
                 }
-                view.found = Some(found);
                 cx.notify();
             });
         })
@@ -173,18 +191,8 @@ impl Root {
         let Some((_, procedure)) = self.project().and_then(|project| pair(project, at)) else {
             return;
         };
-        let story = ListState::new(procedure.story.len(), ListAlignment::Top, px(400.));
-        let chart = procedure.chart().map(Arc::new);
-        let first = *procedure.lines.start();
-        let tab = match (&self.macros.page, &chart) {
-            (_, None) => Tab::Code,
-            (Some(page), _) => page.tab,
-            _ => Tab::Flow,
-        };
-        let code = UniformListScrollHandle::new();
-        code.scroll_to_item(first, ScrollStrategy::Top);
-        let flow = ScrollHandle::new();
-        self.macros.page = Some(Page { at, chart, picked: None, tab, flow, story, code });
+        let tab = self.macros.page.as_ref().map(|page| page.tab).unwrap_or_default();
+        self.macros.page = Some(Page::new(at, procedure, tab));
         cx.notify();
     }
 
@@ -678,8 +686,16 @@ fn pair(project: &Project, (module, procedure): (usize, usize)) -> Option<(&Modu
     Some((module, module.procedures.get(procedure)?))
 }
 
-fn find(found: Option<&Option<Arc<Project>>>, at: (usize, usize)) -> Option<()> {
-    pair(found?.as_ref()?, at).map(drop)
+/// 読み直した後の画面。中身が同じなら、選んだ所と見ている所を保つ。
+fn follow(page: Page, old: &Project, now: &Project) -> Option<Page> {
+    let (module, procedure) = pair(old, page.at)?;
+    if pair(now, page.at).is_some_and(|(m, _)| m.name == module.name && m.lines == module.lines) {
+        return Some(page);
+    }
+    let m = now.modules.iter().position(|m| m.name == module.name)?;
+    let same = |p: &Procedure| p.name == procedure.name && p.kind == procedure.kind;
+    let p = now.modules[m].procedures.iter().position(same)?;
+    Some(Page::new((m, p), &now.modules[m].procedures[p], page.tab))
 }
 
 fn kind_name(kind: ModuleKind) -> &'static str {
@@ -784,4 +800,28 @@ fn rounded(node: &Node) -> Vec<(f32, f32)> {
     let half = std::f32::consts::FRAC_PI_2;
     let right = node.x + node.width - radius;
     arc(right, -half).chain(arc(node.x + radius, half)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reread_page_shows_the_new_code() {
+        let project = |code: &str| Project::from_code("m", code);
+        let old = project("Sub a()\nx = 1\nEnd Sub\nSub b()\nEnd Sub\n");
+        let page = || {
+            let mut page = Page::new((0, 0), pair(&old, (0, 0)).unwrap().1, Tab::Story);
+            page.picked = Some(Picked { ids: 1..=1, lines: 1..=1, node: None });
+            page
+        };
+        assert!(follow(page(), &old, &old.clone()).unwrap().picked.is_some());
+        // 前に別の手続きが入り、中身も増えた。
+        let now = project("Sub b()\nEnd Sub\nSub a()\nx = 1\ny = 2\nEnd Sub\n");
+        let found = follow(page(), &old, &now).unwrap();
+        assert_eq!((found.at, found.tab), ((0, 1), Tab::Story));
+        assert!(found.picked.is_none());
+        assert_eq!(found.story.item_count(), 2);
+        assert!(follow(page(), &old, &project("Sub b()\nEnd Sub\n")).is_none());
+    }
 }

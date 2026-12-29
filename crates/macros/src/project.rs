@@ -8,7 +8,7 @@ use encoding_rs::Encoding;
 use crate::steps::{self, Procedure};
 
 /// 取り出すコード全体の大きさの上限。圧縮されたまま膨らむファイルで、メモリを使い切らないため。
-const MAX_BYTES: usize = 64 << 20;
+const MAX_BYTES: usize = 16 << 20;
 /// 入れ物の中の、1つの部品の大きさの上限。
 const MAX_STREAM: u64 = 64 << 20;
 const MAX_MODULES: usize = 10_000;

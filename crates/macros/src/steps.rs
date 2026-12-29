@@ -10,6 +10,11 @@ use crate::words::{Context, Said, tidy};
 
 /// 入れ子の深さの上限。流れ図にしても読めない深さで、壊れたファイルにも備える。
 const MAX_DEPTH: usize = 40;
+/// 1つの文の説明の長さの上限。超えたら、元のコードを見せる。
+const MAX_SAID: usize = 2_000;
+/// 手続きの説明の長さの合計の上限は、`ROOM + 文の数 × ROOM_EACH`。壊れたファイルで、メモリを使い切らないため。
+const ROOM: usize = 100_000;
+const ROOM_EACH: usize = 200;
 
 /// 説明を付ける、1つの文。
 #[derive(Clone, Debug)]
@@ -134,6 +139,7 @@ fn procedure(
         frames: vec![Frame::new(Block::Top)],
         withs: Vec::new(),
         next: 0,
+        room: ROOM + all.len() * ROOM_EACH,
     };
     let mut trouble = None;
     for statement in all {
@@ -157,7 +163,7 @@ fn procedure(
 }
 
 const UNPAIRED: &str = "始まりと終わりの対応が取れないため、流れ図にできません";
-const TOO_DEEP: &str = "入れ子が深すぎるため、流れ図にできません";
+const TOO_DEEP: &str = "入れ子が深すぎるか、式が長すぎるため、流れ図にできません";
 
 fn labels(all: &[Statement]) -> HashSet<String> {
     let name = |s: &Statement| match &s.token {
@@ -223,6 +229,8 @@ struct Reader<'a> {
     frames: Vec<Frame>,
     withs: Vec<Option<String>>,
     next: usize,
+    /// 説明に使える、残りの長さ。
+    room: usize,
 }
 
 type Read = std::result::Result<(), &'static str>;
@@ -234,10 +242,13 @@ impl Reader<'_> {
 
     fn line(&mut self, from: &Statement, said: Option<String>, code: &str) -> Line {
         self.next += 1;
+        let said = said.filter(|said| said.len() <= MAX_SAID.min(self.room));
         let known = said.is_some();
-        let said = said
-            .map(|said| tidy(&said))
-            .unwrap_or_else(|| code.split_whitespace().collect::<Vec<_>>().join(" "));
+        let said = said.map(|said| tidy(&said)).unwrap_or_else(|| {
+            let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
+            if code.len() <= self.room { code } else { code.chars().take(40).collect() }
+        });
+        self.room = self.room.saturating_sub(said.len());
         Line { id: self.next, lines: from.lines.clone(), said, known, calls: None }
     }
 
@@ -268,6 +279,7 @@ impl Reader<'_> {
                 self.next_arm(line, true, |block| matches!(block, Block::If))?;
             }
             Token::EndIf => self.close_branch(|block| matches!(block, Block::If))?,
+            Token::Select(subject) if subject.len() > MAX_SAID => return Err(TOO_DEEP),
             Token::Select(subject) => self.open(Block::Select(subject.clone()))?,
             Token::Case(text) => {
                 let Block::Select(subject) = &self.top().block else { return Err(UNPAIRED) };
@@ -276,7 +288,10 @@ impl Reader<'_> {
                 let line = if other {
                     self.line(statement, Some("どれでもないとき".to_owned()), "")
                 } else {
-                    let said = self.context.case(&subject, text).map(|said| format!("{said} か"));
+                    // 値は分岐のたびに読むので、説明を足せなくなったら読まない。
+                    let said =
+                        if self.room < MAX_SAID { None } else { self.context.case(&subject, text) };
+                    let said = said.map(|said| format!("{said} か"));
                     self.line(statement, said, &format!("{subject}：Case {text}"))
                 };
                 self.next_arm(line, other, |block| matches!(block, Block::Select(_)))?;
@@ -310,7 +325,11 @@ impl Reader<'_> {
                 self.close_loop(false, tail)?;
             }
             Token::With(text) => {
-                let target = self.context.target(text);
+                if self.withs.len() == MAX_DEPTH {
+                    return Err(TOO_DEEP);
+                }
+                // 中の `.` のたびにくり返すので、長ければ元のコードのままにする。
+                let target = self.context.target(text).filter(|said| said.len() <= MAX_SAID);
                 let said = target.as_ref().map(|target| format!("ここからは {target} を扱う"));
                 let line = self.line(statement, said, &format!("With {text}"));
                 self.top().steps.push(Step::Plain(line));

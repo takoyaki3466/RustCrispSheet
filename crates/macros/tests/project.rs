@@ -158,6 +158,49 @@ fn write_the_sample() {
     std::fs::write("tests/data/vbaProject.bin", bytes).unwrap();
 }
 
+/// 壊れたコードや、わざと膨らませたコードでも、すぐに終わり、説明が膨らまない。
+#[test]
+fn swollen_code_ends_quickly() {
+    let sub = |body: String| format!("Sub a()\n{body}\nEnd Sub\n");
+    let twins = "With .Range(.Cells(1, 1), .Cells(2, 2))\n".repeat(39) + &"End With\n".repeat(39);
+    for code in [
+        sub("With .Font\n".repeat(20_000)),
+        sub(twins),
+        sub(format!("x = {}a", "a & ".repeat(100_000))),
+        sub(format!("x = a{}", ".a".repeat(100_000))),
+        sub(format!("x = 1{}2", " ".repeat(2_000_000))),
+        sub(format!("Select Case {}\n{}End Select", "a".repeat(30_000), "Case 1\n".repeat(20_000))),
+        sub(format!("Select Case {}\n{}End Select", "a".repeat(1_900), "Case 1\n".repeat(20_000))),
+        sub("R ".repeat(500_000)),
+        sub("#".repeat(500_000)),
+    ] {
+        let start = std::time::Instant::now();
+        let project = Project::from_code("m", &code);
+        let procedure = &project.modules[0].procedures[0];
+        let said: usize = procedure.story.iter().map(|story| story.text.len()).sum();
+        assert!(said <= 100_000 + code.lines().count() * 320, "{said}: {}", &code[..40]);
+        assert!(start.elapsed().as_secs() < 10, "{:?}: {}", start.elapsed(), &code[..40]);
+    }
+}
+
+#[test]
+fn details_are_not_lost_in_the_story() {
+    let code = "Const S = \"a,b\", T = 1\ny = Tax(x) + 100\nz = Tax(x)\nz = m.Tax(x)\n";
+    let code = format!("Sub a()\n{code}End Sub\nFunction Tax(x)\nEnd Function\n");
+    let project = Project::from_code("m", &code);
+    let story = &project.modules[0].procedures[0].story;
+    let said: Vec<_> = story.iter().map(|story| story.text.as_str()).collect();
+    assert_eq!(
+        said,
+        [
+            "決まった値 S、T を用意する",
+            "手続き「Tax」を使って計算し、結果を y に入れる",
+            "手続き「Tax」を呼び出し、結果を z に入れる",
+            "手続き「Tax」を呼び出し、結果を z に入れる",
+        ]
+    );
+}
+
 const CODE: &str = "Option Explicit
 Private 件数 As Long
 

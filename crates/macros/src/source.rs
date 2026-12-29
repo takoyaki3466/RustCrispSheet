@@ -70,12 +70,13 @@ fn split_comment(text: &str) -> (&str, Option<&str>) {
             return (&text[..at], Some(&text[at + 1..]));
         }
         // `Rem` は、文の始まりにあるときだけ。
-        let starts = text[..at].trim_end();
         if matches!(c, 'R' | 'r')
-            && (starts.is_empty() || starts.ends_with(':'))
             && let Some(rest) = keyword(&text[at..], "Rem")
         {
-            return (&text[..at], Some(rest));
+            let starts = text[..at].trim_end();
+            if starts.is_empty() || starts.ends_with(':') {
+                return (&text[..at], Some(rest));
+            }
         }
     }
     (text, None)

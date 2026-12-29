@@ -340,6 +340,7 @@ impl Root {
     fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
         let asking = self.confirm_save.is_some()
             || self.confirm_close.is_some()
+            || self.workspace.merge_prompt.is_some()
             || !self.found_backups.is_empty();
         if self.confirm_save.is_some() {
             self.cancel_save(cx);
