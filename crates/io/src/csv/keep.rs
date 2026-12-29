@@ -118,6 +118,7 @@ impl RawFields<'_> {
 }
 
 /// 行の中身の印。中身を比べる代わりに使うので、衝突しない長さにする。
+#[derive(Clone)]
 struct Marks {
     keys: [RandomState; 2],
     buffer: Vec<u8>,
@@ -254,65 +255,76 @@ impl Source {
             )
         });
         let columns = moved.then_some(Columns { layout, sheet: self.sheet });
-        let mut marks = Marks::new();
-
-        // 元の行。
-        let mut fields = self.fields(self.mark..self.bytes.len());
-        let (mut starts, mut old) = (vec![self.mark], Vec::new());
-        let mut column = 0;
-        // 列の対応は行ごとに変わらないので、覚えておく。
-        let mut known: Vec<Option<u32>> = Vec::new();
-        while let Some(field) = fields.next() {
-            column += 1;
-            let now = match &columns {
-                None => Some(column),
-                Some(columns) => {
-                    if known.len() < column as usize {
-                        known.push(columns.now(column));
+        // 元の行と今の行を、並行して読む。印を比べるので、鍵は同じものを使う。
+        let marks = Marks::new();
+        let read_old = || -> Result<(Vec<usize>, Vec<u128>, bool)> {
+            let mut marks = marks.clone();
+            let mut fields = self.fields(self.mark..self.bytes.len());
+            let (mut starts, mut old) = (vec![self.mark], Vec::new());
+            let mut column = 0;
+            // 列の対応は行ごとに変わらないので、覚えておく。
+            let mut known: Vec<Option<u32>> = Vec::new();
+            while let Some(field) = fields.next() {
+                column += 1;
+                let now = match &columns {
+                    None => Some(column),
+                    Some(columns) => {
+                        if known.len() < column as usize {
+                            known.push(columns.now(column));
+                        }
+                        known[column as usize - 1]
                     }
-                    known[column as usize - 1]
+                };
+                if let Some(now) = now {
+                    marks.add(now, &self.text(&field));
                 }
-            };
-            if let Some(now) = now {
-                marks.add(now, &self.text(&field));
-            }
-            if fields.row_end {
-                old.push(marks.take());
-                starts.push(fields.at);
-                column = 0;
-                if old.len().is_multiple_of(65_536) {
-                    watch.step(0.2 * fields.at as f32 / self.bytes.len() as f32)?;
+                if fields.row_end {
+                    old.push(marks.take());
+                    starts.push(fields.at);
+                    column = 0;
+                    if old.len().is_multiple_of(65_536) {
+                        // 進み具合は今の行のほうで示す。ここでは中止だけを見る。
+                        watch.step(watch.progress())?;
+                    }
                 }
             }
-        }
-        let unclosed = fields.unclosed;
-
-        // 今の行。
-        let mut new: Vec<u128> = Vec::with_capacity(old.len());
-        let mut last_column = 0;
-        let mut stopped = None;
-        let total = old.len().max(1) as f32;
-        book.visit_rows(sheet, |row, cells| {
-            for (column, text) in shown(cells) {
-                last_column = last_column.max(column);
-                marks.add(column, &text);
+            Ok((starts, old, fields.unclosed))
+        };
+        let read_new = || -> Result<(Vec<u128>, u32)> {
+            let mut new: Vec<u128> = Vec::new();
+            let mut marks = marks.clone();
+            let mut last_column = 0;
+            let mut stopped = None;
+            let total = book.size(sheet).0.max(1) as f32;
+            book.visit_rows(sheet, |row, cells| {
+                for (column, text) in shown(cells) {
+                    last_column = last_column.max(column);
+                    marks.add(column, &text);
+                }
+                let mark = marks.take();
+                if mark != 0 {
+                    new.resize(row as usize - 1, 0);
+                    new.push(mark);
+                }
+                if row.is_multiple_of(16_384)
+                    && let Err(error) = watch.step(0.6 * (row as f32 / total).min(1.))
+                {
+                    stopped = Some(error);
+                    return false;
+                }
+                true
+            });
+            if let Some(error) = stopped {
+                return Err(error);
             }
-            let mark = marks.take();
-            if mark != 0 {
-                new.resize(row as usize - 1, 0);
-                new.push(mark);
-            }
-            if row.is_multiple_of(16_384)
-                && let Err(error) = watch.step(0.2 + 0.4 * (row as f32 / total).min(1.))
-            {
-                stopped = Some(error);
-                return false;
-            }
-            true
+            Ok((new, last_column))
+        };
+        let (old, new) = std::thread::scope(|scope| {
+            let old = scope.spawn(read_old);
+            let new = read_new();
+            (old.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), new)
         });
-        if let Some(error) = stopped {
-            return Err(error);
-        }
+        let ((starts, old, unclosed), (mut new, last_column)) = (old?, new?);
         new.resize(new.len() + style.empty_rows as usize, 0);
 
         let mut rows = align(&old, &new);

@@ -1,12 +1,58 @@
 //! 操作盤の「関数」（推測した数式と、目的ごとの関数の一覧）。
 
-use gpui::{AnyElement, Context, Focusable as _, Role, Window, div, prelude::*, px};
-use table_editor_core::help::{self, Purpose};
+use gpui::{
+    AnyElement, Context, Entity, Focusable as _, Role, Window, canvas, div, prelude::*, px,
+};
+use table_editor_core::help::{self, Help, Purpose};
 
 use crate::grid::m5::CachedGuess;
 use crate::grid::sections::Group;
 use crate::grid::state::EditOrigin;
+use crate::theme::Theme;
 use crate::views::Root;
+
+/// 関数の1行の高さ（すき間を含む）と、まとめて組み立てる行の数。
+const ROW: f32 = 51.;
+const CHUNK: usize = 8;
+
+fn function_row(
+    id: usize,
+    help: &'static Help,
+    theme: &Theme,
+    root: &Entity<Root>,
+) -> impl IntoElement + use<> {
+    let (hover, root, name) = (theme.ink(0.05), root.clone(), help.name);
+    div()
+        .id(("fn-item", id))
+        .role(Role::Button)
+        .aria_label(format!("{name} {}", help.summary))
+        .h(px(ROW - 2.))
+        // 積み重ねると画素への丸めで少しずつずれるので、場所を直接決める。
+        .absolute()
+        .top(px(ROW * (id % CHUNK) as f32))
+        .left(px(-6.))
+        .right(px(-6.))
+        .px(px(6.))
+        .rounded(px(8.))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(1.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_click(move |_, window, cx| {
+            root.update(cx, |this, cx| this.insert_function_from_panel(name, window, cx));
+        })
+        .child(div().min_w_0().truncate().text_size(px(12.5)).child(name))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(theme.sub)
+                .child(help.summary),
+        )
+}
 
 impl Root {
     pub(crate) fn function_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -83,45 +129,41 @@ impl Root {
             .into_any_element()
     }
 
+    /// 関数は500近くあるので、行をいくつかずつの塊に分け、見えている塊だけを組み立てる。
     fn purpose_group(&self, purpose: Purpose, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
-        let hover = theme.ink(0.05);
-        let base = (purpose as usize) * 1024;
+        let all: Vec<&'static Help> = help::all().filter(|help| help.purpose == purpose).collect();
         div()
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .children(help::all().filter(|help| help.purpose == purpose).enumerate().map(
-                |(i, help)| {
-                    let name = help.name;
-                    let label = format!("{name} {}", help.summary);
-                    div()
-                        .id(("fn-item", base + i))
-                        .role(Role::Button)
-                        .aria_label(label)
-                        .mx(px(-6.))
-                        .px(px(6.))
-                        .py(px(5.))
-                        .rounded(px(8.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.insert_function_from_panel(name, window, cx);
-                        }))
-                        .child(div().min_w_0().truncate().text_size(px(12.5)).child(name))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(theme.sub)
-                                .child(help.summary),
-                        )
-                },
-            ))
+            .children(all.chunks(CHUNK).enumerate().map(|(chunk, helps)| {
+                let (root, helps) = (cx.entity(), helps.to_vec());
+                let first = purpose as usize * 1024 + chunk * CHUNK;
+                let height = px(ROW * helps.len() as f32);
+                canvas(
+                    move |bounds, window, cx| {
+                        if !window.content_mask().bounds.intersects(&bounds) {
+                            return None;
+                        }
+                        let rows = helps
+                            .iter()
+                            .enumerate()
+                            .map(|(i, help)| function_row(first + i, help, &theme, &root));
+                        let mut rows =
+                            div().relative().size_full().children(rows).into_any_element();
+                        rows.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                        Some(rows)
+                    },
+                    |_, rows, window, cx| {
+                        if let Some(mut rows) = rows {
+                            rows.paint(window, cx);
+                        }
+                    },
+                )
+                .w_full()
+                .h(height)
+                .flex_none()
+            }))
             .into_any_element()
     }
 
