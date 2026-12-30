@@ -538,6 +538,7 @@ impl Root {
             return;
         }
         self.formula.stop();
+        self.stop_region(cx);
         let m = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         let plain = !m.control && !m.alt && !m.platform && !m.shift;
@@ -1052,6 +1053,7 @@ impl Render for Root {
                 cx.listener(|this, event, window, cx| {
                     this.renaming_sheet = None;
                     this.formula.stop();
+                    this.stop_region(cx);
                     if this.point_down(event, window, cx) {
                         return;
                     }

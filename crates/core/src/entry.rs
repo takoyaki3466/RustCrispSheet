@@ -141,16 +141,14 @@ pub fn cycle(text: &str, selection: &Range<usize>) -> Option<(String, Range<usiz
     let first = targets.first()?.range.start;
     let next = targets.first().map(|spot| next_marks(spot.shape))?;
     let mut out = text.to_owned();
-    let mut end = 0;
+    let mut end = None;
     for spot in targets.iter().rev() {
         let new = with_marks(spot.shape, next).to_string();
         let old = spot.range.start + spot.prefix..spot.range.end;
-        if end == 0 {
-            end = text.len() - old.end;
-        }
+        end.get_or_insert(text.len() - old.end);
         out.replace_range(old, &new);
     }
-    let end = out.len() - end;
+    let end = out.len() - end?;
     Some((out, if selection.is_empty() { end..end } else { first..end }))
 }
 
@@ -270,6 +268,11 @@ mod tests {
         let (text, selection) = cycle(&text, &selection).unwrap();
         assert_eq!(text, "=$A$1+$B$2:$C$3+$D:$D+E5");
         assert_eq!(&text[selection], "$A$1+$B$2:$C$3+$D:$D");
+        // 数式の終わりまで選んでいても、選択は途中で切れない。
+        let (text, selection) = at("=|A1+B1|");
+        let (text, selection) = cycle(&text, &selection).unwrap();
+        assert_eq!((text.as_str(), &text[selection.clone()]), ("=$A$1+$B$1", "$A$1+$B$1"));
+        assert_eq!(cycle(&text, &selection).unwrap().0, "=A$1+B$1");
         let (text, selection) = at("=SUM(3:4|)");
         assert_eq!(cycle(&text, &selection).unwrap().0, "=SUM($3:$4)");
         for none in ["=1+|2", "=\"A|1\"", "A|1"] {

@@ -1372,10 +1372,18 @@ fn pieces(mut text: &str) -> Vec<(&str, &str, bool)> {
 /// `written` の空白と改行を、`text` に写す。参照の場所と大文字・小文字の違いは `text` に合わせる。
 /// 形が違えば `None`。
 fn respaced(written: &str, text: &str) -> Option<String> {
-    let (from, to) = (pieces(written), pieces(text));
-    let same = from.len() == to.len()
-        && from.iter().zip(&to).all(|(a, b)| a.2 == b.2 && (a.2 || a.1 == b.1));
-    same.then(|| from.iter().zip(&to).flat_map(|(a, b)| [a.0, b.1]).collect())
+    let mut to = pieces(text).into_iter().peekable();
+    let mut out = String::with_capacity(written.len());
+    for (space, piece, word) in pieces(written) {
+        out.push_str(space);
+        match to.next_if(|next| next.2 == word && (word || next.1 == piece)) {
+            Some(next) => out.push_str(next.1),
+            // なくても意味の変わらないかっこを、エンジンは省く。
+            None if piece == "(" || piece == ")" => out.push_str(piece),
+            None => return None,
+        }
+    }
+    to.next().is_none().then_some(out)
 }
 
 /// エンジンが演算子の前後に入れる空白を除き、Excel と同じ書き方にする。
@@ -1449,6 +1457,11 @@ mod tests {
         assert_eq!(shown(&book, at), kept);
         book.delete(0, Axis::Rows, 1, 1).unwrap();
         assert!(!shown(&book, Pos::new(2, 2)).is_empty());
+        // なくてもよいかっこがあっても、改行は消えない。
+        for text in ["=(A1*B1)+\n C1", "=((A1+B1) )*\nC1", "=( (A1) )", "= -(A1)\n"] {
+            book.type_text(0, at, text).unwrap();
+            assert_eq!(shown(&book, at), text);
+        }
         // 形が違えば、写さない。
         assert_eq!(respaced("= A1", "=A1+1"), None);
         assert_eq!(respaced("= Old!A1", "='New one'!A1").as_deref(), Some("= 'New one'!A1"));

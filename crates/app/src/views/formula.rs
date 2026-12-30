@@ -113,7 +113,9 @@ fn wrapped(text: &str, range: Range<usize>, limit: usize) -> Vec<Range<usize>> {
     let limit = limit.max(4);
     let mut out = Vec::new();
     let mut start = range.start;
-    while cells(&text[start..range.end]) > limit {
+    // 残りの幅は、初めに1回だけ数え、分けた分を引いていく。
+    let mut rest = cells(&text[range.clone()]);
+    while rest > limit {
         let mut used = 0;
         let mut end = start;
         let mut space = None;
@@ -131,6 +133,7 @@ fn wrapped(text: &str, range: Range<usize>, limit: usize) -> Vec<Range<usize>> {
         }
         let end = space.unwrap_or(end);
         out.push(start..end);
+        rest -= cells(&text[start..end]);
         start = end;
     }
     out.push(start..range.end);

@@ -224,6 +224,7 @@ impl Root {
             if now.is_some_and(|now| now != area)
                 && let Some((text, range)) = self.workspace.move_spot(spot, shape, area)
             {
+                self.stop_region(cx);
                 self.show_formula(&text, range, window, cx);
             }
             return true;
@@ -242,6 +243,7 @@ impl Root {
         if selection != last
             && let Some(slot) = self.workspace.slot(&held, false)
         {
+            self.stop_region(cx);
             let written = self.workspace.point(slot, selection);
             self.write_reference(written, window, cx);
         }
@@ -358,6 +360,14 @@ impl Root {
         let here = last.sheet == self.workspace.doc().active_sheet;
         let spot = spots.iter().find(|spot| spot.range.end == last.range.end)?;
         here.then(|| spot.area())
+    }
+
+    /// 裏で数えている途中なら、やめる。次の操作が、ブックを待たずに済むようにする。
+    /// 選ぶ範囲が変わらなければ、次に描くときに数え直す。
+    pub(crate) fn stop_region(&mut self, cx: &mut Context<Self>) {
+        if self.region.take_if(|region| region.summary.is_none()).is_some() {
+            cx.notify();
+        }
     }
 
     /// 選んでいる範囲の中身を数える。大きければ裏で数え、終わるまでは行と列の数だけを見せる。

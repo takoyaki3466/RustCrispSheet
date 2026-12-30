@@ -146,6 +146,38 @@ fn main() {
                 s.click(44., 43. + 52. * (turn % 8) as f32).await;
             }
             good &= s.report("操作盤を開く（10万行の表）");
+            // 表の上の参照を選び、範囲を下へ広げる。数え直しと枠の描き直しが加わる。
+            s.key("ctrl-home").await;
+            s.times.clear();
+            for _ in 0..30 {
+                for key in ["=", "1", "+", "down", "shift-down", "shift-right"] {
+                    s.key(key).await;
+                }
+                s.key("escape").await;
+            }
+            good &= s.report("参照を選ぶ（10万行の表）");
+            for _ in 0..30 {
+                for key in ["=", "1", "+", "down"] {
+                    s.key(key).await;
+                }
+                s.times.truncate(s.times.len() - 4);
+                s.key("ctrl-shift-down").await;
+                s.key("escape").await;
+                s.times.pop();
+            }
+            // 10万行を1セルずつ調べるので、ほかより遅い。
+            good &= s.report("参照をデータの端まで広げる（10万行の表）");
+            s.key("ctrl-shift-u").await;
+            for key in "=if(sum(b2:b9)>1,if(count(c2:c9)=5,1,2),if(sum(b2:b9)>5,3,4))".chars() {
+                s.key(&key.to_string()).await;
+            }
+            s.times.clear();
+            for _ in 0..40 {
+                for key in ["left", "5", "backspace", "right", "ctrl-up", "ctrl-down"] {
+                    s.key(key).await;
+                }
+            }
+            good &= s.report("広げた欄で打つ（10万行の表）");
             println!("{}", if good { "目標を満たした" } else { "目標を満たさない" });
             cx.update(|cx| cx.quit());
         })
