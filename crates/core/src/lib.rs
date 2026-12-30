@@ -8,6 +8,7 @@ pub mod chart;
 pub mod combine;
 pub mod condition;
 pub mod date;
+pub mod entry;
 pub mod explain;
 pub mod extras;
 pub mod filter;
@@ -27,6 +28,7 @@ pub mod style;
 pub mod suggest;
 pub mod track;
 pub mod transfer;
+pub mod unfold;
 pub mod validation;
 pub mod value;
 

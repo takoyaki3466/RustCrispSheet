@@ -4,12 +4,13 @@ use formualizer::parse::parser::{BinaryOperator, ReferenceType, UnaryOperator};
 use formualizer::{ASTNode, ASTNodeType};
 
 use crate::address::Pos;
-use crate::book::{Book, check_formula, tidy};
+use crate::book::{Book, check_formula, refers_to_itself, tidy};
 use crate::condition::eval_shape;
 use crate::functions;
 use crate::help;
 use crate::layout::Area;
-use crate::value::{Content, Value};
+use crate::unfold::{Unfolded, plain_name};
+use crate::value::{Content, ErrorKind, Value};
 
 /// 見せる部品の数の上限。
 const MAX_PARTS: usize = 300;
@@ -222,9 +223,204 @@ impl Reader<'_> {
     }
 }
 
-/// 新しい関数の頭に付く印を除いた名前。
-fn plain_name(name: &str) -> &str {
-    name.trim_start_matches("_xlfn.").trim_start_matches("_XLFN.").trim_start_matches("_xlws.")
+/// 広げた数式の部品の、いまの値（R2）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shown {
+    /// 値が決まらないか、見れば分かる。
+    Nothing,
+    Value(Value),
+    /// 行と列の数。
+    Size(usize, usize),
+    /// 比べた2つの値と、合うか。
+    Compared(Value, &'static str, Value, bool),
+    /// 選ばれた枝の、打ったままの値。
+    Used,
+}
+
+/// 部品（`Unfolded::parts`）ごとの、いまの値と、使われなかったか。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Told {
+    pub shown: Vec<Shown>,
+    pub unused: Vec<bool>,
+}
+
+/// 打っている数式の、部品ごとの値を求める。数式が読めないか、`stop` が真になれば `None`。
+/// `at` は数式を入れるセル。ブックには書き込まない。
+pub fn tell(
+    book: &Book,
+    sheet: usize,
+    at: Pos,
+    text: &str,
+    unfolded: &Unfolded,
+    stop: impl Fn() -> bool,
+) -> Option<Told> {
+    check_formula(text).ok().filter(|_| text.starts_with('='))?;
+    let mut reader = Reader { book, home: (sheet, at), left: MAX_CELLS, parts: Vec::new() };
+    let mut told = Told::default();
+    // 1つに決まった値。枝を選ぶのに使う。
+    let mut known: Vec<Option<Value>> = Vec::new();
+    for (index, part) in unfolded.parts.iter().enumerate() {
+        if stop() {
+            return None;
+        }
+        let mut choice = Choice::Unsure;
+        let mut unused = false;
+        if let Some((call, place)) = part.of {
+            let call = &unfolded.calls[call];
+            choice = choose(&call.name, &call.args, place, &known);
+            unused = choice == Choice::Unused || told.unused[call.within];
+        }
+        told.unused.push(unused);
+        if unused || part.bound || index >= MAX_PARTS {
+            told.shown.push(Shown::Nothing);
+            known.push(None);
+            continue;
+        }
+        let (shown, value) = if index == 0 {
+            reader.whole(text)
+        } else {
+            reader.tell(&text[part.range.clone()], choice == Choice::Used)
+        };
+        told.shown.push(shown);
+        known.push(value);
+    }
+    Some(told)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Used,
+    Unused,
+    /// 枝ではないか、どちらになるか決まらない。
+    Unsure,
+}
+
+/// 枝を選ぶ関数の `place` 番目の引数が使われるか。`known` には、前の引数までの値がある。
+fn choose(name: &str, args: &[usize], place: usize, known: &[Option<Value>]) -> Choice {
+    let value = |place: usize| args.get(place).and_then(|&part| known.get(part)?.as_ref());
+    let truth = |place: usize| match value(place)? {
+        Value::Bool(on) => Some(*on),
+        Value::Number(number) => Some(*number != 0.),
+        Value::Empty => Some(false),
+        Value::Text(_) | Value::Error(_) => None,
+    };
+    let pick = |used: Option<bool>| match used {
+        Some(true) => Choice::Used,
+        Some(false) => Choice::Unused,
+        None => Choice::Unsure,
+    };
+    // `places` を順に調べ、初めに合うものより前なら真。
+    let none_before = |places: &mut dyn Iterator<Item = Option<bool>>| {
+        for hit in places {
+            match hit {
+                Some(false) => {}
+                Some(true) => return Some(false),
+                None => return None,
+            }
+        }
+        Some(true)
+    };
+    match (name, place) {
+        ("IF", 1) => pick(truth(0)),
+        ("IF", 2) => pick(truth(0).map(|on| !on)),
+        ("IFS", 1..) => {
+            let pair = place / 2;
+            let first = none_before(&mut (0..pair).map(|pair| truth(pair * 2)));
+            match first {
+                Some(false) => Choice::Unused,
+                // 順番が来た条件は、調べられる。
+                Some(true) if place % 2 == 1 => pick(truth(place - 1)),
+                _ => Choice::Unsure,
+            }
+        }
+        ("IFERROR", 1) => pick(value(0).map(|value| matches!(value, Value::Error(_)))),
+        ("IFNA", 1) => pick(value(0).map(|value| *value == Value::Error(ErrorKind::Na))),
+        ("CHOOSE", 1..) => match value(0) {
+            Some(Value::Number(number)) if *number >= 1. => {
+                pick(Some(number.trunc() == place as f64))
+            }
+            _ => Choice::Unsure,
+        },
+        ("SWITCH", 1..) => {
+            let hit = |case: usize| same(value(0)?, value(case)?);
+            let is_default = place % 2 == 1 && place + 1 == args.len();
+            let case = if place % 2 == 1 { place } else { place - 1 };
+            match none_before(&mut (1..case).step_by(2).map(hit)) {
+                Some(false) => Choice::Unused,
+                Some(true) if is_default => Choice::Used,
+                Some(true) if place.is_multiple_of(2) => pick(hit(case)),
+                _ => Choice::Unsure,
+            }
+        }
+        _ => Choice::Unsure,
+    }
+}
+
+/// `SWITCH` の値が一致するか。空のセルは、数値とも文字とも比べられるので決めない。
+fn same(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::Empty | Value::Error(_), _) | (_, Value::Empty | Value::Error(_)) => None,
+        (Value::Text(a), Value::Text(b)) => Some(a.to_lowercase() == b.to_lowercase()),
+        _ => Some(a == b),
+    }
+}
+
+fn comparison(op: &BinaryOperator) -> Option<&'static str> {
+    Some(match op {
+        BinaryOperator::Equal => "=",
+        BinaryOperator::NotEqual => "<>",
+        BinaryOperator::Less => "<",
+        BinaryOperator::Greater => ">",
+        BinaryOperator::LessEqual => "<=",
+        BinaryOperator::GreaterEqual => ">=",
+        _ => return None,
+    })
+}
+
+impl Reader<'_> {
+    /// 数式の全体の値。
+    fn whole(&mut self, text: &str) -> (Shown, Option<Value>) {
+        let (sheet, at) = self.home;
+        // 入れてある数式なら、セルに出ているものと必ず同じにする。
+        if matches!(self.book.cell(sheet, at).content, Content::Formula(now) if now == text) {
+            let value = self.book.value(sheet, at);
+            return (Shown::Value(value.clone()), Some(value));
+        }
+        let name = self.book.sheet_names().nth(sheet).unwrap_or_default();
+        if refers_to_itself(text, name, at).is_some() {
+            return (Shown::Nothing, None);
+        }
+        self.tell(text.trim_start_matches('='), false)
+    }
+
+    fn tell(&mut self, code: &str, used: bool) -> (Shown, Option<Value>) {
+        let Ok(tree) = check_formula(&format!("={code}")) else { return (Shown::Nothing, None) };
+        if let ASTNodeType::Literal(value) = &tree.node_type {
+            let shown = if used { Shown::Used } else { Shown::Nothing };
+            return (shown, Some(Value::from(value.clone())));
+        }
+        match self.result(&tree) {
+            Outcome::Unknown => (Shown::Nothing, None),
+            Outcome::Many(rows, columns, _) => (Shown::Size(rows, columns), None),
+            Outcome::One(value) => {
+                let compared = self.compared(&tree, &value);
+                (compared.unwrap_or_else(|| Shown::Value(value.clone())), Some(value))
+            }
+        }
+    }
+
+    fn compared(&mut self, tree: &ASTNode, value: &Value) -> Option<Shown> {
+        let ASTNodeType::BinaryOp { op, left, right } = &tree.node_type else { return None };
+        let (op, Value::Bool(on)) = (comparison(op)?, value) else { return None };
+        let mut side = |node: &ASTNode| match &node.node_type {
+            ASTNodeType::Literal(value) => Some(Value::from(value.clone())),
+            _ => match self.result(node) {
+                Outcome::One(value) => Some(value),
+                _ => None,
+            },
+        };
+        Some(Shown::Compared(side(left)?, op, side(right)?, *on))
+    }
 }
 
 #[cfg(test)]
@@ -278,5 +474,78 @@ mod tests {
         assert_eq!(found[0].result, found[1].result);
         let long = format!("=SUM({}1)", "1+1,".repeat(200));
         assert_eq!(parts(&[("A1", &long)], "A1").len(), MAX_PARTS);
+    }
+
+    fn told(cells: &[(&str, &str)], text: &str) -> Option<Vec<(String, Shown, bool)>> {
+        let mut book = Book::new();
+        for (cell, text) in cells {
+            book.type_text(0, Pos::parse(cell).unwrap(), text).unwrap();
+        }
+        let unfolded = crate::unfold::unfold(text, |_, _| false);
+        let told = tell(&book, 0, Pos::new(9, 9), text, &unfolded, || false)?;
+        assert_eq!(told.shown.len(), unfolded.parts.len());
+        let parts = unfolded.parts.iter().map(|part| text[part.range.clone()].to_owned());
+        Some(parts.zip(told.shown).zip(told.unused).map(|((a, b), c)| (a, b, c)).collect())
+    }
+
+    #[test]
+    fn typed_formulas_show_values_and_unused_branches() {
+        let cells = [("B2", "3200"), ("B3", "9000"), ("C2", "12"), ("C3", "8")];
+        let text = "=IF(SUM(B2:B3)>10000,IF(COUNT(C2:C6)=5,\"達成\",\"入力不足\"),IF(1,2,3))";
+        let found = told(&cells, text).unwrap();
+        let of = |code: &str| found.iter().find(|(text, ..)| text == code).unwrap();
+        let answer = Shown::Value(Value::Text("入力不足".to_owned()));
+        assert_eq!((&found[0].1, found[0].2), (&answer, false));
+        let number = Value::Number;
+        assert_eq!(
+            of("SUM(B2:B3)>10000").1,
+            Shown::Compared(number(12200.), ">", number(10000.), true)
+        );
+        assert_eq!(of("COUNT(C2:C6)=5").1, Shown::Compared(number(2.), "=", number(5.), false));
+        assert_eq!((&of("\"達成\"").1, of("\"達成\"").2), (&Shown::Nothing, true));
+        assert_eq!((&of("\"入力不足\"").1, of("\"入力不足\"").2), (&Shown::Used, false));
+        // 使われない枝の中も、すべて使われない。
+        for code in ["IF(1,2,3)", "1", "2", "3"] {
+            assert!(of(code).2, "{code}");
+        }
+    }
+
+    #[test]
+    fn every_branching_function_picks_its_branch() {
+        for (text, unused) in [
+            ("=IF(A1,1,2)", vec!["1"]),
+            ("=IF(B1,1,2)", vec!["2"]),
+            ("=IFS(A1=1,10,B1=1,20,TRUE,30)", vec!["10", "TRUE", "30"]),
+            ("=IFERROR(1/A1,7)", vec![]),
+            ("=IFERROR(1/B1,7)", vec!["7"]),
+            ("=IFNA(1/A1,7)", vec!["7"]),
+            ("=SWITCH(B1,5,50,1,60,70)", vec!["50", "70"]),
+            ("=SWITCH(B1,5,50,6,60,70)", vec!["50", "60"]),
+            ("=SWITCH(\"A\",\"a\",50,60)", vec!["60"]),
+            ("=CHOOSE(2.9,10,20,30)", vec!["10", "30"]),
+            // 決まらないときは、薄くしない。
+            ("=IF(1/A1,1,2)", vec![]),
+            ("=IF(RAND()>0.5,1,2)", vec![]),
+            ("=LET(x,1,IF(x,1,2))", vec![]),
+            ("=SUM(A1,2)", vec![]),
+        ] {
+            let found = told(&[("A1", "0"), ("B1", "1")], text).unwrap();
+            let shown: Vec<_> = found
+                .iter()
+                .filter(|(.., unused)| *unused)
+                .map(|(text, ..)| text.as_str())
+                .collect();
+            assert_eq!(shown, unused, "{text}");
+        }
+    }
+
+    #[test]
+    fn unreadable_stopped_and_circular_formulas_have_no_value() {
+        assert_eq!(told(&[], "=IF(SUM(A1"), None);
+        assert_eq!(told(&[], "text"), None);
+        assert_eq!(told(&[], "=SUM(I9,1)").unwrap()[0].1, Shown::Nothing);
+        let unfolded = crate::unfold::unfold("=SUM(1,2)", |_, _| false);
+        let at = Pos::new(1, 1);
+        assert_eq!(tell(&Book::new(), 0, at, "=SUM(1,2)", &unfolded, || true), None);
     }
 }

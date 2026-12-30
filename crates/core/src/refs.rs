@@ -1,6 +1,7 @@
 //! 数式の文字の中の、セルの参照を書き換える。ほかの部分の書き方は変えない。
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use crate::address::{MAX_COLUMNS, MAX_ROWS, Pos, column_name};
 
@@ -23,6 +24,8 @@ pub enum Shape {
 /// 見つけた参照。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found<'a> {
+    /// 文字の中の場所（バイト）。シートの指定を含む。
+    pub range: Range<usize>,
     /// 「!」までを含む、書いてあるとおりのシートの指定。
     pub prefix: &'a str,
     /// シートの名前。
@@ -125,6 +128,7 @@ pub fn rewrite(text: &str, mut change: impl FnMut(&Found) -> Option<String>) -> 
                     Cow::Owned(_) => (name, None),
                 };
                 let found = Found {
+                    range: at..at,
                     prefix: &text[at..end],
                     sheet: Some(name),
                     last_sheet,
@@ -140,6 +144,7 @@ pub fn rewrite(text: &str, mut change: impl FnMut(&Found) -> Option<String>) -> 
                 if after.starts_with('!') {
                     let external = start != at;
                     let found = Found {
+                        range: at..at,
                         prefix: &rest[..=end],
                         sheet: Some(Cow::Borrowed(word)),
                         last_sheet: None,
@@ -155,6 +160,7 @@ pub fn rewrite(text: &str, mut change: impl FnMut(&Found) -> Option<String>) -> 
                     let next = word_end(second);
                     if next > 0 && second[next..].starts_with('!') {
                         let found = Found {
+                            range: at..at,
                             prefix: &rest[..end + next + 2],
                             sheet: Some(Cow::Borrowed(word)),
                             last_sheet: Some(&second[..next]),
@@ -166,6 +172,7 @@ pub fn rewrite(text: &str, mut change: impl FnMut(&Found) -> Option<String>) -> 
                     }
                 }
                 let found = Found {
+                    range: at..at,
                     prefix: "",
                     sheet: None,
                     last_sheet: None,
@@ -204,6 +211,7 @@ fn finish(
     if found.shape.is_none() && found.prefix.is_empty() {
         return at;
     }
+    found.range = at - found.prefix.len()..at + length;
     match change(&found) {
         Some(new) => out.push_str(&new),
         None => {
