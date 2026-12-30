@@ -24,7 +24,7 @@ Extract the zip from Releases and start `RustCrispSheet.exe`. No installation is
 
 The app is not signed, so Windows may show "Windows protected your PC" the first time you start it. Check the source and the SHA-256 hash, then choose **More info** > **Run anyway**.
 
-See the [user guide](docs/USAGE.md) and the [function list](docs/FUNCTIONS.md) (both in Japanese).
+See the [user guide](docs/USAGE.md), the [function list](docs/FUNCTIONS.md), and the [comparison with Excel](docs/EXCEL_COMPARISON.md) (all in Japanese).
 
 ## Supported files
 | | |

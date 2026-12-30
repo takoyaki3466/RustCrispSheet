@@ -22,7 +22,7 @@ Windows 11 用の軽い表計算アプリです。xlsx と CSV を開いて編�
 ## 使い始める
 「Releases」の zip を展開し、`RustCrispSheet.exe` を起動します。インストールは要りません。ファイルを窓に落としても開けます。
 署名が付いていないため、初めての起動で「Windows によって PC が保護されました」と出ることがあります。配布元と SHA-256 を確かめてから、「詳細情報」→「実行」を選んでください。
-操作は [使い方](docs/USAGE.md)、使える関数は [関数の一覧](docs/FUNCTIONS.md) にあります。
+操作は [使い方](docs/USAGE.md)、使える関数は [関数の一覧](docs/FUNCTIONS.md)、Excel との違いは [比較報告書](docs/EXCEL_COMPARISON.md) にあります。
 
 ## 対応している範囲
 | | |
