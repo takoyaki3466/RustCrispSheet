@@ -2,11 +2,12 @@
 //! GPUI（Apache-2.0）の examples/input.rs をもとに、この画面に要る部分だけを残した。
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
-    GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    FontWeight, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ShapedLine, SharedString, Style, TextRun,
     UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
     size,
@@ -82,6 +83,26 @@ pub fn bind_keys(cx: &mut App) {
 /// 内容が変わったときに送る。
 pub struct Changed;
 
+/// 文字の一部の見せ方。重なったときは、後のものを上に重ねる。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub range: Range<usize>,
+    pub color: Option<Rgba>,
+    pub bold: bool,
+    pub back: Option<Rgba>,
+    /// マウスを重ねたことを知らせる印。
+    pub id: Option<usize>,
+}
+
+/// 表示だけの行の分け方と、文字の見せ方。`text` が今の内容と同じ間だけ使う。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Decor {
+    pub text: String,
+    /// 行の範囲と、字下げの幅。空なら、ふつうに折り返す。
+    pub rows: Vec<(Range<usize>, f32)>,
+    pub marks: Vec<Mark>,
+}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     multiline: bool,
@@ -99,6 +120,13 @@ pub struct TextInput {
     last_font: Option<(Font, f32)>,
     preferred_x: Option<Pixels>,
     is_selecting: bool,
+    decor: Rc<Decor>,
+    /// 最後に描いた行の字下げ。
+    last_indents: Vec<Pixels>,
+    /// 行の境目にあるカーソルを、次の行の頭ではなく、前の行の終わりに見せる。
+    at_row_end: bool,
+    /// マウスを重ねている印。
+    hovered: Option<usize>,
 }
 
 impl EventEmitter<Changed> for TextInput {}
@@ -122,6 +150,10 @@ impl TextInput {
             last_font: None,
             preferred_x: None,
             is_selecting: false,
+            decor: Rc::default(),
+            last_indents: Vec::new(),
+            at_row_end: false,
+            hovered: None,
         }
     }
 
@@ -129,6 +161,57 @@ impl TextInput {
     pub fn multiline(mut self) -> Self {
         self.multiline = true;
         self
+    }
+
+    pub fn set_multiline(&mut self, on: bool) {
+        self.multiline = on;
+    }
+
+    /// 表示だけの行の分け方と、文字の見せ方を決める。
+    pub fn set_decor(&mut self, decor: Rc<Decor>) {
+        self.decor = decor;
+    }
+
+    fn decor(&self) -> Option<&Decor> {
+        Some(&*self.decor).filter(|decor| decor.text == *self.content)
+    }
+
+    fn rows(&self) -> Option<&[(Range<usize>, f32)]> {
+        self.decor().map(|decor| decor.rows.as_slice()).filter(|rows| !rows.is_empty())
+    }
+
+    pub fn selected_range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+
+    /// マウスを重ねている印（`Mark::id`）。
+    pub fn hovered(&self) -> Option<usize> {
+        self.hovered
+    }
+
+    /// 文字を変えずに、`range` を選ぶ。
+    pub fn select_range(&mut self, range: Range<usize>, window: &Window, cx: &mut Context<Self>) {
+        if self.content.get(range.clone()).is_some() {
+            self.move_to(range.start, window, cx);
+            self.select_to(range.end, window, cx);
+        }
+    }
+
+    fn indent(&self, line: usize) -> Pixels {
+        self.last_indents.get(line).copied().unwrap_or_default()
+    }
+
+    /// カーソルのある行と、その行の中の場所。
+    fn cursor_place(&self, ranges: &[Range<usize>]) -> (usize, usize) {
+        let (line, column) = line_and_column(ranges, self.cursor_offset());
+        match line.checked_sub(1).map(|before| (before, &ranges[before])) {
+            Some((before, range))
+                if self.at_row_end && column == 0 && range.end == self.cursor_offset() =>
+            {
+                (before, range.len())
+            }
+            _ => (line, column),
+        }
     }
 
     /// 最後に描いたときの見えている行数（まだ描いていなければ1）。
@@ -141,14 +224,16 @@ impl TextInput {
         if self.content.is_empty() {
             return 0;
         }
-        let ranges: Vec<Range<usize>> = if self.layout_is_current() {
+        let ranges: Vec<Range<usize>> = if let Some(rows) = self.rows() {
+            rows.iter().map(|(range, _)| range.clone()).collect()
+        } else if self.layout_is_current() {
             self.last_layout.iter().map(|(range, _)| range.clone()).collect()
         } else if let (Some(bounds), Some((font, size))) = (self.last_bounds, &self.last_font) {
             wrap_with_font(&self.content, bounds.size.width.as_f32(), font, *size, window)
         } else {
             newline_ranges(&self.content)
         };
-        line_and_column(&ranges, self.cursor_offset()).0
+        self.cursor_place(&ranges).0
     }
 
     pub fn text(&self) -> &str {
@@ -185,6 +270,7 @@ impl TextInput {
         self.selected_range = if cursor_at_end { end..end } else { 0..end };
         self.selection_reversed = false;
         self.preferred_x = None;
+        self.at_row_end = false;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -229,20 +315,34 @@ impl TextInput {
             return true;
         }
         let offset = self.cursor_offset();
+        let mut row_end = false;
         let (to, moved, remembered_x) = if self.layout_is_current() && !self.content.is_empty() {
             let ranges: Vec<Range<usize>> =
                 self.last_layout.iter().map(|(range, _)| range.clone()).collect();
-            let (line, col) = line_and_column(&ranges, offset);
-            let target_x =
-                self.preferred_x.unwrap_or_else(|| self.last_layout[line].1.x_for_index(col));
-            let (to, moved) = vertical_move(
+            let (line, col) = self.cursor_place(&ranges);
+            let target_x = self
+                .preferred_x
+                .unwrap_or_else(|| self.indent(line) + self.last_layout[line].1.x_for_index(col));
+            let from = if self.at_row_end { ranges[line].start } else { offset };
+            let (mut to, moved) = vertical_move(
                 &self.content,
                 &ranges,
-                offset,
+                from,
                 down,
                 target_x.as_f32(),
-                |target, x| self.last_layout[target].1.closest_index_for_x(px(x)),
+                |target, x| {
+                    self.last_layout[target].1.closest_index_for_x(px(x) - self.indent(target))
+                },
             );
+            // 分けて見せる行では、行の終わりより右から来たカーソルを、行の終わりに置く。
+            if moved && self.rows().is_some() {
+                let target = if down { line + 1 } else { line - 1 };
+                let shaped = &self.last_layout[target].1;
+                if target_x >= self.indent(target) + shaped.width {
+                    to = ranges[target].end;
+                    row_end = true;
+                }
+            }
             (to, moved, moved.then_some(target_x))
         } else {
             let ranges = newline_ranges(&self.content);
@@ -265,6 +365,7 @@ impl TextInput {
             self.move_to(to, window, cx);
         }
         self.preferred_x = remembered_x;
+        self.at_row_end = row_end;
         moved
     }
 
@@ -361,6 +462,7 @@ impl TextInput {
         }
         let to = if self.multiline { self.line_edge(true) } else { self.content.len() };
         self.move_to(to, window, cx);
+        self.at_row_end = true;
     }
 
     fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
@@ -377,6 +479,7 @@ impl TextInput {
         }
         let to = if self.multiline { self.line_edge(true) } else { self.content.len() };
         self.select_to(to, window, cx);
+        self.at_row_end = true;
     }
 
     fn top(&mut self, _: &Top, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,12 +552,13 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.is_selecting = true;
-        let offset = self.index_for_position(event.position);
+        let (offset, row_end) = self.index_for_position(event.position);
         if event.modifiers.shift {
             self.select_to(offset, window, cx);
         } else {
             self.move_to(offset, window, cx);
         }
+        self.at_row_end = row_end;
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -468,7 +572,30 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            self.select_to(self.index_for_position(event.position), window, cx);
+            let (offset, row_end) = self.index_for_position(event.position);
+            self.select_to(offset, window, cx);
+            self.at_row_end = row_end;
+            return;
+        }
+        let inside = self.last_bounds.is_some_and(|bounds| bounds.contains(&event.position));
+        let hovered = self.decor().filter(|_| inside).and_then(|decor| {
+            if decor.marks.iter().all(|mark| mark.id.is_none()) {
+                return None;
+            }
+            let (offset, _) = self.index_for_position(event.position);
+            decor
+                .marks
+                .iter()
+                .find(|mark| mark.range.start <= offset && offset <= mark.range.end)
+                .and_then(|mark| mark.id)
+        });
+        self.set_hovered(hovered, cx);
+    }
+
+    fn set_hovered(&mut self, hovered: Option<usize>, cx: &mut Context<Self>) {
+        if self.hovered != hovered {
+            self.hovered = hovered;
+            cx.notify();
         }
     }
 
@@ -476,6 +603,7 @@ impl TextInput {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         self.preferred_x = None;
+        self.at_row_end = false;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -505,22 +633,24 @@ impl TextInput {
         } else {
             newline_ranges(&self.content)
         };
-        let (line, _) = line_and_column(&ranges, self.cursor_offset());
+        let (line, _) = self.cursor_place(&ranges);
         if to_end { ranges[line].end } else { ranges[line].start }
     }
 
-    fn index_for_position(&self, position: Point<Pixels>) -> usize {
+    /// 押した所の文字の場所と、行の終わりより右か。
+    fn index_for_position(&self, position: Point<Pixels>) -> (usize, bool) {
         if self.content.is_empty() || !self.layout_is_current() {
-            return 0;
+            return (0, false);
         }
         let Some(bounds) = self.last_bounds.as_ref() else {
-            return 0;
+            return (0, false);
         };
         let line_index = self.line_for_y(position.y - bounds.top());
         let (range, line) = &self.last_layout[line_index];
-        let local = line.closest_index_for_x(position.x - bounds.left()).min(range.len());
+        let x = position.x - bounds.left() - self.indent(line_index);
+        let local = line.closest_index_for_x(x).min(range.len());
         let snapped = snap_grapheme(&self.content[range.clone()], local);
-        (range.start + snapped).min(self.content.len())
+        ((range.start + snapped).min(self.content.len()), snapped == range.len())
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -534,6 +664,7 @@ impl TextInput {
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
         self.preferred_x = None;
+        self.at_row_end = false;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -589,6 +720,7 @@ impl TextInput {
         self.content =
             [&self.content[..range.start], text, &self.content[range.end..]].concat().into();
         self.preferred_x = None;
+        self.at_row_end = false;
         range.start..range.start + text.len()
     }
 
@@ -622,9 +754,10 @@ impl TextInput {
                 let from = if line == start_line { start_col } else { 0 };
                 let to = if line == end_line { end_col } else { line_range.len() };
                 let top = bounds.top() + height * line;
+                let left = bounds.left() + self.indent(line);
                 Bounds::from_corners(
-                    point(bounds.left() + shaped.x_for_index(from), top),
-                    point(bounds.left() + shaped.x_for_index(to), top + height),
+                    point(left + shaped.x_for_index(from), top),
+                    point(left + shaped.x_for_index(to), top + height),
                 )
             })
             .collect()
@@ -779,7 +912,8 @@ impl EntityInputHandler for TextInput {
         }
         let line_index = self.line_for_y(local.y);
         let (range, line) = &self.last_layout[line_index];
-        let local_index = line.closest_index_for_x(local.x).min(range.len());
+        let x = local.x - self.indent(line_index);
+        let local_index = line.closest_index_for_x(x).min(range.len());
         let snapped = snap_grapheme(&self.content[range.clone()], local_index);
         Some(self.offset_to_utf16(range.start + snapped))
     }
@@ -791,6 +925,7 @@ struct TextElement {
 
 struct Prepaint {
     lines: Vec<(Range<usize>, ShapedLine)>,
+    indents: Vec<Pixels>,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
 }
@@ -819,6 +954,12 @@ impl Element for TextElement {
             let mut style = Style::default();
             style.size.width = relative(1.).into();
             style.size.height = window.line_height().into();
+            return (window.request_layout(style, [], cx), ());
+        }
+        if let Some(rows) = input.rows() {
+            let mut style = Style::default();
+            style.size.width = relative(1.).into();
+            style.size.height = (window.line_height() * rows.len()).into();
             return (window.request_layout(style, [], cx), ());
         }
         let text = if input.content.is_empty() {
@@ -901,7 +1042,15 @@ impl Element for TextElement {
         } else {
             (input.content.clone(), style.color)
         };
-        let raw_ranges = if input.multiline {
+        let rows = input.rows().filter(|_| input.multiline && !is_placeholder);
+        let indents: Vec<Pixels> = rows
+            .map(|rows| rows.iter().map(|(_, indent)| px(*indent)).collect())
+            .unwrap_or_default();
+        let indent = |line: usize| indents.get(line).copied().unwrap_or_default();
+        let marks = input.decor().filter(|_| !is_placeholder).map_or(&[][..], |d| &d.marks);
+        let raw_ranges: Vec<Range<usize>> = if let Some(rows) = rows {
+            rows.iter().map(|(range, _)| range.clone()).collect()
+        } else if input.multiline {
             wrap_with_font(&text, bounds.size.width.as_f32(), &font, font_size.as_f32(), window)
         } else {
             std::iter::once(0..text.len()).collect()
@@ -924,30 +1073,8 @@ impl Element for TextElement {
                 strikethrough: None,
             };
             // 変換中の文字には下線を引く。
-            let runs: Vec<TextRun> = match &input.marked_range {
-                Some(marked) if !is_placeholder => {
-                    let start = marked.start.clamp(range.start, range.end) - range.start;
-                    let end = marked.end.clamp(range.start, range.end) - range.start;
-                    if start < end {
-                        let underline = Some(UnderlineStyle {
-                            color: Some(run.color),
-                            thickness: px(1.),
-                            wavy: false,
-                        });
-                        [
-                            TextRun { len: start, ..run.clone() },
-                            TextRun { len: end - start, underline, ..run.clone() },
-                            TextRun { len: display.len() - end, ..run },
-                        ]
-                        .into_iter()
-                        .filter(|run| run.len > 0)
-                        .collect()
-                    } else {
-                        vec![run]
-                    }
-                }
-                _ => vec![run],
-            };
+            let marked = input.marked_range.as_ref().filter(|_| !is_placeholder);
+            let runs = styled_runs(&range, run, marks, marked);
             let runs = crate::editor::backslashes(&display, runs);
             let shaped = window.text_system().shape_line(display, font_size, &runs, None);
             let stored_range = if is_placeholder { 0..0 } else { range };
@@ -962,9 +1089,9 @@ impl Element for TextElement {
             } else {
                 let ranges: Vec<Range<usize>> =
                     lines.iter().map(|(range, _)| range.clone()).collect();
-                line_and_column(&ranges, input.cursor_offset())
+                input.cursor_place(&ranges)
             };
-            let x = bounds.left() + lines[line_index].1.x_for_index(col);
+            let x = bounds.left() + indent(line_index) + lines[line_index].1.x_for_index(col);
             let y = bounds.top() + row_height * line_index;
             let caret = Bounds::new(point(x, y), size(px(1.5), row_height));
             (Vec::new(), Some(fill(caret, input.accent)))
@@ -979,8 +1106,9 @@ impl Element for TextElement {
                 let start = selected.start.clamp(range.start, range.end) - range.start;
                 let end = selected.end.clamp(range.start, range.end) - range.start;
                 if start < end || newline_selected {
-                    let x0 = bounds.left() + shaped.x_for_index(start);
-                    let mut x1 = bounds.left() + shaped.x_for_index(end);
+                    let left = bounds.left() + indent(i);
+                    let x0 = left + shaped.x_for_index(start);
+                    let mut x1 = left + shaped.x_for_index(end);
                     if newline_selected {
                         x1 += px(6.);
                     }
@@ -991,7 +1119,7 @@ impl Element for TextElement {
             }
             (quads, None)
         };
-        Prepaint { lines, cursor, selections }
+        Prepaint { lines, indents, cursor, selections }
     }
 
     fn paint(
@@ -1010,9 +1138,12 @@ impl Element for TextElement {
             window.paint_quad(selection);
         }
         let lines = std::mem::take(&mut prepaint.lines);
+        let indents = std::mem::take(&mut prepaint.indents);
         let height = window.line_height();
         for (i, (_, line)) in lines.iter().enumerate() {
-            let origin = point(bounds.left(), bounds.top() + height * i);
+            let indent = indents.get(i).copied().unwrap_or_default();
+            let origin = point(bounds.left() + indent, bounds.top() + height * i);
+            let _ = line.paint_background(origin, height, gpui::TextAlign::Left, None, window, cx);
             let _ = line.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
         }
         if focus.is_focused(window)
@@ -1025,6 +1156,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _| {
             input.last_font = Some((style.font(), font_size));
             input.last_layout = lines;
+            input.last_indents = indents;
             input.last_content = input.content.clone();
             input.last_bounds = Some(bounds);
             input.last_line_height = height;
@@ -1035,8 +1167,14 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("text-input")
             .w_full()
             .overflow_hidden()
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                if !inside {
+                    this.set_hovered(None, cx);
+                }
+            }))
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
@@ -1072,6 +1210,45 @@ impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+/// `line` の範囲の文字を、色・太さ・変換中の下線ごとに分ける。
+fn styled_runs(
+    line: &Range<usize>,
+    base: TextRun,
+    marks: &[Mark],
+    composing: Option<&Range<usize>>,
+) -> Vec<TextRun> {
+    let mut cuts = vec![line.start, line.end];
+    for range in marks.iter().map(|mark| &mark.range).chain(composing) {
+        cuts.extend([range.start, range.end].map(|at| at.clamp(line.start, line.end)));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.len() < 2 {
+        return vec![base];
+    }
+    cuts.windows(2)
+        .map(|two| {
+            let at = two[0];
+            let mut run = TextRun { len: two[1] - at, ..base.clone() };
+            // 重なったときは、後の印を重ねる。
+            for mark in marks.iter().filter(|mark| mark.range.contains(&at)) {
+                if let Some(color) = mark.color {
+                    run.color = color.into();
+                }
+                if mark.bold {
+                    run.font.weight = FontWeight::BOLD;
+                }
+                run.background_color = mark.back.map(Into::into).or(run.background_color);
+            }
+            if composing.is_some_and(|range| range.contains(&at)) {
+                run.underline =
+                    Some(UnderlineStyle { color: Some(run.color), thickness: px(1.), wavy: false });
+            }
+            run
+        })
+        .collect()
 }
 
 /// 改行だけで行の範囲を分ける。必ず1行以上を返す。
@@ -1311,6 +1488,29 @@ mod tests {
         let (snapped, moved) = vertical_move(&joined, &ranges, joined.len(), false, 5., |_, _| 4);
         assert!(moved);
         assert!(snapped == 0 || snapped == family.len());
+    }
+
+    #[test]
+    fn runs_follow_marks_and_composition() {
+        let base = TextRun {
+            len: 6,
+            font: gpui::font("x"),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let red = gpui::rgb(0xff0000);
+        let mark = |range, bold| Mark { range, color: Some(red), bold, back: None, id: None };
+        let runs = styled_runs(&(2..8), base.clone(), &[mark(0..4, true), mark(5..6, false)], None);
+        let shown: Vec<_> =
+            runs.iter().map(|run| (run.len, run.font.weight == FontWeight::BOLD)).collect();
+        assert_eq!(shown, [(2, true), (1, false), (1, false), (2, false)]);
+        assert_eq!(runs[2].color, red.into());
+        let runs = styled_runs(&(2..8), base.clone(), &[], Some(&(3..5)));
+        assert_eq!(runs.iter().map(|run| run.len).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(runs[1].underline.is_some());
+        assert_eq!(styled_runs(&(4..4), base, &[], None).len(), 1);
     }
 
     #[test]

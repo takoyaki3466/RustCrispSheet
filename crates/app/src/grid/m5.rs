@@ -1254,11 +1254,12 @@ impl WorkspaceState {
             return;
         }
         let cell = self.editing.as_ref().map_or_else(|| self.active_cell(), |e| e.cell);
-        let sheet = self.doc().active_sheet;
+        // ほかのシートを見ている間も、数式のあるシートで調べる。
+        let sheet = self.editing.as_ref().map_or_else(|| self.doc().active_sheet, |e| e.sheet);
         let mut items = Vec::new();
         let mut notes = Vec::new();
 
-        if cursor == text.len() && !text.contains('(') {
+        if cursor == text.len() && !text.contains('(') && !self.is_peeking() {
             for guess in self.guesses_for(cell) {
                 if guess.formula.len() > text.len()
                     && guess.formula.is_char_boundary(text.len())

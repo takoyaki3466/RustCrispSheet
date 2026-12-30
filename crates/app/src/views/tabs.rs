@@ -124,10 +124,12 @@ impl Root {
             )
     }
 
-    fn show_sheet(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_sheet(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.renaming_sheet = None;
         if self.workspace.is_editing() && self.workspace.doc().active_sheet == index {
             // 今のシートを押しただけなら、打っている内容に触れない。
+        } else if self.peek_sheet(index, window, cx) {
+            // 数式を打っている途中なら、参照を選べるように編集を続ける。
         } else if let Err(err) = self.workspace.switch_sheet(index) {
             self.workspace.set_error(err.to_string());
         } else {

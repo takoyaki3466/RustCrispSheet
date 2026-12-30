@@ -10,6 +10,7 @@ pub mod m4;
 pub mod m5;
 pub mod m6;
 mod paint;
+pub mod pointing;
 pub mod sections;
 pub mod state;
 mod state_m4;
@@ -23,20 +24,22 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Div, Entity, FocusHandle, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent, actions,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, actions,
     canvas, div, prelude::*, px,
 };
-use table_editor_core::address::Pos;
+use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use table_editor_core::refs::Shape;
 use table_editor_core::{Area, Axis, ChartId};
 
 use crate::grid::document::VisibleCache;
 use crate::grid::fill::autofill_target;
 use crate::grid::geometry::{
-    COL_HEADER_HEIGHT, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, HitTarget, ROW_HEADER_WIDTH,
-    SCROLLBAR_SIZE, hit_test_view, scroll_extent_view, scrollbar_thumb,
+    COL_HEADER_HEIGHT, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, GridRect, HitTarget,
+    ROW_HEADER_WIDTH, SCROLLBAR_SIZE, hit_test_view, scroll_extent_view, scrollbar_thumb,
 };
 use crate::grid::m6::{ChartBox, ChartCache, Grip};
 use crate::grid::paint::{PaintContext, paint_grid};
+use crate::grid::pointing::Frame;
 use crate::grid::state::{EditOrigin, WorkspaceState};
 use crate::input::TextInput;
 use crate::theme::Theme;
@@ -173,6 +176,10 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// 枠の縁と角の、つかめる幅。
+const FRAME_EDGE: f32 = 4.;
+const FRAME_CORNER: f32 = 6.;
+
 /// マウスでドラッグ中の種類。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum DragMode {
@@ -201,6 +208,17 @@ pub enum DragMode {
         from: ChartBox,
         start_x: f32,
         start_y: f32,
+    },
+    /// 数式に入れる参照を選んでいる。
+    PointCells,
+    PointRows,
+    PointCols,
+    /// 数式の参照の枠を動かしている。`corner` は、つかんだ角が右か、下か。
+    Frame {
+        spot: usize,
+        shape: Shape,
+        corner: Option<(bool, bool)>,
+        start: Pos,
     },
     VScrollbar {
         start_y: f32,
@@ -270,25 +288,25 @@ impl GridInteraction {
     }
 
     pub fn ensure_active_visible(&self, ws: &mut WorkspaceState) {
-        let (w, h) = self.content_size();
-        let frozen = ws.current_frozen();
-        let hidden = ws.hidden_index().clone();
-        let view = ws.doc_mut().sheet_view_mut();
-        let active = view.selection.active;
-        view.sizes.ensure_visible_view(active, &mut view.scroll, frozen, &hidden, w, h);
+        let active = ws.active_cell();
+        self.ensure_visible(ws, active);
     }
 
     /// Shift による範囲拡張のときは、伸びた先の端を見えるようにする。
     pub fn ensure_focus_visible(&self, ws: &mut WorkspaceState) {
+        let focus = ws.doc().sheet_view().selection.focus;
+        self.ensure_visible(ws, focus);
+    }
+
+    pub fn ensure_visible(&self, ws: &mut WorkspaceState, pos: Pos) {
         let (w, h) = self.content_size();
         let frozen = ws.current_frozen();
         let hidden = ws.hidden_index().clone();
         let view = ws.doc_mut().sheet_view_mut();
-        let focus = view.selection.focus;
-        view.sizes.ensure_visible_view(focus, &mut view.scroll, frozen, &hidden, w, h);
+        view.sizes.ensure_visible_view(pos, &mut view.scroll, frozen, &hidden, w, h);
     }
 
-    fn local_xy(&self, position: gpui::Point<Pixels>) -> (f32, f32, f32, f32) {
+    fn local_xy(&self, position: Point<Pixels>) -> (f32, f32, f32, f32) {
         let b = self.bounds.get();
         let x = (position.x - b.origin.x).as_f32();
         let y = (position.y - b.origin.y).as_f32();
@@ -317,6 +335,110 @@ impl GridInteraction {
                 (left..left + width).contains(&x) && (top..top + height).contains(&y) && !covered;
             inside.then(|| (*id, Grip::at(x - left, y - top, width, height), place))
         })
+    }
+
+    /// 参照を選ぶために押した所。列や行の幅を変える所も、見出しとして扱う。
+    pub fn reference_target(&self, ws: &WorkspaceState, at: Point<Pixels>) -> HitTarget {
+        let (x, y, width, height) = self.local_xy(at);
+        let view = ws.doc().sheet_view();
+        let away = Area::cell(Pos::new(MAX_ROWS, MAX_COLUMNS));
+        let (frozen, hidden) = (ws.current_frozen(), ws.hidden_index());
+        let target = hit_test_view(
+            &view.sizes,
+            view.scroll,
+            away,
+            frozen,
+            hidden,
+            None,
+            width,
+            height,
+            x,
+            y,
+        );
+        let under = self.cell_at(ws, at);
+        match target {
+            HitTarget::ColResize(_) => HitTarget::ColHeader(under.column),
+            HitTarget::RowResize(_) => HitTarget::RowHeader(under.row),
+            HitTarget::FillHandle => HitTarget::Cell(under),
+            target => target,
+        }
+    }
+
+    /// その場所のセル。表の外なら、一番近い端のセル。
+    pub fn cell_at(&self, ws: &WorkspaceState, at: Point<Pixels>) -> Pos {
+        let (x, y, ..) = self.local_xy(at);
+        let (w, h) = self.content_size();
+        let view = ws.doc().sheet_view();
+        let (frozen, hidden) = (ws.current_frozen(), ws.hidden_index());
+        let column = view.sizes.col_at_local_x(x - ROW_HEADER_WIDTH, view.scroll.x, frozen, w);
+        let top = y - COL_HEADER_HEIGHT;
+        Pos::new(view.sizes.row_at_local_y(top, view.scroll.y, frozen, hidden, h), column)
+    }
+
+    /// 押した所にある参照の枠と、つかんだ角。重なっていれば、後の参照を先に見る。
+    pub fn frame_at(
+        &self,
+        ws: &WorkspaceState,
+        frames: &[Frame],
+        at: Point<Pixels>,
+    ) -> Option<(Frame, Option<(bool, bool)>)> {
+        let (x, y, ..) = self.local_xy(at);
+        let (w, h) = self.content_size();
+        let (x, y) = (x - ROW_HEADER_WIDTH, y - COL_HEADER_HEIGHT);
+        if !(0. ..w).contains(&x) || !(0. ..h).contains(&y) {
+            return None;
+        }
+        frames.iter().rev().find_map(|frame| {
+            let rect = self.area_rect(ws, frame.area());
+            let (left, top) = (rect.x - ROW_HEADER_WIDTH, rect.y - COL_HEADER_HEIGHT);
+            let (right, bottom) = (left + rect.width, top + rect.height);
+            let near = |a: f32, b: f32, reach: f32| (a - b).abs() <= reach;
+            let across = near(x, left, FRAME_CORNER) || near(x, right, FRAME_CORNER);
+            let down = near(y, top, FRAME_CORNER) || near(y, bottom, FRAME_CORNER);
+            if across && down {
+                let corner = (near(x, right, FRAME_CORNER), near(y, bottom, FRAME_CORNER));
+                return Some((*frame, Some(corner)));
+            }
+            let (inside_x, inside_y) = ((left..right).contains(&x), (top..bottom).contains(&y));
+            let side = near(x, left, FRAME_EDGE) || near(x, right, FRAME_EDGE);
+            let level = near(y, top, FRAME_EDGE) || near(y, bottom, FRAME_EDGE);
+            (side && inside_y || level && inside_x).then_some((*frame, None))
+        })
+    }
+
+    /// 範囲の、表の画面での位置。画面の外にはみ出すこともある。
+    pub fn area_rect(&self, ws: &WorkspaceState, area: Area) -> GridRect {
+        let (w, h) = self.content_size();
+        let view = ws.doc().sheet_view();
+        let (sizes, frozen, hidden) = (&view.sizes, ws.current_frozen(), ws.hidden_index());
+        let (_, fw) = sizes.frozen_cols_layout(frozen, w);
+        let (_, fh) = sizes.frozen_rows_layout(frozen, hidden, h);
+        let across = |column: u32| {
+            let offset = sizes.col_offset(column);
+            if column <= frozen.columns {
+                offset as f32
+            } else {
+                fw + (offset - sizes.col_offset(frozen.columns + 1) - view.scroll.x) as f32
+            }
+        };
+        let down = |row: u32| {
+            let offset = sizes.row_offset_visible(row, hidden);
+            if row <= frozen.rows {
+                offset as f32
+            } else {
+                fh + (offset - sizes.row_offset_visible(frozen.rows + 1, hidden) - view.scroll.y)
+                    as f32
+            }
+        };
+        let last_height =
+            if hidden.contains(area.last.row) { 0. } else { sizes.row_height(area.last.row) };
+        let (left, top) = (across(area.first.column), down(area.first.row));
+        GridRect {
+            x: ROW_HEADER_WIDTH + left,
+            y: COL_HEADER_HEIGHT + top,
+            width: across(area.last.column) + sizes.col_width(area.last.column) - left,
+            height: down(area.last.row) + last_height - top,
+        }
     }
 
     pub fn on_mouse_down(
@@ -524,7 +646,12 @@ impl GridInteraction {
         let (cw, ch) = self.content_size();
         let first_visible = self.first_visible_pos(ws);
         match self.drag.clone() {
-            DragMode::None => false,
+            // 数式の参照は、画面の側で扱う。
+            DragMode::None
+            | DragMode::PointCells
+            | DragMode::PointRows
+            | DragMode::PointCols
+            | DragMode::Frame { .. } => false,
             DragMode::SelectCells => {
                 let (col, row) = {
                     let view = ws.doc().sheet_view();
@@ -697,6 +824,12 @@ impl GridInteraction {
     }
 }
 
+/// 表のセルの上に重ねるもの。
+pub struct Layers {
+    pub charts: Vec<AnyElement>,
+    pub frames: Vec<Frame>,
+}
+
 /// 編集欄の1行の高さ。
 const EDIT_LINE: f32 = 20.;
 
@@ -708,7 +841,7 @@ pub fn render_grid_canvas(
     grid_focus: &FocusHandle,
     cell_input: &Entity<TextInput>,
     theme: Theme,
-    charts: Vec<AnyElement>,
+    Layers { charts, frames }: Layers,
     cx: &mut App,
 ) -> Div {
     let doc = ws.doc();
@@ -740,6 +873,7 @@ pub fn render_grid_canvas(
             && matches!(e.origin, EditOrigin::Overwrite | EditOrigin::InCell)
     });
     let is_editing_in_cell = editing_in_cell.is_some();
+    let is_peeking = ws.is_peeking();
 
     let mut pending = BTreeMap::new();
     for item in &ws.pending_commits {
@@ -776,6 +910,8 @@ pub fn render_grid_canvas(
                 hidden: &hidden_for_paint,
                 theme,
                 fill_preview,
+                frames: &frames,
+                is_peeking,
                 marquee,
                 find_matches: &find_matches,
                 dragging_vbar,

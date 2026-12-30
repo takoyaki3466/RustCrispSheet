@@ -27,6 +27,7 @@ use crate::grid::m4::{
 };
 use crate::grid::m5::{CheckPanel, ConditionPanel, FIELDS, GuessCache, Suggest, enter_text};
 use crate::grid::m6::ChartBox;
+use crate::grid::pointing::Pointing;
 use crate::grid::style_ui::{
     next_visible_row, selection_extended_for_merges, selection_for_cell, step_arrow_target,
 };
@@ -145,6 +146,10 @@ pub struct EditState {
     pub error: Option<String>,
     /// 入力規則に合わないことを確かめた文字。もう一度確定すれば、そのまま入れる。
     pub warned: Option<String>,
+    /// 表から入れて、まだ選び直せる参照。
+    pub pointing: Option<Pointing>,
+    /// 途中で、ほかのシートを見に行った。終わると元のシートへ戻る。
+    pub peeking: bool,
 }
 
 /// 編集中に押されたキーの結果。
@@ -642,12 +647,18 @@ impl WorkspaceState {
     }
 
     pub fn move_arrow(&mut self, dir: MoveDir, shift: bool, ctrl: bool) {
+        let sel = self.doc().sheet_view().selection;
+        let base = if shift { sel.focus } else { sel.active };
+        let target = self.arrow_target(base, dir, ctrl);
+        self.select_cell(target, shift);
+    }
+
+    /// `base` から矢印で移る先。隠した行と列は飛ばす。
+    pub(super) fn arrow_target(&mut self, base: Pos, dir: MoveDir, ctrl: bool) -> Pos {
         self.ensure_hidden_rows_sync();
         let hidden = self.hidden_cache.index.arc();
         let doc = self.doc();
         let sheet = doc.active_sheet;
-        let sel = doc.sheet_view().selection;
-        let base = if shift { sel.focus } else { sel.active };
         let target = if ctrl {
             doc.read_book(|b| ctrl_jump_visible(b, sheet, base, dir, &hidden)).unwrap_or(base)
         } else {
@@ -661,8 +672,7 @@ impl WorkspaceState {
                     }
                 })
         };
-        let target = self.skip_hidden_columns(target, base, dir);
-        self.select_cell(target, shift);
+        self.skip_hidden_columns(target, base, dir)
     }
 
     /// 横に動くときに、隠した列を飛ばす。先がすべて隠れていれば、動かない。
@@ -818,6 +828,8 @@ impl WorkspaceState {
             composing: false,
             error: None,
             warned: None,
+            pointing: None,
+            peeking: false,
         });
         self.suggest = None;
         self.selected_chart = None;
@@ -830,6 +842,7 @@ impl WorkspaceState {
             edit.text = text;
             edit.composing = composing;
             edit.error = None;
+            edit.pointing = None;
             return;
         }
         self.select_chart(None);
@@ -845,6 +858,8 @@ impl WorkspaceState {
             composing,
             error: None,
             warned: None,
+            pointing: None,
+            peeking: false,
         });
     }
 
@@ -919,6 +934,7 @@ impl WorkspaceState {
         match result {
             None => {
                 // 裏でブックを使っているため、打った文字を捨てずに保留し、後で反映する。
+                self.return_from_peek(&edit);
                 self.pending_commits.push(PendingCommit {
                     doc_id: edit.doc_id,
                     sheet: edit.sheet,
@@ -931,6 +947,7 @@ impl WorkspaceState {
             }
             Some(Ok(info)) => {
                 self.editing = None;
+                self.return_from_peek(&edit);
                 self.clear_notice();
                 if let Some(info) = info {
                     self.set_info(info);
@@ -981,6 +998,8 @@ impl WorkspaceState {
                             composing: false,
                             error: Some(msg.clone()),
                             warned: None,
+                            pointing: None,
+                            peeking: false,
                         });
                     } else {
                         // ほかのセルを編集中なので割り込まず、打った内容を知らせに残す。
@@ -1004,7 +1023,9 @@ impl WorkspaceState {
     pub fn cancel_edit(&mut self) {
         self.suggest = None;
         // 断った理由は、入力をやめたら要らない。
-        if self.editing.take().is_some_and(|edit| edit.error.is_some()) {
+        let Some(edit) = self.editing.take() else { return };
+        self.return_from_peek(&edit);
+        if edit.error.is_some() {
             self.clear_notice();
         }
     }

@@ -119,6 +119,10 @@ impl Root {
     pub(crate) fn settle_panel(&mut self, cx: &mut Context<Self>) {
         self.settle_history(cx);
         self.settle_macros(cx);
+        // 数式を打ちながらほかのシートを見ている間は、操作盤を元のシートのまま残す。
+        if self.workspace.is_peeking() {
+            return;
+        }
         self.settle_breakdown();
         match self.workspace.close_stale_panels() {
             // 別のシートへ移ったら、そのシートの規則を出し直す。

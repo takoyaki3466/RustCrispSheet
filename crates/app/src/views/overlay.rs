@@ -32,6 +32,11 @@ impl Root {
     /// 選んでいるセルの、表の部品の左上からの場所。画面の外なら `None`。
     fn active_rect(&self) -> Option<GridRect> {
         let (w, h) = self.grid.content_size();
+        // 数式のあるシートを離れている間は、表の上端に出す。
+        if self.workspace.is_peeking() {
+            let height = COL_HEADER_HEIGHT + 1.;
+            return Some(GridRect { x: ROW_HEADER_WIDTH, y: 0., width: 120., height });
+        }
         let view = self.workspace.doc().sheet_view();
         view.sizes.cell_rect_view(
             self.workspace.active_cell(),
@@ -278,12 +283,7 @@ impl Root {
         if ws.suggest.is_some() || edit.composing {
             return None;
         }
-        let input = if edit.origin == EditOrigin::FormulaBar {
-            &self.formula_input
-        } else {
-            &self.cell_input
-        };
-        let view = input.read(cx);
+        let view = self.editor(edit).read(cx);
         if view.is_composing() {
             return None;
         }
@@ -366,6 +366,7 @@ impl Root {
         let theme = self.theme;
         let ws = &self.workspace;
         let mut layers = Vec::new();
+        layers.extend(self.region_tip());
         let Some(rect) = self.active_rect() else { return layers };
         let (w, h) = self.grid.content_size();
         let (right, bottom) = (ROW_HEADER_WIDTH + w, COL_HEADER_HEIGHT + h);

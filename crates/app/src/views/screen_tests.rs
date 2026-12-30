@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use gpui::{
     AnyWindowHandle, App, AsyncApp, Entity, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, PlatformInput, Window, point, px, size,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, Window, point, px, size,
 };
 use table_editor_core::address::Pos;
-use table_editor_core::sort;
+use table_editor_core::{Area, sort};
 
 use super::history::VersionUse;
 use super::{EDGE, HEADER, PANEL, RAIL, Root};
@@ -48,16 +48,81 @@ impl Screen {
     }
 
     fn click_with(&mut self, button: MouseButton, x: f32, y: f32) {
-        let (position, modifiers) = (point(px(x), px(y)), Modifiers::default());
+        self.mouse(button, Modifiers::default(), 1, &[(x, y)]);
+    }
+
+    /// `path` の始めで押し、順に動かして、終わりで離す。
+    fn mouse(
+        &mut self,
+        button: MouseButton,
+        modifiers: Modifiers,
+        click_count: usize,
+        path: &[(f32, f32)],
+    ) {
+        let at = |(x, y): (f32, f32)| point(px(x), px(y));
+        let (start, end) = (at(path[0]), at(path[path.len() - 1]));
         let down =
-            MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false };
-        let up = MouseUpEvent { button, position, modifiers, click_count: 1 };
-        for event in [PlatformInput::MouseDown(down), PlatformInput::MouseUp(up)] {
-            self.window
-                .update(&mut self.cx, |_, window, cx| window.dispatch_event(event, cx))
-                .unwrap();
-            self.draw();
+            MouseDownEvent { button, position: start, modifiers, click_count, first_mouse: false };
+        self.event(PlatformInput::MouseDown(down));
+        for &position in &path[1..] {
+            let (position, pressed_button) = (at(position), Some(button));
+            self.event(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button,
+                modifiers,
+            }));
         }
+        self.event(PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: end,
+            modifiers,
+            click_count,
+        }));
+    }
+
+    fn hover(&mut self, x: f32, y: f32) {
+        self.event(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(x), px(y)),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }));
+    }
+
+    fn event(&mut self, event: PlatformInput) {
+        self.window.update(&mut self.cx, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+        self.draw();
+    }
+
+    /// 範囲の、窓の中での左上と右下。
+    fn edges(&mut self, area: &str) -> [(f32, f32); 2] {
+        let area = Area::parse(area).unwrap();
+        self.with(|root, _| {
+            let rect = root.grid.area_rect(&root.workspace, area);
+            let origin = root.grid.bounds.get().origin;
+            let (x, y) = (origin.x.as_f32() + rect.x, origin.y.as_f32() + rect.y);
+            [(x, y), (x + rect.width, y + rect.height)]
+        })
+    }
+
+    fn middle(&mut self, area: &str) -> (f32, f32) {
+        let [(left, top), (right, bottom)] = self.edges(area);
+        ((left + right) / 2., (top + bottom) / 2.)
+    }
+
+    /// 表のセルを、順に押したまま通る。
+    fn pick(&mut self, held: Modifiers, click_count: usize, cells: &[&str]) {
+        let path: Vec<_> = cells.iter().map(|cell| self.middle(cell)).collect();
+        self.mouse(MouseButton::Left, held, click_count, &path);
+    }
+
+    fn typed(&mut self) -> String {
+        self.with(|root, cx| {
+            let edit = root.workspace.editing.as_ref().expect("打っていない");
+            for input in [&root.cell_input, &root.formula_input] {
+                assert_eq!(input.read(cx).text(), edit.text);
+            }
+            edit.text.clone()
+        })
     }
 
     /// 機能の列を、マウスで押す。
@@ -201,6 +266,206 @@ fn keys_and_panels_work_on_the_screen() {
     });
 }
 
+/// R1：マウスとキーのどちらでも、数式にセル参照を入れられる。
+#[test]
+fn references_are_picked_on_the_screen() {
+    on_screen(1280., 800., |s| {
+        fill_sample(s);
+        formula_with_the_mouse(s);
+        formula_with_the_keys(s);
+        marks_change_with_f4(s);
+        frames_change_the_formula(s);
+        region_and_own_cell(s);
+        references_to_another_sheet(s);
+    });
+}
+
+/// 売上（B）と件数（C）の表。C4 は空。
+fn fill_sample(s: &mut Screen) {
+    let rows = [
+        ["売上", "件数"],
+        ["3200", "12"],
+        ["1800", "8"],
+        ["2600", ""],
+        ["2900", "11"],
+        ["1700", "6"],
+    ];
+    s.with(|root, _| {
+        for (row, cells) in rows.iter().enumerate() {
+            for (column, text) in cells.iter().enumerate() {
+                root.workspace.select_cell(Pos::new(row as u32 + 1, column as u32 + 2), false);
+                root.workspace.on_input_changed((*text).to_owned(), false, false);
+                root.workspace.commit_edit().unwrap();
+            }
+        }
+    });
+    s.draw();
+}
+
+const NONE: Modifiers =
+    Modifiers { control: false, alt: false, shift: false, platform: false, function: false };
+const CTRL: Modifiers = Modifiers { control: true, ..NONE };
+const SHIFT: Modifiers = Modifiers { shift: true, ..NONE };
+
+fn formula_with_the_mouse(s: &mut Screen) {
+    s.pick(NONE, 1, &["E2"]);
+    s.keys("= s u m (");
+    s.pick(NONE, 1, &["B2", "B4", "B6"]);
+    assert_eq!(s.typed(), "=sum(B2:B6");
+    // 入れた直後は、選び直すと置き換わる。
+    s.pick(NONE, 1, &["B3"]);
+    assert_eq!(s.typed(), "=sum(B3");
+    s.pick(SHIFT, 1, &["B6"]);
+    assert_eq!(s.typed(), "=sum(B3:B6");
+    s.pick(CTRL, 1, &["C2", "C3"]);
+    assert_eq!(s.typed(), "=sum(B3:B6,C2:C3");
+    s.keys(") / c o u n t (");
+    // ダブルクリックで、空のセルの手前まで広がる。
+    s.pick(NONE, 1, &["C2"]);
+    s.pick(NONE, 2, &["C2"]);
+    assert_eq!(s.typed(), "=sum(B3:B6,C2:C3)/count(C2:C3");
+    s.keys(") enter");
+    assert_eq!(s.text(2, 5), "=SUM(B3:B6,C2:C3)/COUNT(C2:C3)");
+    // 参照が入らない所で押したら、確定して移る。
+    s.pick(NONE, 1, &["E3"]);
+    s.keys("= 1");
+    s.pick(NONE, 1, &["B2"]);
+    assert_eq!((s.text(3, 5).as_str(), s.cell()), ("=1", Pos::new(2, 2)));
+    // 行と列の見出し。
+    s.pick(NONE, 1, &["E3"]);
+    s.keys("= s u m (");
+    let ((x, _), (_, y)) = (s.middle("B1"), s.middle("A3"));
+    let grid = s.edges("A1:A1")[0];
+    s.click(x, grid.1 - 10.);
+    assert_eq!(s.typed(), "=sum(B:B");
+    s.click(grid.0 - 10., y);
+    assert_eq!(s.typed(), "=sum(3:3");
+    s.keys("escape");
+    assert_eq!(s.text(3, 5), "=1");
+}
+
+fn formula_with_the_keys(s: &mut Screen) {
+    s.pick(NONE, 1, &["D2"]);
+    s.keys("= s u m ( left left");
+    assert_eq!(s.typed(), "=sum(B2");
+    s.keys("ctrl-shift-down");
+    assert_eq!(s.typed(), "=sum(B2:B6");
+    s.keys(") / c o u n t ( left shift-down shift-down shift-down shift-down )");
+    assert_eq!(s.typed(), "=sum(B2:B6)/count(C2:C6)");
+    // 参照が入らない所の左右は、文字の中を動く。
+    s.keys("left right enter");
+    assert_eq!((s.text(2, 4).as_str(), s.cell()), ("=SUM(B2:B6)/COUNT(C2:C6)", Pos::new(3, 4)));
+    // 矢印で選んでいる間の Tab は、確定する。
+    // 「=」だけのときは推測した数式の候補が出て、上下はそちらを選ぶ。
+    s.keys("= 2 * up tab");
+    assert_eq!((s.text(3, 4).as_str(), s.cell()), ("=2*D2", Pos::new(3, 5)));
+}
+
+fn marks_change_with_f4(s: &mut Screen) {
+    s.pick(NONE, 1, &["E4"]);
+    s.keys("= 1 + left");
+    assert_eq!(s.typed(), "=1+D4");
+    for marks in ["$D$4", "D$4", "$D4", "D4", "$D$4"] {
+        s.keys("f4");
+        assert_eq!(s.typed(), format!("=1+{marks}"));
+    }
+    // 続けて選び直せる。
+    s.keys("up");
+    assert_eq!(s.typed(), "=1+D3");
+    s.keys("escape");
+}
+
+fn frames_change_the_formula(s: &mut Screen) {
+    s.pick(NONE, 1, &["E5"]);
+    s.keys("= s u m ( left left left f4 ) * 2");
+    assert_eq!(s.typed(), "=sum($B$5)*2");
+    // 縁をつかんで動かす。`$` は残る。
+    let [(left, top), _] = s.edges("B5");
+    let (x, y) = s.middle("B5");
+    let (to_x, to_y) = s.middle("C3");
+    let from = (left + 20., top - 2.);
+    s.mouse(MouseButton::Left, NONE, 1, &[from, (x, y), (to_x, to_y)]);
+    assert_eq!(s.typed(), "=sum($C$3)*2");
+    let held = s.with(|root, cx| root.cell_input.read(cx).selected_range());
+    assert_eq!(held, 5..9);
+    // 角をつかんで広げる。
+    let [_, corner] = s.edges("C3");
+    let to = s.middle("C6");
+    s.mouse(MouseButton::Left, NONE, 1, &[(corner.0 - 1., corner.1 - 1.), to]);
+    assert_eq!(s.typed(), "=sum($C$3:$C$6)*2");
+    // 数式の参照に重ねると、表の枠を強調する。
+    let (width, _) = s.size();
+    let strong =
+        |s: &mut Screen| s.with(|root, cx| root.formula_input.read(cx).hovered().is_some());
+    let mut seen = false;
+    for step in 0..40 {
+        s.hover(EDGE * 2. + RAIL + 110. + step as f32 * 5., HEADER + 19.);
+        seen |= strong(s);
+    }
+    assert!(seen);
+    s.hover(width / 2., 400.);
+    assert!(!strong(s));
+    s.keys("enter");
+    assert_eq!(s.text(5, 5), "=SUM($C$3:$C$6)*2");
+}
+
+fn region_and_own_cell(s: &mut Screen) {
+    s.pick(NONE, 1, &["E6"]);
+    s.keys("= s u m (");
+    s.pick(NONE, 1, &["C2", "C6"]);
+    let parts = s.with(|root, _| root.region_parts());
+    assert_eq!(parts, ["件数", "5 行 × 1 列", "数値 4 個", "空 1 個"]);
+    assert!(!s.with(|root, _| root.own_reference));
+    s.pick(NONE, 1, &["B6", "E7"]);
+    assert!(s.with(|root, _| root.own_reference));
+    s.keys(")");
+    assert!(s.with(|root, _| root.region_parts().is_empty() && root.own_reference));
+    s.keys("escape");
+    assert!(!s.with(|root, _| root.own_reference));
+}
+
+fn references_to_another_sheet(s: &mut Screen) {
+    s.with(|root, _| {
+        root.workspace.add_sheet().unwrap();
+        root.workspace.switch_sheet(0).unwrap();
+    });
+    s.draw();
+    let names: Vec<String> = s.with(|root, _| {
+        root.workspace.doc().read_book(|b| b.sheet_names().map(str::to_owned).collect()).unwrap()
+    });
+    let show = |s: &mut Screen, index: usize| {
+        let root = s.root.clone();
+        s.window
+            .update(&mut s.cx, |_, window, cx| {
+                root.update(cx, |root, cx| root.show_sheet(index, window, cx));
+            })
+            .unwrap();
+        s.draw();
+    };
+    s.pick(NONE, 1, &["F2"]);
+    s.keys("= 1 +");
+    show(s, 1);
+    assert_eq!(s.typed(), "=1+");
+    s.pick(NONE, 1, &["B2", "B3"]);
+    assert_eq!(s.typed(), format!("=1+{}!B2:B3", names[1]));
+    s.keys("down");
+    assert_eq!(s.typed(), format!("=1+{}!B3", names[1]));
+    s.keys("+");
+    show(s, 0);
+    s.pick(NONE, 1, &["B2"]);
+    show(s, 1);
+    s.keys("enter");
+    // 確定すると、元のシートへ戻る。
+    assert_eq!(s.with(|root, _| root.workspace.doc().active_sheet), 0);
+    assert_eq!(s.text(2, 6), format!("=1+{}!B3+B2", names[1]));
+    assert_eq!(s.cell(), Pos::new(3, 6));
+    // 参照が入らない所で押しても、元のシートへ戻る。
+    s.keys("= 2");
+    show(s, 1);
+    s.pick(NONE, 1, &["A1"]);
+    assert_eq!((s.text(3, 6).as_str(), s.cell()), ("=2", Pos::new(3, 6)));
+}
+
 /// 最小の窓と広い窓の両方で、すべての操作盤を描き、機能の列と表に届く。
 #[test]
 fn narrow_and_wide_windows_reach_everything() {
@@ -248,7 +513,7 @@ fn up_and_down_commit_one_line(s: &mut Screen) {
     s.keys("f2 left 9 down");
     assert_eq!((s.text(1, 2).as_str(), s.cell()), ("192", Pos::new(2, 2)));
     // 誤った数式は確定せず、打った文字を残す。
-    s.keys("= 1 + down");
+    s.keys("= 1 + ) down");
     assert_eq!(s.cell(), Pos::new(2, 2));
     assert!(s.with(|root, _| root.workspace.is_editing()));
     s.keys("escape");
@@ -696,7 +961,8 @@ fn functions_and_suggestions_work_on_the_screen() {
             s.with(|root, cx| root.active_argument_hint(cx).map(|(h, i)| (h.name, i))),
             Some(("SUMIF", Some(2)))
         );
-        s.keys("left left");
+        // 引数が空のままだと、左は参照を選ぶ。
+        s.keys("1 left left left");
         assert_eq!(
             s.with(|root, cx| root.active_argument_hint(cx).map(|(h, i)| (h.name, i))),
             Some(("SUMIF", Some(1)))

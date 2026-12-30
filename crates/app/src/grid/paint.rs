@@ -19,6 +19,7 @@ use crate::grid::geometry::{
     ROW_HEADER_WIDTH, RowLayoutItem, SCROLLBAR_SIZE, ScrollState, SheetSizes, scroll_extent_view,
     scrollbar_thumb,
 };
+use crate::grid::pointing::Frame;
 use crate::grid::style_ui::{
     center_across_span, font_size_px, overflow_hashes, readable_text_on, resolve_cell_text_color,
     rounded_to_fit, text_spill_last_col,
@@ -42,6 +43,10 @@ pub struct PaintContext<'a> {
     pub hidden: &'a HiddenIndex,
     pub theme: Theme,
     pub fill_preview: Option<Area>,
+    /// 打っている数式の参照。
+    pub frames: &'a [Frame],
+    /// 数式のあるシートを離れているので、選んだセルを見せない。
+    pub is_peeking: bool,
     pub marquee: Option<Area>,
     pub find_matches: &'a [Pos],
     pub dragging_vbar: bool,
@@ -627,7 +632,8 @@ fn paint_pane(
         .and_then(|ca| ca.merges.iter().copied().find(|m| m.contains(ctx.selection.active)))
         .unwrap_or_else(|| Area::cell(ctx.selection.active));
     let active_bounds = pane.area_bounds(active_area, ctx.sizes, ctx.scroll, ctx.hidden);
-    if let Some(sel_bounds) = pane.area_bounds(sel_area, ctx.sizes, ctx.scroll, ctx.hidden) {
+    let sel_bounds = pane.area_bounds(sel_area, ctx.sizes, ctx.scroll, ctx.hidden);
+    if let Some(sel_bounds) = sel_bounds.filter(|_| !ctx.is_peeking) {
         if sel_area != active_area {
             // アクティブセルは塗らずに残す。上から塗り直すと、文字まで薄くなる。
             for part in around(sel_bounds, active_bounds) {
@@ -651,11 +657,13 @@ fn paint_pane(
         }
     }
 
-    if let Some(active_bounds) = active_bounds {
+    if let Some(active_bounds) = active_bounds.filter(|_| !ctx.is_peeking) {
         let mut active_border = outline(active_bounds, theme.accent, BorderStyle::Solid);
         active_border.border_widths = px(2.).into();
         window.paint_quad(active_border);
     }
+
+    paint_frames(&pane, ctx, window);
 
     if let Some(preview) = ctx.fill_preview
         && let Some(b) = pane.area_bounds(preview, ctx.sizes, ctx.scroll, ctx.hidden)
@@ -671,6 +679,33 @@ fn paint_pane(
         let mut q = outline(b, theme.accent, BorderStyle::Dashed);
         q.border_widths = px(1.5).into();
         window.paint_quad(q);
+    }
+}
+
+/// 数式の参照の枠。薄い塗り、縁、四隅のつまみ。
+fn paint_frames(pane: &PaneGeometry<'_>, ctx: &PaintContext<'_>, window: &mut Window) {
+    for (index, frame) in ctx.frames.iter().enumerate() {
+        let area = frame.area();
+        // 同じ範囲は同じ色なので、1回だけ描く。強調するものは残す。
+        let again = ctx.frames[..index].iter().any(|before| before.area() == area);
+        if again && !frame.strong {
+            continue;
+        }
+        let Some(bounds) = pane.area_bounds(area, ctx.sizes, ctx.scroll, ctx.hidden) else {
+            continue;
+        };
+        let color = ctx.theme.refs[frame.color % ctx.theme.refs.len()];
+        window.paint_quad(fill(bounds, alpha(color, if frame.strong { 0.2 } else { 0.09 })));
+        let mut border = outline(bounds, color, BorderStyle::Solid);
+        border.border_widths = px(if frame.strong { 3. } else { 2. }).into();
+        window.paint_quad(border);
+        for x in [bounds.left(), bounds.right()] {
+            for y in [bounds.top(), bounds.bottom()] {
+                let half = px(3.);
+                let corner = Bounds::new(point(x - half, y - half), size(half * 2., half * 2.));
+                window.paint_quad(fill(corner, color));
+            }
+        }
     }
 }
 

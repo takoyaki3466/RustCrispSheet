@@ -212,7 +212,7 @@ pub enum MoveDir {
     Right,
 }
 
-fn is_non_empty(book: &Book, sheet: usize, pos: Pos) -> bool {
+pub(crate) fn is_non_empty(book: &Book, sheet: usize, pos: Pos) -> bool {
     book.value(sheet, pos) != Value::Empty || book.cell(sheet, pos).content != Content::Empty
 }
 

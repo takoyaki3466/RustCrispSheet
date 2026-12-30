@@ -30,6 +30,8 @@ pub struct Theme {
     /// ソースのコマンド。
     pub command: Rgba,
     pub selection: Rgba,
+    /// 数式の中の参照と、表の上の枠。文字にも使う。
+    pub refs: [Rgba; 8],
 }
 
 impl Theme {
@@ -68,6 +70,16 @@ impl Theme {
                 warning: rgba(0xf0a33aff),
                 command: rgba(0x7fb8ffff),
                 selection: rgba(0x4c9dff50),
+                refs: [
+                    rgba(0x4aa3ffff),
+                    rgba(0xc77dffff),
+                    rgba(0x3ddc68ff),
+                    rgba(0xffa733ff),
+                    rgba(0xff7a93ff),
+                    rgba(0x3fd0e0ff),
+                    rgba(0xff8ad8ff),
+                    rgba(0xd9c36aff),
+                ],
             }
         } else {
             Self {
@@ -84,6 +96,16 @@ impl Theme {
                 warning: rgba(0x9a5b00ff),
                 command: rgba(0x0b57a8ff),
                 selection: rgba(0x0068d63a),
+                refs: [
+                    rgba(0x0068d6ff),
+                    rgba(0x9334ccff),
+                    rgba(0x137333ff),
+                    rgba(0xa35200ff),
+                    rgba(0xd0103fff),
+                    rgba(0x00717fff),
+                    rgba(0xb3277fff),
+                    rgba(0x6f5a1eff),
+                ],
             }
         }
     }
@@ -115,6 +137,9 @@ mod tests {
             let theme = Theme::new(mode, WindowAppearance::Light);
             for back in [theme.base, theme.card] {
                 for color in [theme.text, theme.sub, theme.danger, theme.warning, theme.command] {
+                    assert!(contrast(color, back) >= 4.5, "{mode:?} {color:?}");
+                }
+                for color in theme.refs {
                     assert!(contrast(color, back) >= 4.5, "{mode:?} {color:?}");
                 }
             }

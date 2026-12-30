@@ -10,6 +10,7 @@ mod macros;
 mod overlay;
 mod palette;
 mod panels;
+mod pointing;
 mod rail;
 mod rules;
 #[cfg(test)]
@@ -45,7 +46,8 @@ use crate::grid::state::{
     ClosePlan, CloseTarget, EditKey, EditKeyOutcome, EditOrigin, WorkspaceState,
 };
 use crate::grid::{
-    self, GRID_CONTEXT, GridInteraction, GridMouseOutcome, WORKSPACE_CONTEXT, render_grid_canvas,
+    self, GRID_CONTEXT, GridInteraction, GridMouseOutcome, Layers, WORKSPACE_CONTEXT,
+    render_grid_canvas,
 };
 use crate::input::{self, Changed, TextInput};
 use crate::settings::Settings;
@@ -173,6 +175,9 @@ pub struct Root {
     pub(crate) sharing: sharing::Sharing,
     pub(crate) macros: macros::MacroView,
     pub(crate) breakdown: Option<functions::Breakdown>,
+    /// 打っている数式が、自分のセルを参照している。
+    pub(crate) own_reference: bool,
+    pub(crate) region: Option<pointing::Region>,
     /// 設定の「変更履歴に残す名前」と、版の名前の入力欄。
     pub(crate) user_input: Entity<TextInput>,
     pub(crate) version_input: Entity<TextInput>,
@@ -298,6 +303,8 @@ impl Root {
             sharing: Default::default(),
             macros: Default::default(),
             breakdown: None,
+            own_reference: false,
+            region: None,
             user_input,
             version_input,
             inputs_stale: false,
@@ -568,6 +575,10 @@ impl Root {
             }
         }
         if in_grid || !self.workspace.is_editing() {
+            return;
+        }
+        if self.on_point_key(key, m, window, cx) {
+            cx.stop_propagation();
             return;
         }
         if self.workspace.suggest.is_some() && matches!(key, "left" | "right" | "home" | "end") {
@@ -997,13 +1008,14 @@ impl Render for Root {
         self.refresh_hidden_rows_if_needed(window, cx);
         self.refresh_summary_if_needed(window, cx);
         let theme = self.theme;
+        let frames = self.dress_formula(window, cx);
         let grid_canvas = render_grid_canvas(
             &self.workspace,
             &self.grid,
             &self.grid_focus,
             &self.cell_input,
             theme,
-            self.chart_layer(),
+            Layers { charts: self.chart_layer(), frames },
             cx,
         );
 
@@ -1026,8 +1038,18 @@ impl Render for Root {
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| {
                     this.renaming_sheet = None;
+                    if this.point_down(event, window, cx) {
+                        return;
+                    }
+                    let away = this.workspace.is_peeking();
                     if this.workspace.is_editing() && this.workspace.commit_edit().is_err() {
                         cx.notify();
+                        return;
+                    }
+                    if away {
+                        // 数式のあるシートへ戻ったので、押した所は選ばない。
+                        window.prevent_default();
+                        this.finish_edit_and_focus_grid(window, cx);
                         return;
                     }
                     match this.grid.on_mouse_down(event, &mut this.workspace) {
@@ -1059,28 +1081,21 @@ impl Render for Root {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event, _, cx| {
+            .on_mouse_move(cx.listener(|this, event, window, cx| {
+                if this.point_move(event, window, cx) {
+                    return;
+                }
                 if this.grid.on_mouse_move(event, &mut this.workspace) {
                     cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event, window, cx| {
-                    if this.grid.on_mouse_up(event, &mut this.workspace) {
-                        this.sync_inputs(window, cx);
-                        cx.notify();
-                    }
-                }),
+                cx.listener(|this, event, window, cx| this.release_mouse(event, window, cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, event, window, cx| {
-                    if this.grid.on_mouse_up(event, &mut this.workspace) {
-                        this.sync_inputs(window, cx);
-                        cx.notify();
-                    }
-                }),
+                cx.listener(|this, event, window, cx| this.release_mouse(event, window, cx)),
             );
 
         let grid_container = on_nav!(grid_container, cx, finish_edit_and_focus_grid,

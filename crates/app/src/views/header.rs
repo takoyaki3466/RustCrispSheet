@@ -140,7 +140,12 @@ impl Root {
 
     pub(crate) fn formula_bar(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
-        let addr = self.workspace.selection_area().to_string();
+        let editing = self.workspace.editing.as_ref();
+        let addr = editing.map_or_else(
+            || self.workspace.selection_area().to_string(),
+            |edit| edit.cell.to_string(),
+        );
+        let itself = self.own_reference;
         div()
             .h(px(38.))
             .px(px(8.))
@@ -171,10 +176,15 @@ impl Root {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            if !this.workspace.is_editing() {
-                                let _ = this.workspace.start_edit(EditOrigin::FormulaBar);
-                                cx.notify();
+                            let writing = this.workspace.writing;
+                            match &mut this.workspace.editing {
+                                Some(edit) if !writing => edit.origin = EditOrigin::FormulaBar,
+                                Some(_) => {}
+                                None => {
+                                    let _ = this.workspace.start_edit(EditOrigin::FormulaBar);
+                                }
                             }
+                            cx.notify();
                         }),
                     )
                     .child(
@@ -183,5 +193,14 @@ impl Root {
                             .bg(gpui::transparent_black()),
                     ),
             )
+            .when(itself, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(theme.warning)
+                        .child("自分のセルを含みます"),
+                )
+            })
     }
 }
