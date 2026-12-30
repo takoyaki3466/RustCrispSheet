@@ -25,6 +25,7 @@ pub enum Part {
     Charts,
     Notes,
     Tables,
+    Print,
     Names,
 }
 
@@ -41,6 +42,7 @@ impl Part {
             Part::Charts => "グラフ",
             Part::Notes => "コメント",
             Part::Tables => "テーブル",
+            Part::Print => "印刷の設定",
             Part::Names => "名前",
         }
     }
@@ -190,6 +192,7 @@ pub fn combine_extras(
     whole!(conditions, Part::Conditions);
     whole!(validations, Part::Validations);
     whole!(notes, Part::Notes);
+    whole!(print, Part::Print);
     // ファイルの中での場所と番号は、中身の違いに数えない。
     let [was, own, other] = [base, mine, theirs].map(|side| {
         side.tables.iter().map(crate::table::Table::without_origin).collect::<Vec<_>>()

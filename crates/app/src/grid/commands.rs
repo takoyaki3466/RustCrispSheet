@@ -63,6 +63,7 @@ pub enum CommandId {
     AddName,
     ShowNames,
     MakeTable,
+    Print,
     OpenConditions,
     OpenValidation,
     OpenList,
@@ -533,6 +534,13 @@ pub const ALL_COMMANDS: &[CommandEntry] = &[
         category: "名前",
         shortcut: Some("Ctrl+F3"),
         aliases: &["なまえのかんり", "なまえいちらん", "name manager"],
+    },
+    CommandEntry {
+        id: CommandId::Print,
+        name: "印刷・PDF に保存",
+        category: "ファイル",
+        shortcut: Some("Ctrl+P"),
+        aliases: &["いんさつ", "ぴーでぃーえふ", "いんさつぷれびゅー", "print", "pdf"],
     },
     CommandEntry {
         id: CommandId::MakeTable,

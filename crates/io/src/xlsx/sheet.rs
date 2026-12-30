@@ -23,6 +23,7 @@ use table_editor_core::{Area, Axis, Book, ColumnKind, Frozen, Pos, Sizes, Value,
 use super::cells::unescape_control;
 use super::color::hex;
 use super::formula::{TableRef, from_file, to_file};
+use super::print;
 use super::styles::{Styles, from_condition, to_condition};
 use super::xml::{Element, Node};
 use crate::error::{Error, Result};
@@ -88,15 +89,15 @@ pub fn place(elements: &mut Vec<Element>, new: Element) {
     elements.insert(at, new);
 }
 
-fn find<'a>(elements: &'a [Element], name: &str) -> Option<&'a Element> {
+pub fn find<'a>(elements: &'a [Element], name: &str) -> Option<&'a Element> {
     elements.iter().find(|element| element.local() == name)
 }
 
-fn number<T: std::str::FromStr>(element: &Element, name: &str) -> Option<T> {
+pub fn number<T: std::str::FromStr>(element: &Element, name: &str) -> Option<T> {
     element.attr(name).and_then(|text| text.trim().parse().ok())
 }
 
-fn is_on(element: &Element, name: &str) -> bool {
+pub fn is_on(element: &Element, name: &str) -> bool {
     element.attr(name).is_some_and(|on| matches!(on.as_str(), "1" | "true"))
 }
 
@@ -108,7 +109,7 @@ fn join_areas(areas: &[Area]) -> String {
     areas.iter().map(Area::to_string).collect::<Vec<_>>().join(" ")
 }
 
-fn child(parent: &mut Element, element: Element) {
+pub fn child(parent: &mut Element, element: Element) {
     parent.children.push(Node::Element(element));
 }
 
@@ -382,6 +383,7 @@ impl Writer<'_> {
             }
         }
         self.change_columns(head, digit);
+        print::write_head(head, &self.prefix, self.book.print(self.sheet));
     }
 
     fn change_columns(&self, head: &mut Vec<Element>, digit: f32) {
@@ -474,6 +476,7 @@ impl Writer<'_> {
         self.change_merges(tail);
         self.change_filter(tail);
         self.change_conditions(tail);
+        print::write_tail(tail, &self.prefix, self.book.print(self.sheet));
         self.change_validations(tail)
     }
 

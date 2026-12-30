@@ -3,14 +3,15 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use gpui::{
-    App, Bounds, ContentMask, Div, Font, FontWeight, Hsla, PathBuilder, Pixels, Rgba, SharedString,
-    TextAlign, TextRun, Window, canvas, div, fill, font, point, prelude::*, px, rgb, size,
+    Bounds, Div, Font, FontWeight, Hsla, Pixels, Rgba, TextAlign, canvas, div, font, point,
+    prelude::*, px, rgb, size,
 };
 use table_editor_core::chart::{
     AxisScale, BarSeriesData, CategoryTick, ChartData, ChartPayload, LegendPosition, LinePoint,
     LineSeriesData, PieData, PieSlice, ScatterSeriesData, StackMode, format_tick,
 };
 
+use crate::pen::{Line, Look, Pen};
 use crate::theme::{Theme, alpha};
 
 const CHART_FONT: &str = "Yu Gothic UI";
@@ -352,7 +353,7 @@ pub fn chart(data: ChartData, theme: &Theme, width: f32, height: f32) -> Div {
     let body = canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
-            paint_chart(&data, &theme, bounds, window, cx);
+            paint_chart(&data, &theme, bounds, &mut Pen::screen(window, cx));
         },
     )
     .size_full();
@@ -368,13 +369,7 @@ pub fn chart(data: ChartData, theme: &Theme, width: f32, height: f32) -> Div {
         .child(body)
 }
 
-fn paint_chart(
-    data: &ChartData,
-    theme: &Theme,
-    bounds: Bounds<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+pub fn paint_chart(data: &ChartData, theme: &Theme, bounds: Bounds<Pixels>, pen: &mut Pen) {
     let width = bounds.size.width.as_f32();
     let height = bounds.size.height.as_f32();
     if width <= 2.0 || height <= 2.0 {
@@ -410,8 +405,7 @@ fn paint_chart(
             FontWeight::SEMIBOLD,
             theme.text.into(),
             TextAlign::Center,
-            window,
-            cx,
+            pen,
         );
     }
 
@@ -426,8 +420,7 @@ fn paint_chart(
             FontWeight::NORMAL,
             theme.sub.into(),
             TextAlign::Center,
-            window,
-            cx,
+            pen,
         );
         return;
     }
@@ -442,8 +435,7 @@ fn paint_chart(
             FontWeight::NORMAL,
             theme.sub.into(),
             TextAlign::Left,
-            window,
-            cx,
+            pen,
         );
     }
 
@@ -457,14 +449,13 @@ fn paint_chart(
             FontWeight::NORMAL,
             theme.sub.into(),
             TextAlign::Center,
-            window,
-            cx,
+            pen,
         );
     }
 
     if let Some(rect) = layout.legend {
         let horizontal = matches!(data.legend, LegendPosition::Top | LegendPosition::Bottom);
-        paint_legend(&legend_items, rect, ox, oy, horizontal, theme, window, cx);
+        paint_legend(&legend_items, rect, ox, oy, horizontal, theme, pen);
     }
 
     if layout.plot.is_empty() {
@@ -483,8 +474,7 @@ fn paint_chart(
                 ox,
                 oy,
                 theme,
-                window,
-                cx,
+                pen,
             );
         }
         ChartPayload::Bar { mode, categories, series, value_scale } => {
@@ -498,8 +488,7 @@ fn paint_chart(
                 ox,
                 oy,
                 theme,
-                window,
-                cx,
+                pen,
             );
         }
         ChartPayload::Line { category_count, categories, series, value_scale } => {
@@ -513,12 +502,11 @@ fn paint_chart(
                 ox,
                 oy,
                 theme,
-                window,
-                cx,
+                pen,
             );
         }
         ChartPayload::Pie(pie) => {
-            paint_pie_chart(pie, layout.plot, ox, oy, theme, window, cx);
+            paint_pie_chart(pie, layout.plot, ox, oy, theme, pen);
         }
         ChartPayload::Scatter { series, x_scale, y_scale } => {
             paint_scatter_chart(
@@ -531,8 +519,7 @@ fn paint_chart(
                 ox,
                 oy,
                 theme,
-                window,
-                cx,
+                pen,
             );
         }
     }
@@ -589,8 +576,7 @@ fn paint_legend(
     oy: f32,
     horizontal: bool,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     if items.is_empty() || rect.is_empty() {
         return;
@@ -601,12 +587,11 @@ fn paint_legend(
         .iter()
         .map(|item| {
             let text = shorten_label(&item.label, label_max_chars);
-            shape_single_line(&text, font_size, FontWeight::NORMAL, theme.text.into(), window)
+            shape_single_line(&text, font_size, FontWeight::NORMAL, theme.text.into(), pen)
         })
         .collect();
 
-    let widths: Vec<f32> =
-        shaped.iter().map(|line| SWATCH_SIZE + 5.0 + line.width().as_f32()).collect();
+    let widths: Vec<f32> = shaped.iter().map(|line| SWATCH_SIZE + 5.0 + line.width()).collect();
     let more_reserve = 30.0;
     let avail_w = if horizontal && items.len() > 1 {
         (rect.width - more_reserve).max(0.0)
@@ -633,30 +618,16 @@ fn paint_legend(
                 point(px(cursor_x), px(top_y + 3.5)),
                 size(px(SWATCH_SIZE), px(SWATCH_SIZE)),
             );
-            window.paint_quad(fill(swatch, item.color));
-            let _ = line.paint(
-                point(px(cursor_x + SWATCH_SIZE + 5.0), px(top_y)),
-                px(15.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            pen.fill(swatch, item.color);
+            pen.text(line, point(px(cursor_x + SWATCH_SIZE + 5.0), px(top_y)), px(15.0));
             cursor_x += item_w + 12.0;
         }
         let hidden = items.len().saturating_sub(fitted);
         if hidden > 0 && cursor_x + 20.0 <= ox + rect.right() {
             let note = format!("+{hidden}");
             let line =
-                shape_single_line(&note, font_size, FontWeight::NORMAL, theme.sub.into(), window);
-            let _ = line.paint(
-                point(px(cursor_x), px(top_y)),
-                px(15.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+                shape_single_line(&note, font_size, FontWeight::NORMAL, theme.sub.into(), pen);
+            pen.text(&line, point(px(cursor_x), px(top_y)), px(15.0));
         }
     } else {
         let mut cursor_y = oy + rect.y;
@@ -666,19 +637,16 @@ fn paint_legend(
                 point(px(ox + rect.x), px(cursor_y + 4.5)),
                 size(px(SWATCH_SIZE), px(SWATCH_SIZE)),
             );
-            window.paint_quad(fill(swatch, item.color));
+            pen.fill(swatch, item.color);
             let clip = Bounds::new(
                 point(px(ox + rect.x + SWATCH_SIZE + 5.0), px(cursor_y)),
                 size(px(max_text_w), px(18.0)),
             );
-            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                let _ = line.paint(
+            pen.clip(clip, |pen| {
+                pen.text(
+                    line,
                     point(px(ox + rect.x + SWATCH_SIZE + 5.0), px(cursor_y + 1.0)),
                     px(16.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
                 );
             });
             cursor_y += 18.0;
@@ -686,15 +654,8 @@ fn paint_legend(
         let hidden = items.len().saturating_sub(fitted);
         if hidden > 0 && cursor_y + 16.0 <= oy + rect.bottom() {
             let note = format!("ほか {hidden} 件");
-            let line = shape_single_line(&note, 11.0, FontWeight::NORMAL, theme.sub.into(), window);
-            let _ = line.paint(
-                point(px(ox + rect.x), px(cursor_y + 1.0)),
-                px(16.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            let line = shape_single_line(&note, 11.0, FontWeight::NORMAL, theme.sub.into(), pen);
+            pen.text(&line, point(px(ox + rect.x), px(cursor_y + 1.0)), px(16.0));
         }
     }
 }
@@ -710,18 +671,17 @@ fn paint_column_chart(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     let percent = mode == StackMode::Percent;
-    paint_y_value_axis(value_scale, percent, gridlines, plot, ox, oy, theme, window, cx);
-    paint_x_category_axis(categories, plot, ox, oy, theme, window, cx);
+    paint_y_value_axis(value_scale, percent, gridlines, plot, ox, oy, theme, pen);
+    paint_x_category_axis(categories, plot, ox, oy, theme, pen);
 
     let plot_bounds = rect_to_bounds(plot, ox, oy);
     let cat_count = categories.len();
     let series_count = series.len();
-    window.with_content_mask(Some(ContentMask { bounds: plot_bounds }), |window| {
-        paint_horizontal_zero_line(value_scale, plot, ox, oy, theme, window);
+    pen.clip(plot_bounds, |pen| {
+        paint_horizontal_zero_line(value_scale, plot, ox, oy, theme, pen);
         for (s_idx, s) in series.iter().enumerate() {
             let color = series_color(theme, s_idx, s.color);
             for (c_idx, seg) in s.segments.iter().enumerate().take(cat_count) {
@@ -762,7 +722,7 @@ fn paint_column_chart(
                 }
                 if bh > 0.0 && bw > 0.0 {
                     let quad = Bounds::new(point(px(ox + bx), px(oy + top)), size(px(bw), px(bh)));
-                    window.paint_quad(fill(quad, color));
+                    pen.fill(quad, color);
                 }
             }
         }
@@ -780,18 +740,17 @@ fn paint_bar_chart(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     let percent = mode == StackMode::Percent;
-    paint_x_value_axis(value_scale, percent, gridlines, plot, ox, oy, theme, window, cx);
-    paint_y_category_axis(categories, plot, ox, oy, theme, window, cx);
+    paint_x_value_axis(value_scale, percent, gridlines, plot, ox, oy, theme, pen);
+    paint_y_category_axis(categories, plot, ox, oy, theme, pen);
 
     let plot_bounds = rect_to_bounds(plot, ox, oy);
     let cat_count = categories.len();
     let series_count = series.len();
-    window.with_content_mask(Some(ContentMask { bounds: plot_bounds }), |window| {
-        paint_vertical_zero_line(value_scale, plot, ox, oy, theme, window);
+    pen.clip(plot_bounds, |pen| {
+        paint_vertical_zero_line(value_scale, plot, ox, oy, theme, pen);
         for (s_idx, s) in series.iter().enumerate() {
             let color = series_color(theme, s_idx, s.color);
             for (c_idx, seg) in s.segments.iter().enumerate().take(cat_count) {
@@ -832,7 +791,7 @@ fn paint_bar_chart(
                 }
                 if bw > 0.0 && bh > 0.0 {
                     let quad = Bounds::new(point(px(ox + left), px(oy + by)), size(px(bw), px(bh)));
-                    window.paint_quad(fill(quad, color));
+                    pen.fill(quad, color);
                 }
             }
         }
@@ -850,23 +809,21 @@ fn paint_line_chart(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
-    paint_y_value_axis(value_scale, false, gridlines, plot, ox, oy, theme, window, cx);
-    paint_x_category_ticks(categories, category_count, plot, ox, oy, theme, window, cx);
+    paint_y_value_axis(value_scale, false, gridlines, plot, ox, oy, theme, pen);
+    paint_x_category_ticks(categories, category_count, plot, ox, oy, theme, pen);
 
     let plot_bounds = rect_to_bounds(plot, ox, oy);
-    window.with_content_mask(Some(ContentMask { bounds: plot_bounds }), |window| {
-        paint_horizontal_zero_line(value_scale, plot, ox, oy, theme, window);
+    pen.clip(plot_bounds, |pen| {
+        paint_horizontal_zero_line(value_scale, plot, ox, oy, theme, pen);
         for (s_idx, s) in series.iter().enumerate() {
             let color = series_color(theme, s_idx, s.color);
             let finite_count = s.points.iter().filter(|p| p.y.is_some()).count();
             let mark_all = finite_count <= 60;
 
-            let mut stroke = PathBuilder::stroke(px(2.0));
+            let mut runs = Vec::new();
             let mut in_run = false;
-            let mut has_segment = false;
             for pt in &s.points {
                 if let Some(y_val) = pt.y {
                     let sx = ox + map_line_x(pt.x, category_count, plot.left(), plot.right());
@@ -880,19 +837,17 @@ fn paint_line_chart(
                         );
                     let pos = point(px(sx), px(sy));
                     if !in_run {
-                        stroke.move_to(pos);
+                        runs.push(Vec::new());
                         in_run = true;
-                    } else {
-                        stroke.line_to(pos);
-                        has_segment = true;
+                    }
+                    if let Some(run) = runs.last_mut() {
+                        run.push(pos);
                     }
                 } else {
                     in_run = false;
                 }
             }
-            if has_segment && let Ok(path) = stroke.build() {
-                window.paint_path(path, color);
-            }
+            pen.lines(runs, 2.0, color);
 
             // 孤立した点は必ず角ばった印で描く。点数が少ないときは全点にも印を付ける。
             for (idx, pt) in s.points.iter().enumerate() {
@@ -917,7 +872,7 @@ fn paint_line_chart(
                     point(px(sx - side * 0.5), px(sy - side * 0.5)),
                     size(px(side), px(side)),
                 );
-                window.paint_quad(fill(mark, color));
+                pen.fill(mark, color);
             }
         }
     });
@@ -934,19 +889,18 @@ fn paint_scatter_chart(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
-    paint_y_value_axis(y_scale, false, y_gridlines, plot, ox, oy, theme, window, cx);
-    paint_x_value_axis(x_scale, false, x_gridlines, plot, ox, oy, theme, window, cx);
+    paint_y_value_axis(y_scale, false, y_gridlines, plot, ox, oy, theme, pen);
+    paint_x_value_axis(x_scale, false, x_gridlines, plot, ox, oy, theme, pen);
 
     let plot_bounds = rect_to_bounds(plot, ox, oy);
     let total_points: usize = series.iter().map(|s| s.points.len()).sum();
     let side = if total_points > 300 { 4.0 } else { 6.0 };
 
-    window.with_content_mask(Some(ContentMask { bounds: plot_bounds }), |window| {
-        paint_horizontal_zero_line(y_scale, plot, ox, oy, theme, window);
-        paint_vertical_zero_line(x_scale, plot, ox, oy, theme, window);
+    pen.clip(plot_bounds, |pen| {
+        paint_horizontal_zero_line(y_scale, plot, ox, oy, theme, pen);
+        paint_vertical_zero_line(x_scale, plot, ox, oy, theme, pen);
         for (s_idx, s) in series.iter().enumerate() {
             let color = series_color(theme, s_idx, s.color);
             for &(xv, yv) in &s.points {
@@ -956,21 +910,13 @@ fn paint_scatter_chart(
                     point(px(sx - side * 0.5), px(sy - side * 0.5)),
                     size(px(side), px(side)),
                 );
-                window.paint_quad(fill(mark, color));
+                pen.fill(mark, color);
             }
         }
     });
 }
 
-fn paint_pie_chart(
-    pie: &PieData,
-    plot: Rect,
-    ox: f32,
-    oy: f32,
-    theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn paint_pie_chart(pie: &PieData, plot: Rect, ox: f32, oy: f32, theme: &Theme, pen: &mut Pen) {
     let notice_h = if pie.notice.is_some() && plot.height > 72.0 { 16.0 } else { 0.0 };
     let pie_rect = Rect::new(plot.x, plot.y, plot.width, (plot.height - notice_h).max(0.0));
     let (cx_local, cy_local) = pie_rect.center();
@@ -988,9 +934,7 @@ fn paint_pie_chart(
             continue;
         }
         let color = series_color(theme, idx, slice.color);
-        if let Some(path) = build_pie_wedge(center_x, center_y, radius, start, end) {
-            window.paint_path(path, color);
-        }
+        pen.wedge(point(px(center_x), px(center_y)), radius, [start, end], color);
     }
 
     if let Some(note) = pie.notice.as_deref()
@@ -1005,38 +949,9 @@ fn paint_pie_chart(
             FontWeight::NORMAL,
             theme.sub.into(),
             TextAlign::Center,
-            window,
-            cx,
+            pen,
         );
     }
-}
-
-/// 90度以下の円弧に分割して扇形を組む（100% 単一項目でも欠けない）。
-fn build_pie_wedge(cx: f32, cy: f32, radius: f32, start: f32, end: f32) -> Option<gpui::Path> {
-    let mut builder = PathBuilder::fill();
-    let edge = |angle: f32| point(px(cx + radius * angle.cos()), px(cy + radius * angle.sin()));
-    let sweep = (end - start).min(TAU);
-    if sweep >= TAU - 1e-3 {
-        // 完全な円は2つの半円弧で描く。
-        let top = edge(-FRAC_PI_2);
-        let bottom = edge(FRAC_PI_2);
-        builder.move_to(top);
-        builder.arc_to(point(px(radius), px(radius)), px(0.0), false, true, bottom);
-        builder.arc_to(point(px(radius), px(radius)), px(0.0), false, true, top);
-        builder.close();
-        return builder.build().ok();
-    }
-
-    builder.move_to(point(px(cx), px(cy)));
-    builder.line_to(edge(start));
-    let steps = (sweep / FRAC_PI_2).ceil().max(1.0) as usize;
-    let step_angle = sweep / steps as f32;
-    for i in 1..=steps {
-        let next = if i == steps { end } else { start + step_angle * i as f32 };
-        builder.arc_to(point(px(radius), px(radius)), px(0.0), false, true, edge(next));
-    }
-    builder.close();
-    builder.build().ok()
 }
 
 // ---- 軸・目盛り線・目盛り文字 ----
@@ -1050,15 +965,14 @@ fn paint_y_value_axis(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     let axis_color = alpha(theme.sub, 0.35);
     let y_axis = Bounds::new(
         point(px(ox + plot.left()), px(oy + plot.top())),
         size(px(1.0), px(plot.height)),
     );
-    window.paint_quad(fill(y_axis, axis_color));
+    pen.fill(y_axis, axis_color);
 
     let shown = thin_indices(scale.ticks.len(), plot.height, 20.0);
     let mut last_y: Option<f32> = None;
@@ -1071,31 +985,24 @@ fn paint_y_value_axis(
         if gridlines {
             let line =
                 Bounds::new(point(px(ox + plot.left()), px(oy + y)), size(px(plot.width), px(1.0)));
-            window.paint_quad(fill(line, theme.line));
+            pen.fill(line, theme.line);
         }
         let tick =
             Bounds::new(point(px(ox + plot.left() - 4.0), px(oy + y)), size(px(4.0), px(1.0)));
-        window.paint_quad(fill(tick, axis_color));
+        pen.fill(tick, axis_color);
 
         if last_y.is_some_and(|prev| (y - prev).abs() < 16.0) {
             continue;
         }
         last_y = Some(y);
         let text = format_tick(value, percent);
-        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), window);
-        let label_w = line.width().as_f32();
+        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), pen);
+        let label_w = line.width();
         let avail = (plot.left() - PAD - 6.0).max(0.0);
         let draw_x = ox + (plot.left() - 6.0 - label_w.min(avail)).max(PAD);
         let clip = Bounds::new(point(px(ox + PAD), px(oy + y - 8.0)), size(px(avail), px(16.0)));
-        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-            let _ = line.paint(
-                point(px(draw_x), px(oy + y - 7.0)),
-                px(14.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+        pen.clip(clip, |pen| {
+            pen.text(&line, point(px(draw_x), px(oy + y - 7.0)), px(14.0));
         });
     }
 }
@@ -1109,15 +1016,14 @@ fn paint_x_value_axis(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     let axis_color = alpha(theme.sub, 0.35);
     let x_axis = Bounds::new(
         point(px(ox + plot.left()), px(oy + plot.bottom())),
         size(px(plot.width), px(1.0)),
     );
-    window.paint_quad(fill(x_axis, axis_color));
+    pen.fill(x_axis, axis_color);
 
     let shown = thin_indices(scale.ticks.len(), plot.width, 48.0);
     let mut last_right = f32::NEG_INFINITY;
@@ -1130,27 +1036,20 @@ fn paint_x_value_axis(
         if gridlines {
             let line =
                 Bounds::new(point(px(ox + x), px(oy + plot.top())), size(px(1.0), px(plot.height)));
-            window.paint_quad(fill(line, theme.line));
+            pen.fill(line, theme.line);
         }
         let tick = Bounds::new(point(px(ox + x), px(oy + plot.bottom())), size(px(1.0), px(4.0)));
-        window.paint_quad(fill(tick, axis_color));
+        pen.fill(tick, axis_color);
 
         let text = format_tick(value, percent);
-        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), window);
-        let w = line.width().as_f32();
+        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), pen);
+        let w = line.width();
         let draw_x = (x - w * 0.5).clamp(plot.left(), (plot.right() - w).max(plot.left()));
         if draw_x < last_right + 6.0 {
             continue;
         }
         last_right = draw_x + w;
-        let _ = line.paint(
-            point(px(ox + draw_x), px(oy + plot.bottom() + 6.0)),
-            px(14.0),
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
+        pen.text(&line, point(px(ox + draw_x), px(oy + plot.bottom() + 6.0)), px(14.0));
     }
 }
 
@@ -1161,42 +1060,34 @@ fn paint_x_category_axis(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     let axis_color = alpha(theme.sub, 0.35);
     let x_axis = Bounds::new(
         point(px(ox + plot.left()), px(oy + plot.bottom())),
         size(px(plot.width), px(1.0)),
     );
-    window.paint_quad(fill(x_axis, axis_color));
+    pen.fill(x_axis, axis_color);
 
     let shown = thin_indices(categories.len(), plot.width, 44.0);
     let mut last_right = f32::NEG_INFINITY;
     for idx in shown {
         let x = map_category_center(idx, categories.len(), plot.left(), plot.right());
         let tick = Bounds::new(point(px(ox + x), px(oy + plot.bottom())), size(px(1.0), px(4.0)));
-        window.paint_quad(fill(tick, axis_color));
+        pen.fill(tick, axis_color);
 
         let text = shorten_label(&categories[idx], 10);
         if text.is_empty() {
             continue;
         }
-        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), window);
-        let w = line.width().as_f32();
+        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), pen);
+        let w = line.width();
         let draw_x = (x - w * 0.5).clamp(plot.left(), (plot.right() - w).max(plot.left()));
         if draw_x < last_right + 6.0 {
             continue;
         }
         last_right = draw_x + w;
-        let _ = line.paint(
-            point(px(ox + draw_x), px(oy + plot.bottom() + 6.0)),
-            px(14.0),
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
+        pen.text(&line, point(px(ox + draw_x), px(oy + plot.bottom() + 6.0)), px(14.0));
     }
 }
 
@@ -1208,15 +1099,14 @@ fn paint_x_category_ticks(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     let axis_color = alpha(theme.sub, 0.35);
     let x_axis = Bounds::new(
         point(px(ox + plot.left()), px(oy + plot.bottom())),
         size(px(plot.width), px(1.0)),
     );
-    window.paint_quad(fill(x_axis, axis_color));
+    pen.fill(x_axis, axis_color);
 
     let shown = thin_indices(categories.len(), plot.width, 48.0);
     let mut last_right = f32::NEG_INFINITY;
@@ -1224,27 +1114,20 @@ fn paint_x_category_ticks(
         let item = &categories[idx];
         let x = map_line_x(item.position, category_count, plot.left(), plot.right());
         let tick = Bounds::new(point(px(ox + x), px(oy + plot.bottom())), size(px(1.0), px(4.0)));
-        window.paint_quad(fill(tick, axis_color));
+        pen.fill(tick, axis_color);
 
         let text = shorten_label(&item.label, 10);
         if text.is_empty() {
             continue;
         }
-        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), window);
-        let w = line.width().as_f32();
+        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), pen);
+        let w = line.width();
         let draw_x = (x - w * 0.5).clamp(plot.left(), (plot.right() - w).max(plot.left()));
         if draw_x < last_right + 6.0 {
             continue;
         }
         last_right = draw_x + w;
-        let _ = line.paint(
-            point(px(ox + draw_x), px(oy + plot.bottom() + 6.0)),
-            px(14.0),
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
+        pen.text(&line, point(px(ox + draw_x), px(oy + plot.bottom() + 6.0)), px(14.0));
     }
 }
 
@@ -1255,15 +1138,14 @@ fn paint_y_category_axis(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     let axis_color = alpha(theme.sub, 0.35);
     let y_axis = Bounds::new(
         point(px(ox + plot.left()), px(oy + plot.top())),
         size(px(1.0), px(plot.height)),
     );
-    window.paint_quad(fill(y_axis, axis_color));
+    pen.fill(y_axis, axis_color);
 
     let shown = thin_indices(categories.len(), plot.height, 18.0);
     let mut last_y: Option<f32> = None;
@@ -1272,7 +1154,7 @@ fn paint_y_category_axis(
         let y = map_category_center(idx, categories.len(), plot.top(), plot.bottom());
         let tick =
             Bounds::new(point(px(ox + plot.left() - 4.0), px(oy + y)), size(px(4.0), px(1.0)));
-        window.paint_quad(fill(tick, axis_color));
+        pen.fill(tick, axis_color);
 
         if last_y.is_some_and(|prev| (y - prev).abs() < 16.0) {
             continue;
@@ -1282,19 +1164,12 @@ fn paint_y_category_axis(
         if text.is_empty() {
             continue;
         }
-        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), window);
-        let w = line.width().as_f32();
+        let line = shape_single_line(&text, 11.0, FontWeight::NORMAL, theme.sub.into(), pen);
+        let w = line.width();
         let draw_x = ox + (plot.left() - 6.0 - w.min(avail)).max(PAD);
         let clip = Bounds::new(point(px(ox + PAD), px(oy + y - 8.0)), size(px(avail), px(16.0)));
-        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-            let _ = line.paint(
-                point(px(draw_x), px(oy + y - 7.0)),
-                px(14.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+        pen.clip(clip, |pen| {
+            pen.text(&line, point(px(draw_x), px(oy + y - 7.0)), px(14.0));
         });
     }
 }
@@ -1305,13 +1180,13 @@ fn paint_horizontal_zero_line(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
+    pen: &mut Pen,
 ) {
     if scale.min < 0.0 && scale.max > 0.0 {
         let y = map_linear(0.0, scale.min, scale.max, plot.bottom(), plot.top());
         let line =
             Bounds::new(point(px(ox + plot.left()), px(oy + y)), size(px(plot.width), px(1.0)));
-        window.paint_quad(fill(line, alpha(theme.sub, 0.35)));
+        pen.fill(line, alpha(theme.sub, 0.35));
     }
 }
 
@@ -1321,13 +1196,13 @@ fn paint_vertical_zero_line(
     ox: f32,
     oy: f32,
     theme: &Theme,
-    window: &mut Window,
+    pen: &mut Pen,
 ) {
     if scale.min < 0.0 && scale.max > 0.0 {
         let x = map_linear(0.0, scale.min, scale.max, plot.left(), plot.right());
         let line =
             Bounds::new(point(px(ox + x), px(oy + plot.top())), size(px(1.0), px(plot.height)));
-        window.paint_quad(fill(line, alpha(theme.sub, 0.35)));
+        pen.fill(line, alpha(theme.sub, 0.35));
     }
 }
 
@@ -1340,19 +1215,9 @@ fn shape_single_line(
     font_size: f32,
     weight: FontWeight,
     color: Hsla,
-    window: &Window,
-) -> gpui::ShapedLine {
-    // GPUI の shape_line は改行があると panic するため、必ず1行に整える。
-    let single = sanitize_single_line(text);
-    let run = TextRun {
-        len: single.len(),
-        font: Font { weight, ..font(CHART_FONT) },
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window.text_system().shape_line(SharedString::from(single), px(font_size), &[run], None)
+    pen: &Pen,
+) -> Line {
+    pen.line(text, &Look::new(Font { weight, ..font(CHART_FONT) }, font_size, color))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1365,14 +1230,13 @@ fn paint_clipped_text(
     weight: FontWeight,
     color: Hsla,
     align: TextAlign,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     if max_width <= 2.0 {
         return;
     }
-    let line = shape_single_line(text, font_size, weight, color, window);
-    let line_w = line.width().as_f32();
+    let line = shape_single_line(text, font_size, weight, color, pen);
+    let line_w = line.width();
     let draw_x = match align {
         TextAlign::Left => x,
         TextAlign::Center => x + ((max_width - line_w) * 0.5).max(0.0),
@@ -1380,8 +1244,8 @@ fn paint_clipped_text(
     };
     let height = font_size + 6.0;
     let clip = Bounds::new(point(px(x), px(y)), size(px(max_width), px(height)));
-    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-        let _ = line.paint(point(px(draw_x), px(y)), px(height), TextAlign::Left, None, window, cx);
+    pen.clip(clip, |pen| {
+        pen.text(&line, point(px(draw_x), px(y)), px(height));
     });
 }
 
@@ -1528,11 +1392,5 @@ mod tests {
         assert!(!is_isolated_point(&points, 3));
         assert!(!is_isolated_point(&points, 4));
         assert!(is_isolated_point(&points, 5));
-    }
-
-    #[test]
-    fn pie_wedge_path_builds_for_full_circle_and_small_slice() {
-        assert!(build_pie_wedge(100.0, 100.0, 50.0, -FRAC_PI_2, -FRAC_PI_2 + TAU).is_some());
-        assert!(build_pie_wedge(100.0, 100.0, 50.0, -FRAC_PI_2, -FRAC_PI_2 + FRAC_PI_2).is_some());
     }
 }

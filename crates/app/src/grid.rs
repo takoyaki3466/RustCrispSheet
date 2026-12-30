@@ -9,7 +9,7 @@ pub mod geometry;
 pub mod m4;
 pub mod m5;
 pub mod m6;
-mod paint;
+pub mod paint;
 pub mod pointing;
 pub mod sections;
 pub mod state;
@@ -97,6 +97,7 @@ actions!(
         EditNote,
         ShowNames,
         MakeTable,
+        Print,
         OpenWriting,
         ToggleFormula,
         OpenFind,
@@ -171,6 +172,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-f2", EditNote, ws),
         KeyBinding::new("ctrl-f3", ShowNames, ws),
         KeyBinding::new("ctrl-t", MakeTable, ws),
+        KeyBinding::new("ctrl-p", Print, ws),
         KeyBinding::new("ctrl-e", OpenWriting, ws),
         KeyBinding::new("ctrl-shift-u", ToggleFormula, ws),
         KeyBinding::new("ctrl-f", OpenFind, ws),

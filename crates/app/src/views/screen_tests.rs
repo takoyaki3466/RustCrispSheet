@@ -1586,3 +1586,126 @@ fn tables_are_made_grown_and_changed_on_the_screen() {
         assert_eq!(table(s).unwrap().area.to_string(), "A1:B4");
     });
 }
+
+/// 書式・結合・グラフのある表を、印刷の画面で見せて、PDF にする。
+#[test]
+fn printing_shows_and_makes_a_pdf() {
+    on_screen_waiting(1100., 760., async |s: &mut Screen| {
+        s.with(|root, _| {
+            root.workspace.change_book(|book| {
+                sample_to_print(book);
+                Ok(())
+            })
+        })
+        .unwrap();
+        s.command(CommandId::Print);
+        s.until("プリンターを調べる", |root| {
+            root.print.as_ref().is_some_and(|p| p.is_ready())
+        })
+        .await;
+        s.draw();
+        let shown = |s: &mut Screen| {
+            s.with(|root, _| root.print.as_ref().map(|view| (view.pages(), view.marks())))
+        };
+        let (pages, marks) = shown(s).expect("印刷の画面が開かない");
+        assert!(pages >= 2, "{pages}ページ");
+        assert!(marks > 100, "見本に描いたもの: {marks}");
+        s.keys("pagedown");
+        assert!(shown(s).unwrap().1 > 20);
+
+        let has_pdf = crate::printer::printers().is_ok_and(|found| found.pdf);
+        if has_pdf {
+            let folder = std::env::var_os("TE_PDF").map(std::path::PathBuf::from);
+            let folder = folder.unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("te-print-{}", std::process::id()))
+            });
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("印刷.pdf");
+            let (root, target) = (s.root.clone(), path.clone());
+            s.window
+                .update(&mut s.cx, |_, window, cx| {
+                    root.update(cx, |root, cx| {
+                        let printer = crate::printer::PDF_PRINTER.to_owned();
+                        root.run_print(printer, Some(target), window, cx);
+                    });
+                })
+                .unwrap();
+            s.until("PDF を作る", |root| root.print.as_ref().is_none_or(|p| !p.is_printing()))
+                .await;
+            let trouble =
+                s.with(|root, _| root.print.as_ref().and_then(|p| p.trouble().map(str::to_owned)));
+            assert_eq!(trouble, None);
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(bytes.starts_with(b"%PDF"));
+            if std::env::var_os("TE_PDF").is_none() {
+                std::fs::remove_dir_all(folder).unwrap();
+            }
+        } else {
+            s.keys("escape");
+        }
+        assert!(s.with(|root, _| root.print.is_none()));
+    });
+}
+
+fn sample_to_print(book: &mut table_editor_core::Book) {
+    use table_editor_core::chart::ChartKind;
+    use table_editor_core::print::{PAGE_NUMBERS, PrintSetup};
+    use table_editor_core::style::{Border, BorderKind, Color, StylePatch};
+    let mut inputs = vec![(Pos::new(1, 1), "2026年度 売上の一覧（部門ごと）".to_owned())];
+    for (i, name) in ["日付", "部門", "担当", "数量", "金額", "備考"].iter().enumerate()
+    {
+        inputs.push((Pos::new(3, i as u32 + 1), (*name).to_owned()));
+    }
+    for row in 4..=80 {
+        let text = [
+            format!("2026/{}/{}", row % 12 + 1, row % 28 + 1),
+            ["営業", "開発", "総務"][row as usize % 3].to_owned(),
+            format!("担当{row}"),
+            (row * 7 % 90).to_string(),
+            format!("{}.5", row * 12_345),
+            if row % 9 == 0 {
+                "長い備考は、となりの空いた列へはみ出します"
+            } else {
+                ""
+            }
+            .to_owned(),
+        ];
+        let cells = text.into_iter().enumerate();
+        inputs.extend(cells.map(|(i, text)| (Pos::new(row, i as u32 + 1), text)));
+    }
+    for (at, text) in inputs {
+        enter_text(book, 0, at, &text, true).unwrap();
+    }
+    let area = |a, b, c, d| Area { first: Pos::new(a, b), last: Pos::new(c, d) };
+    book.merge_cells(0, area(1, 1, 1, 6)).unwrap();
+    let title = StylePatch { bold: Some(true), font_size: Some(16.), ..Default::default() };
+    book.apply_style(0, area(1, 1, 1, 6), &title).unwrap();
+    let line = Some(Border { kind: BorderKind::Thin, color: Some(Color::new(0x40, 0x40, 0x40)) });
+    let lines = StylePatch {
+        border_bottom: line,
+        border_left: line,
+        border_right: line,
+        ..Default::default()
+    };
+    book.apply_style(0, area(4, 1, 20, 6), &lines).unwrap();
+    let head = StylePatch {
+        bold: Some(true),
+        fill: Some(Some(Color::new(0x1F, 0x4E, 0x79))),
+        text_color: Some(Some(Color::new(255, 255, 255))),
+        ..Default::default()
+    };
+    book.apply_style(0, area(3, 1, 3, 6), &head).unwrap();
+    let setup = PrintSetup {
+        title_rows: Some((1, 3)),
+        footer: PAGE_NUMBERS.to_owned(),
+        header: "&L&A&R&D".to_owned(),
+        gridlines: true,
+        ..Default::default()
+    };
+    book.set_print(0, setup).unwrap();
+    let data = area(3, 4, 12, 5);
+    let mut chart =
+        table_editor_core::chart::suggest(book, 0, data, ChartKind::Column(Default::default()));
+    chart.placement.anchor = Pos::new(84, 1);
+    book.add_chart(chart).unwrap();
+}

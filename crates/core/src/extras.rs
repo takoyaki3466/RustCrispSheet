@@ -14,6 +14,7 @@ use crate::find;
 use crate::history::{Change, Edit, Step};
 use crate::layout::{Area, Layout, Structure};
 use crate::note::{self, Note, Notes};
+use crate::print::PrintSetup;
 use crate::refs;
 use crate::sizes::Sizes;
 use crate::sort;
@@ -106,6 +107,7 @@ pub struct SheetExtras {
     pub sizes: Sizes,
     pub notes: Arc<Notes>,
     pub tables: Arc<Vec<Table>>,
+    pub print: Arc<PrintSetup>,
 }
 
 impl SheetExtras {
@@ -133,6 +135,7 @@ impl SheetExtras {
             && self.sizes == Sizes::default()
             && self.notes.is_empty()
             && self.tables.is_empty()
+            && *self.print == PrintSetup::default()
     }
 
     pub fn style(&self) -> &StyleSheet {
@@ -328,6 +331,20 @@ impl Book {
 
     pub fn validations(&self, sheet: usize) -> &validation::Rules {
         self.extras(sheet).validations()
+    }
+
+    pub fn print(&self, sheet: usize) -> &PrintSetup {
+        &self.extras(sheet).print
+    }
+
+    /// 印刷の設定を変える。
+    pub fn set_print(&mut self, sheet: usize, setup: PrintSetup) -> Result<()> {
+        self.data(sheet)?;
+        self.update_sheet_extras(sheet, "印刷の設定", |extras| {
+            if *extras.print != setup {
+                extras.print = Arc::new(setup);
+            }
+        })
     }
 
     pub fn notes(&self, sheet: usize) -> &Notes {
@@ -1581,6 +1598,7 @@ fn apply_structure_to_snapshot(
                 if !target.tables.is_empty() {
                     table::insert_lines(Arc::make_mut(&mut target.tables), *axis, *at, *count);
                 }
+                Arc::make_mut(&mut target.print).insert_lines(*axis, *at, *count);
                 if !target.conditions.is_empty() {
                     condition::insert_lines(
                         Arc::make_mut(&mut target.conditions),
@@ -1630,6 +1648,7 @@ fn apply_structure_to_snapshot(
                 if !target.tables.is_empty() {
                     table::delete_lines(Arc::make_mut(&mut target.tables), *axis, *at, *count);
                 }
+                Arc::make_mut(&mut target.print).delete_lines(*axis, *at, *count);
                 if !target.conditions.is_empty() {
                     condition::delete_lines(
                         Arc::make_mut(&mut target.conditions),

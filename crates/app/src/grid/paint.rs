@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, ElementInputHandler, Entity, FocusHandle, Font,
-    FontWeight, PathBuilder, Pixels, Rgba, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle,
-    Window, fill, outline, point, px, size,
+    FontWeight, PathBuilder, Pixels, Rgba, TextAlign, TextRun, Window, fill, outline, point, px,
+    size,
 };
 use table_editor_core::address::{Pos, column_name};
 use table_editor_core::condition::Bar;
@@ -26,6 +26,7 @@ use crate::grid::style_ui::{
 };
 use crate::grid::wrap::{cell_font, line_height, text_width, wrap_with_font};
 use crate::input::TextInput;
+use crate::pen::{Look, Pen};
 use crate::theme::{Theme, alpha};
 use crate::widgets::glyph;
 
@@ -57,7 +58,7 @@ pub struct PaintContext<'a> {
     pub pending: &'a BTreeMap<Pos, String>,
 }
 
-fn core_to_rgba(c: Color) -> Rgba {
+pub fn core_to_rgba(c: Color) -> Rgba {
     Rgba { r: f32::from(c.r) / 255., g: f32::from(c.g) / 255., b: f32::from(c.b) / 255., a: 1.0 }
 }
 
@@ -368,25 +369,20 @@ fn paint_pane(
 ) {
     let theme = ctx.theme;
 
+    let place = |area: Area| pane.area_bounds(area, ctx.sizes, ctx.scroll, ctx.hidden);
+    let cells = CellFrame {
+        x: pane.origin_x,
+        y: pane.origin_y,
+        cols: pane.cols,
+        rows: pane.rows,
+        cache,
+        pending: ctx.pending,
+        place: &place,
+        filter_buttons: true,
+        theme,
+    };
     // 1. セルの塗りつぶし（グリッド線より先に塗る）。
-    if let Some(cache) = cache {
-        for r in pane.rows {
-            for c in pane.cols {
-                let pos = Pos::new(r.row, c.col);
-                if let Some(fill_color) = cache.style_at(pos).fill {
-                    let rect = Bounds::new(
-                        point(px(pane.origin_x + c.x), px(pane.origin_y + r.y)),
-                        size(px(c.width), px(r.height)),
-                    );
-                    window.paint_quad(fill(rect, core_to_rgba(fill_color)));
-                }
-                if let Some(bar) = cache.bars.get(&pos) {
-                    let (x, y) = (pane.origin_x + c.x, pane.origin_y + r.y);
-                    paint_data_bar(bar, x, y, c.width, r.height, theme, window);
-                }
-            }
-        }
-    }
+    paint_fills(&cells, &mut Pen::screen(window, cx));
 
     // 2. 検索一致セルのハイライト。
     if !ctx.find_matches.is_empty() {
@@ -414,178 +410,8 @@ fn paint_pane(
         window.paint_quad(fill(line, theme.line));
     }
 
-    // 4. セルの罫線と文字（結合セルに属するセルは後でまとめて描く）。
-    let merges = cache.map_or(&[][..], |c| c.merges.as_slice());
-    let max_vis_col = pane.cols.last().map_or(1, |c| c.col);
-    let col_map: BTreeMap<u32, ColLayoutItem> = pane.cols.iter().map(|c| (c.col, *c)).collect();
-
-    for r in pane.rows {
-        for c in pane.cols {
-            let pos = Pos::new(r.row, c.col);
-            if merges.iter().any(|m| m.contains(pos)) {
-                continue;
-            }
-            let style = cache.map(|ca| ca.style_at(pos));
-            let cell_x = pane.origin_x + c.x;
-            let cell_y = pane.origin_y + r.y;
-
-            if let Some(st) = style {
-                paint_cell_borders(cell_x, cell_y, c.width, r.height, st, theme, window);
-            }
-
-            let drawn = drawn_cell(pos, cache, ctx.pending);
-            if let Some((raw, kind)) = drawn {
-                let default_style = CellStyle::default();
-                let st = style.map_or(&default_style, |s| s.as_ref());
-
-                // 「選択範囲内で中央」の横幅を計算。
-                let mut draw_x = cell_x;
-                let mut draw_w = c.width;
-                let mut effective_horiz = st.horizontal;
-
-                if let Some(ca) = cache
-                    && st.horizontal == Horizontal::CenterAcross
-                {
-                    if let Some((_, last_col)) = center_across_span(
-                        r.row,
-                        c.col,
-                        max_vis_col,
-                        |p| drawn_cell(p, Some(ca), ctx.pending).is_some(),
-                        |p| ca.style_at(p).clone(),
-                    ) {
-                        if let Some(end_c) = col_map.get(&last_col) {
-                            draw_w = (end_c.x + end_c.width) - c.x;
-                        }
-                        effective_horiz = Horizontal::Center;
-                    }
-                } else if let Some(ca) = cache {
-                    // 文字の右隣への自動はみ出し（右隣が空セルなら広げる）。
-                    let last_spill = text_spill_last_col(
-                        r.row,
-                        c.col,
-                        max_vis_col,
-                        kind,
-                        st,
-                        false,
-                        &ca.cells,
-                        ctx.pending,
-                        merges,
-                    );
-                    if last_spill > c.col
-                        && let Some(end_c) = col_map.get(&last_spill)
-                    {
-                        draw_w = (end_c.x + end_c.width) - c.x;
-                    }
-                }
-
-                // フィルターボタンが載っているセルは右側の余白を確保する。
-                let right_reserve = cache
-                    .and_then(|ca| ca.filter_area)
-                    .filter(|fa| {
-                        r.row == fa.first.row && (fa.first.column..=fa.last.column).contains(&c.col)
-                    })
-                    .map_or(0., |_| FILTER_BUTTON_SIZE + 2.);
-                draw_w = (draw_w - right_reserve).max(4.);
-                draw_x = draw_x.min(cell_x);
-
-                paint_cell_text(
-                    raw,
-                    kind,
-                    cache.and_then(|ca| general_number(pos, ca, ctx.pending)),
-                    st,
-                    effective_horiz,
-                    draw_x,
-                    cell_y,
-                    draw_w,
-                    r.height,
-                    theme,
-                    window,
-                    cx,
-                );
-            }
-        }
-    }
-
-    // 5. 結合セルを1つの大きなセルとして描く（内側のグリッド線を塗りつぶして隠す）。
-    if let Some(ca) = cache {
-        for &merge in &ca.merges {
-            let Some(rect) = pane.area_bounds(merge, ctx.sizes, ctx.scroll, ctx.hidden) else {
-                continue;
-            };
-            let st = ca.style_at(merge.first);
-            let bg = st.fill.map_or(theme.card, core_to_rgba);
-            window.paint_quad(fill(rect, bg));
-            if let Some(bar) = ca.bars.get(&merge.first) {
-                let (x, y) = (rect.origin.x.as_f32(), rect.origin.y.as_f32());
-                let (w, h) = (rect.size.width.as_f32(), rect.size.height.as_f32());
-                paint_data_bar(bar, x, y, w, h, theme, window);
-            }
-
-            // 結合セルの外周罫線（上端・下端・左端・右端はそれぞれ結合の端のセルから取る）。
-            let mx = rect.origin.x.as_f32();
-            let my = rect.origin.y.as_f32();
-            let mw = rect.size.width.as_f32();
-            let mh = rect.size.height.as_f32();
-            paint_border_edge(
-                mx,
-                my,
-                mw,
-                0.,
-                true,
-                ca.style_at(merge.first).borders.top,
-                theme,
-                window,
-            );
-            paint_border_edge(
-                mx,
-                my + mh,
-                mw,
-                0.,
-                true,
-                ca.style_at(merge.last).borders.bottom,
-                theme,
-                window,
-            );
-            paint_border_edge(
-                mx,
-                my,
-                0.,
-                mh,
-                false,
-                ca.style_at(merge.first).borders.left,
-                theme,
-                window,
-            );
-            paint_border_edge(
-                mx + mw,
-                my,
-                0.,
-                mh,
-                false,
-                ca.style_at(merge.last).borders.right,
-                theme,
-                window,
-            );
-
-            if let Some((raw, kind)) = drawn_cell(merge.first, Some(ca), ctx.pending) {
-                let general = general_number(merge.first, ca, ctx.pending);
-                paint_cell_text(
-                    raw,
-                    kind,
-                    general,
-                    st,
-                    st.horizontal,
-                    mx,
-                    my,
-                    mw,
-                    mh,
-                    theme,
-                    window,
-                    cx,
-                );
-            }
-        }
-    }
+    // 4. セルの罫線と文字。
+    paint_contents(&cells, &mut Pen::screen(window, cx));
 
     // コメントのあるセルの、右上の印。
     for &at in cache.iter().flat_map(|ca| &ca.notes) {
@@ -701,6 +527,203 @@ fn paint_pane(
     }
 }
 
+/// 並んだセルと、その置き場所。画面の1つの枠か、紙の1ページ。
+pub struct CellFrame<'a> {
+    pub x: f32,
+    pub y: f32,
+    pub cols: &'a [ColLayoutItem],
+    pub rows: &'a [RowLayoutItem],
+    pub cache: Option<&'a VisibleCache>,
+    /// まだ入れていない入力。
+    pub pending: &'a BTreeMap<Pos, String>,
+    /// 範囲の置き場所。見えなければ `None`。
+    pub place: &'a dyn Fn(Area) -> Option<Bounds<Pixels>>,
+    /// フィルターのボタンの場所を空けるか。
+    pub filter_buttons: bool,
+    pub theme: Theme,
+}
+
+/// セルの塗りと、データバー。
+pub fn paint_fills(frame: &CellFrame, pen: &mut Pen) {
+    let Some(cache) = frame.cache else { return };
+    for r in frame.rows {
+        for c in frame.cols {
+            let pos = Pos::new(r.row, c.col);
+            let (x, y) = (frame.x + c.x, frame.y + r.y);
+            if let Some(color) = cache.style_at(pos).fill {
+                let rect = Bounds::new(point(px(x), px(y)), size(px(c.width), px(r.height)));
+                pen.fill(rect, core_to_rgba(color));
+            }
+            if let Some(bar) = cache.bars.get(&pos) {
+                paint_data_bar(bar, x, y, c.width, r.height, frame.theme, pen);
+            }
+        }
+    }
+}
+
+/// 罫線と文字。結合したセルは、後でまとめて描く。
+pub fn paint_contents(frame: &CellFrame, pen: &mut Pen) {
+    let (cache, theme) = (frame.cache, frame.theme);
+    let merges = cache.map_or(&[][..], |c| c.merges.as_slice());
+    let max_vis_col = frame.cols.last().map_or(1, |c| c.col);
+    let col_map: BTreeMap<u32, ColLayoutItem> = frame.cols.iter().map(|c| (c.col, *c)).collect();
+
+    for r in frame.rows {
+        for c in frame.cols {
+            let pos = Pos::new(r.row, c.col);
+            if merges.iter().any(|m| m.contains(pos)) {
+                continue;
+            }
+            let style = cache.map(|ca| ca.style_at(pos));
+            let cell_x = frame.x + c.x;
+            let cell_y = frame.y + r.y;
+
+            if let Some(st) = style {
+                paint_cell_borders(cell_x, cell_y, c.width, r.height, st, theme, pen);
+            }
+
+            let drawn = drawn_cell(pos, cache, frame.pending);
+            if let Some((raw, kind)) = drawn {
+                let default_style = CellStyle::default();
+                let st = style.map_or(&default_style, |s| s.as_ref());
+
+                // 「選択範囲内で中央」の横幅を計算。
+                let mut draw_x = cell_x;
+                let mut draw_w = c.width;
+                let mut effective_horiz = st.horizontal;
+
+                if let Some(ca) = cache
+                    && st.horizontal == Horizontal::CenterAcross
+                {
+                    if let Some((_, last_col)) = center_across_span(
+                        r.row,
+                        c.col,
+                        max_vis_col,
+                        |p| drawn_cell(p, Some(ca), frame.pending).is_some(),
+                        |p| ca.style_at(p).clone(),
+                    ) {
+                        if let Some(end_c) = col_map.get(&last_col) {
+                            draw_w = (end_c.x + end_c.width) - c.x;
+                        }
+                        effective_horiz = Horizontal::Center;
+                    }
+                } else if let Some(ca) = cache {
+                    // 文字の右隣への自動はみ出し（右隣が空セルなら広げる）。
+                    let last_spill = text_spill_last_col(
+                        r.row,
+                        c.col,
+                        max_vis_col,
+                        kind,
+                        st,
+                        false,
+                        &ca.cells,
+                        frame.pending,
+                        merges,
+                    );
+                    if last_spill > c.col
+                        && let Some(end_c) = col_map.get(&last_spill)
+                    {
+                        draw_w = (end_c.x + end_c.width) - c.x;
+                    }
+                }
+
+                // フィルターボタンが載っているセルは右側の余白を確保する。
+                let right_reserve = cache
+                    .and_then(|ca| ca.filter_area)
+                    .filter(|_| frame.filter_buttons)
+                    .filter(|fa| {
+                        r.row == fa.first.row && (fa.first.column..=fa.last.column).contains(&c.col)
+                    })
+                    .map_or(0., |_| FILTER_BUTTON_SIZE + 2.);
+                draw_w = (draw_w - right_reserve).max(4.);
+                draw_x = draw_x.min(cell_x);
+
+                paint_cell_text(
+                    raw,
+                    kind,
+                    cache.and_then(|ca| general_number(pos, ca, frame.pending)),
+                    st,
+                    effective_horiz,
+                    draw_x,
+                    cell_y,
+                    draw_w,
+                    r.height,
+                    theme,
+                    pen,
+                );
+            }
+        }
+    }
+
+    // 結合セルを1つの大きなセルとして描く（内側のグリッド線を塗りつぶして隠す）。
+    if let Some(ca) = cache {
+        for &merge in &ca.merges {
+            let Some(rect) = (frame.place)(merge) else {
+                continue;
+            };
+            let st = ca.style_at(merge.first);
+            let bg = st.fill.map_or(theme.card, core_to_rgba);
+            pen.fill(rect, bg);
+            if let Some(bar) = ca.bars.get(&merge.first) {
+                let (x, y) = (rect.origin.x.as_f32(), rect.origin.y.as_f32());
+                let (w, h) = (rect.size.width.as_f32(), rect.size.height.as_f32());
+                paint_data_bar(bar, x, y, w, h, theme, pen);
+            }
+
+            // 結合セルの外周罫線（上端・下端・左端・右端はそれぞれ結合の端のセルから取る）。
+            let mx = rect.origin.x.as_f32();
+            let my = rect.origin.y.as_f32();
+            let mw = rect.size.width.as_f32();
+            let mh = rect.size.height.as_f32();
+            paint_border_edge(
+                mx,
+                my,
+                mw,
+                0.,
+                true,
+                ca.style_at(merge.first).borders.top,
+                theme,
+                pen,
+            );
+            paint_border_edge(
+                mx,
+                my + mh,
+                mw,
+                0.,
+                true,
+                ca.style_at(merge.last).borders.bottom,
+                theme,
+                pen,
+            );
+            paint_border_edge(
+                mx,
+                my,
+                0.,
+                mh,
+                false,
+                ca.style_at(merge.first).borders.left,
+                theme,
+                pen,
+            );
+            paint_border_edge(
+                mx + mw,
+                my,
+                0.,
+                mh,
+                false,
+                ca.style_at(merge.last).borders.right,
+                theme,
+                pen,
+            );
+
+            if let Some((raw, kind)) = drawn_cell(merge.first, Some(ca), frame.pending) {
+                let general = general_number(merge.first, ca, frame.pending);
+                paint_cell_text(raw, kind, general, st, st.horizontal, mx, my, mw, mh, theme, pen);
+            }
+        }
+    }
+}
+
 /// 数式の参照の枠。薄い塗り、縁、四隅のつまみ。
 fn paint_frames(pane: &PaneGeometry<'_>, ctx: &PaintContext<'_>, window: &mut Window) {
     for (index, frame) in ctx.frames.iter().enumerate() {
@@ -747,15 +770,7 @@ fn around(outer: Bounds<Pixels>, hole: Option<Bounds<Pixels>>) -> Vec<Bounds<Pix
 }
 
 /// 条件付き書式のデータバー。数字が読めるように、色を薄める。
-fn paint_data_bar(
-    bar: &Bar,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    theme: Theme,
-    window: &mut Window,
-) {
+fn paint_data_bar(bar: &Bar, x: f32, y: f32, width: f32, height: f32, theme: Theme, pen: &mut Pen) {
     // 罫線にかからないように、内側に描く。
     let (x, y) = (x + 2., y + 2.);
     let (width, height) = ((width - 5.).max(0.), (height - 5.).max(0.));
@@ -764,10 +779,10 @@ fn paint_data_bar(
         point(px(x + width * bar.start as f32), px(y)),
         size(px(width * bar.length as f32), px(height)),
     );
-    window.paint_quad(fill(body, color));
+    pen.fill(body, color);
     if bar.axis > 0. && bar.axis < 1. {
         let axis = point(px(x + width * bar.axis as f32), px(y));
-        window.paint_quad(fill(Bounds::new(axis, size(px(1.), px(height))), theme.ink(0.35)));
+        pen.fill(Bounds::new(axis, size(px(1.), px(height))), theme.ink(0.35));
     }
 }
 
@@ -799,8 +814,7 @@ fn paint_cell_text(
     w: f32,
     h: f32,
     theme: Theme,
-    window: &mut Window,
-    cx: &mut App,
+    pen: &mut Pen,
 ) {
     let font_px = font_size_px(style.font_size);
     let line_h = line_height(font_px);
@@ -813,28 +827,16 @@ fn paint_cell_text(
         ink_core
     };
     let ink = core_to_rgba(ink_core);
-    let underline = style.underline.then(|| UnderlineStyle {
-        thickness: px(1.),
-        color: Some(ink.into()),
-        wavy: false,
-    });
-    let strikethrough = style
-        .strikethrough
-        .then(|| StrikethroughStyle { thickness: px(1.), color: Some(ink.into()) });
+    let look = Look {
+        underline: style.underline,
+        strikethrough: style.strikethrough,
+        ..Look::new(font.clone(), font_px, ink)
+    };
 
     let pad = 6.0f32;
     let indent_px = f32::from(style.indent) * 8.0;
     let avail_w = text_width(w, style);
     let cell_bounds = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
-
-    let make_run = |len: usize| TextRun {
-        len,
-        font: font.clone(),
-        color: ink.into(),
-        background_color: None,
-        underline,
-        strikethrough,
-    };
 
     let horiz = match effective_horiz {
         Horizontal::General => match kind {
@@ -846,14 +848,14 @@ fn paint_cell_text(
     };
 
     if style.wrap {
-        let lines = wrap_with_font(raw, avail_w, &font, font_px, window);
+        let lines = wrap_with_font(raw, avail_w, &font, font_px, pen.window());
         let total_text_h = (lines.len() as f32) * line_h;
         let start_y = match style.vertical {
             Vertical::Top => y + 2.,
             Vertical::Center => y + ((h - total_text_h) * 0.5).max(1.),
             Vertical::Bottom => y + (h - total_text_h - 2.).max(1.),
         };
-        window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {
+        pen.clip(cell_bounds, |pen| {
             for (idx, line) in lines.into_iter().enumerate() {
                 let piece = raw[line].trim_end().to_owned();
                 if piece.is_empty() {
@@ -863,63 +865,39 @@ fn paint_cell_text(
                 if ly > y + h {
                     break;
                 }
-                let run = make_run(piece.len());
-                let shaped =
-                    window.text_system().shape_line(piece.into(), px(font_px), &[run], None);
-                let tw = shaped.width.as_f32();
+                let shaped = pen.line(&piece, &look);
+                let tw = shaped.width();
                 let tx = match horiz {
                     Horizontal::Right => (x + w - pad - indent_px - tw).max(x + 2.),
                     Horizontal::Center | Horizontal::CenterAcross => x + ((w - tw) * 0.5).max(2.),
                     Horizontal::Left | Horizontal::General => x + pad + indent_px,
                 };
-                let _ = shaped.paint(
-                    point(px(tx), px(ly)),
-                    px(line_h),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+                pen.text(&shaped, point(px(tx), px(ly)), px(line_h));
             }
         });
         return;
     }
 
-    // 1行表示（改行は空白に置換して shape_line の制約を守る）。
-    let single =
-        if raw.contains(['\r', '\n']) { raw.replace(['\r', '\n'], " ") } else { raw.to_owned() };
-    let run = make_run(single.len());
-    let mut shaped = window.text_system().shape_line(single.into(), px(font_px), &[run], None);
-    let mut tw = shaped.width.as_f32();
+    // 1行表示（改行は空白になる）。
+    let mut shaped = pen.line(raw, &look);
+    let mut tw = shaped.width();
 
     // 小数を丸めれば入る数は、丸めて見せる。
     if tw > avail_w + 0.5
         && let Some(number) = general
+        && let Some(text) =
+            rounded_to_fit(number, |text| pen.line(text, &look).width() <= avail_w + 0.5)
     {
-        let width = |text: &str| {
-            let run = make_run(text.len());
-            let system = window.text_system();
-            system.shape_line(text.to_owned().into(), px(font_px), &[run], None).width.as_f32()
-        };
-        if let Some(text) = rounded_to_fit(number, |text| width(text) <= avail_w + 0.5) {
-            let run = make_run(text.len());
-            shaped = window.text_system().shape_line(text.into(), px(font_px), &[run], None);
-            tw = shaped.width.as_f32();
-        }
+        shaped = pen.line(&text, &look);
+        tw = shaped.width();
     }
 
     // 数値・日付が列幅に収まらないときは ### を表示する。
     if kind == CellKind::Number && tw > avail_w + 0.5 {
-        let hash_run = make_run(1);
-        let hash_w = window
-            .text_system()
-            .shape_line("#".into(), px(font_px), &[hash_run], None)
-            .width
-            .as_f32();
+        let hash_w = pen.line("#", &look).width();
         if let Some(hashes) = overflow_hashes(kind, false, tw, avail_w, hash_w) {
-            let hrun = make_run(hashes.len());
-            shaped = window.text_system().shape_line(hashes.into(), px(font_px), &[hrun], None);
-            tw = shaped.width.as_f32();
+            shaped = pen.line(&hashes, &look);
+            tw = shaped.width();
         }
     }
 
@@ -933,8 +911,8 @@ fn paint_cell_text(
         Vertical::Center => y + ((h - line_h) * 0.5).max(1.),
         Vertical::Bottom => y + (h - line_h - 2.).max(1.),
     };
-    window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {
-        let _ = shaped.paint(point(px(tx), px(ty)), px(line_h), TextAlign::Left, None, window, cx);
+    pen.clip(cell_bounds, |pen| {
+        pen.text(&shaped, point(px(tx), px(ty)), px(line_h));
     });
 }
 
@@ -945,20 +923,20 @@ fn paint_cell_borders(
     h: f32,
     style: &CellStyle,
     theme: Theme,
-    window: &mut Window,
+    pen: &mut Pen,
 ) {
     let b = style.borders;
     if b.top.kind != BorderKind::None {
-        paint_border_edge(x, y, w, 0., true, b.top, theme, window);
+        paint_border_edge(x, y, w, 0., true, b.top, theme, pen);
     }
     if b.bottom.kind != BorderKind::None {
-        paint_border_edge(x, y + h, w, 0., true, b.bottom, theme, window);
+        paint_border_edge(x, y + h, w, 0., true, b.bottom, theme, pen);
     }
     if b.left.kind != BorderKind::None {
-        paint_border_edge(x, y, 0., h, false, b.left, theme, window);
+        paint_border_edge(x, y, 0., h, false, b.left, theme, pen);
     }
     if b.right.kind != BorderKind::None {
-        paint_border_edge(x + w, y, 0., h, false, b.right, theme, window);
+        paint_border_edge(x + w, y, 0., h, false, b.right, theme, pen);
     }
 }
 
@@ -971,7 +949,7 @@ fn paint_border_edge(
     horizontal: bool,
     border: Border,
     theme: Theme,
-    window: &mut Window,
+    pen: &mut Pen,
 ) {
     if border.kind == BorderKind::None {
         return;
@@ -994,27 +972,15 @@ fn paint_border_edge(
             } else {
                 Bounds::new(point(px(x - thickness * 0.5), px(y)), size(px(thickness), px(h)))
             };
-            window.paint_quad(fill(bounds, color));
+            pen.fill(bounds, color);
         }
         BorderKind::Double => {
             if horizontal {
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x), px(y - 1.5)), size(px(w), px(1.))),
-                    color,
-                ));
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x), px(y + 0.5)), size(px(w), px(1.))),
-                    color,
-                ));
+                pen.fill(Bounds::new(point(px(x), px(y - 1.5)), size(px(w), px(1.))), color);
+                pen.fill(Bounds::new(point(px(x), px(y + 0.5)), size(px(w), px(1.))), color);
             } else {
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x - 1.5), px(y)), size(px(1.), px(h))),
-                    color,
-                ));
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x + 0.5), px(y)), size(px(1.), px(h))),
-                    color,
-                ));
+                pen.fill(Bounds::new(point(px(x - 1.5), px(y)), size(px(1.), px(h))), color);
+                pen.fill(Bounds::new(point(px(x + 0.5), px(y)), size(px(1.), px(h))), color);
             }
         }
         BorderKind::Dashed | BorderKind::Dotted => {
@@ -1030,7 +996,7 @@ fn paint_border_edge(
                 } else {
                     Bounds::new(point(px(x - 0.5), px(y + offset)), size(px(1.), px(seg)))
                 };
-                window.paint_quad(fill(bounds, color));
+                pen.fill(bounds, color);
                 offset += step;
             }
         }

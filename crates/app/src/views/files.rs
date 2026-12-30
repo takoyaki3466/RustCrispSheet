@@ -31,6 +31,7 @@ impl Root {
 
     /// 窓を閉じる前。未確定の入力を先に確定し、変更のあるブックがあれば確認を出す。
     pub(crate) fn on_should_close(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.keep_print_setup();
         if self.force_close {
             return true;
         }

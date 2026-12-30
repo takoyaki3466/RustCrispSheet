@@ -42,6 +42,16 @@ pub fn documents() -> PathBuf {
         .unwrap_or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default())
 }
 
+/// いまの日付と時刻。
+pub fn now() -> (String, String) {
+    // SAFETY: 時計を読むだけ。
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (
+        format!("{}/{}/{}", now.wYear, now.wMonth, now.wDay),
+        format!("{}:{:02}", now.wHour, now.wMinute),
+    )
+}
+
 /// Windows の利用者名。
 pub fn user() -> String {
     std::env::var("USERNAME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "利用者".to_owned())

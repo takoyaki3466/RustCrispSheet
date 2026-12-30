@@ -13,6 +13,7 @@ mod overlay;
 mod palette;
 mod panels;
 mod pointing;
+mod print;
 mod rail;
 mod rules;
 #[cfg(test)]
@@ -192,6 +193,9 @@ pub struct Root {
     pub(crate) place_input: Entity<TextInput>,
     pub(crate) table_input: Entity<TextInput>,
     pub(crate) table_naming: Option<tables::TableNaming>,
+    pub(crate) print: Option<print::PrintView>,
+    /// 印刷の倍率。
+    pub(crate) print_input: Entity<TextInput>,
     /// 「表」の操作盤のスクロール。
     pub(crate) table_scroll: gpui::ScrollHandle,
     /// 裏の処理のために読めず、数式バーを合わせられなかった。
@@ -259,6 +263,10 @@ impl Root {
                 },
             ));
         }
+        let print_input = cx.new(|cx| TextInput::new("100", cx));
+        subscriptions.push(cx.subscribe_in(&print_input, window, |this, _, _: &Changed, _, cx| {
+            this.print_scale_typed(cx)
+        }));
         // 表と入力欄の割り当てより先に、候補の一覧と編集中の矢印を扱う。
         let weak = cx.entity().downgrade();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
@@ -332,6 +340,8 @@ impl Root {
             place_input,
             table_input: cx.new(|cx| TextInput::new("テーブルの名前", cx)),
             table_naming: None,
+            print: None,
+            print_input,
             table_scroll: gpui::ScrollHandle::new(),
             inputs_stale: false,
             input_modes: InputModes::default(),
@@ -355,6 +365,7 @@ impl Root {
             || self.workspace.merge_prompt.is_some()
             || !self.found_backups.is_empty()
             || self.is_macro_open()
+            || self.print.is_some()
     }
 
     /// 確認の画面を出したときと閉じたときに、入力先を移す。
@@ -384,7 +395,9 @@ impl Root {
             self.cancel_save(cx);
         }
         // 流れ図の上に確認の画面があれば、上の1枚だけを閉じる。
-        if !asking {
+        if !asking && self.print.is_some() {
+            self.close_print(cx);
+        } else if !asking {
             self.close_macro(cx);
         }
         self.confirm_close = None;
@@ -887,6 +900,8 @@ impl Root {
             if event.keystroke.key == "escape" {
                 self.dismiss_modal(cx);
                 cx.stop_propagation();
+            } else if self.print_key(&event.keystroke.key, window, cx) {
+                cx.stop_propagation();
             }
             return;
         }
@@ -1052,6 +1067,7 @@ impl Render for Root {
         self.follow_sheet();
         self.sync_fields(window, cx);
         self.update_modal_focus(window, cx);
+        self.settle_print(window, cx);
         self.refresh_hidden_rows_if_needed(window, cx);
         self.refresh_summary_if_needed(window, cx);
         let theme = self.theme;
@@ -1332,6 +1348,7 @@ impl Render for Root {
             )
             .on_action(cx.listener(|this, _: &grid::OpenWriting, w, cx| this.open_writing(w, cx)))
             .on_action(cx.listener(|this, _: &grid::EditNote, w, cx| this.edit_note(w, cx)))
+            .on_action(cx.listener(|this, _: &grid::Print, w, cx| this.open_print(w, cx)))
             .on_action(cx.listener(|this, _: &grid::MakeTable, w, cx| this.make_table(w, cx)))
             .on_action(cx.listener(|this, _: &grid::ShowNames, w, cx| {
                 this.show_group(Group::Names, w, cx);
@@ -1401,6 +1418,7 @@ impl Render for Root {
             .children(self.sheet_menu(window, cx))
             .children(self.cell_menu(window, cx))
             .when(self.workspace.palette.open, |d| d.child(self.command_palette_overlay(cx)))
+            .children(self.print_dialog(window, cx))
             .children(self.merge_dialog(cx))
             .when(!self.found_backups.is_empty(), |d| d.child(self.restore_dialog(cx)))
             .when_some(self.confirm_close, |d, target| d.child(self.close_dialog(target, cx)))

@@ -30,6 +30,7 @@ use super::chart::{
 use super::formula::{TableRef, from_file, mentions_table, to_file};
 use super::note;
 use super::package::{Changes, Package, options, relations_name, relations_of};
+use super::print;
 use super::read::{Shared, SheetPart, TablePart, Template};
 use super::sheet::{
     ColumnStyles, Writer, column_styles, height_points, height_px, on_table, place, read_filter,
@@ -931,6 +932,44 @@ impl Saver<'_> {
         }
     }
 
+    /// 印刷の範囲と繰り返しの名前を、設定に合わせる。`news` は、新しい順のシート。
+    fn change_print_names(&self, root: &mut Element, news: &[(Option<usize>, Element)]) {
+        for (now, sheet) in self.names.iter().enumerate() {
+            let setup = self.book.print(now);
+            let here = |(_, element): &(_, Element)| element.attr("name").as_ref() == Some(sheet);
+            let Some(index) = news.iter().position(here).map(|index| index.to_string()) else {
+                continue;
+            };
+            for kind in [print::PRINT_AREA, print::PRINT_TITLES] {
+                let own = |element: &Element| {
+                    element.attr("name").as_deref() == Some(kind)
+                        && element.attr("localSheetId").as_ref() == Some(&index)
+                };
+                let wanted = print::write_name(kind, sheet, setup);
+                let old = root.child("definedNames").and_then(|n| n.elements().find(|e| own(e)));
+                let same =
+                    |old: &Element| print::same_name_text(kind, &old.text(), &self.names, setup);
+                if old.map_or(wanted.is_none(), same) {
+                    continue;
+                }
+                if root.child("definedNames").is_none() {
+                    let element = Element::new(&root.sibling_name("definedNames"));
+                    let before = ["sheets", "functionGroups", "externalReferences"];
+                    insert_after(root, element, &before);
+                }
+                let Some(names) = root.child_mut("definedNames") else { continue };
+                names.retain(|element| !own(element));
+                if let Some(text) = wanted {
+                    let name = names.sibling_name("definedName");
+                    let mut element = Element::new(&name).with("name", kind);
+                    element.set_attr("localSheetId", Some(&index));
+                    element.set_text(&text);
+                    names.children.push(Node::Element(element));
+                }
+            }
+        }
+    }
+
     fn writer(&self, now: usize, prefix: String) -> Writer<'_> {
         Writer {
             book: self.book,
@@ -1082,6 +1121,7 @@ impl Saver<'_> {
             });
             self.adjust().names(names, |old| Some((*firsts.get(old)?, moved(old)?)));
         }
+        self.change_print_names(root, &news);
         infos.retain(|info| info.origin.is_none() || info.edited);
         if !infos.is_empty() && root.child("definedNames").is_none() {
             let element = Element::new(&root.sibling_name("definedNames"));

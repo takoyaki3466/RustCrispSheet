@@ -421,6 +421,7 @@ impl Root {
             .child(action(glyph::NEW_FILE, "新しいブック", "Ctrl+N", CommandId::NewBook))
             .child(action(glyph::OPEN, "開く", "Ctrl+O", CommandId::OpenBook))
             .child(action(glyph::SAVE_AS, "別名で保存", "Ctrl+Shift+S", CommandId::SaveBookAs))
+            .child(action(glyph::PRINT, "印刷・PDF", "Ctrl+P", CommandId::Print))
             .into_any_element();
         let mut all =
             vec![actions, self.group(Group::Books, |this, cx| Some(this.book_list(cx)), cx)];

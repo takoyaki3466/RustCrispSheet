@@ -34,6 +34,7 @@ pub mod glyph {
     pub const REDO: &str = "\u{E7A6}";
     pub const OPEN: &str = "\u{E8E5}";
     pub const SAVE_AS: &str = "\u{E792}";
+    pub const PRINT: &str = "\u{E749}";
     pub const NEW_FILE: &str = "\u{E8A5}";
     pub const EDIT: &str = "\u{E70F}";
 }

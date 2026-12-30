@@ -20,6 +20,7 @@ use super::chart::{Context, Grid, chart_relation, has_chart, read_anchor, read_c
 use super::formula::{TableRef, from_file};
 use super::note::{read_notes, read_persons};
 use super::package::{Bytes, Package};
+use super::print;
 use super::sheet::{
     ReadFilter, ReadRules, Source, height_px, read_columns, read_defaults, read_filter,
     read_frozen, read_merges,
@@ -232,6 +233,20 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
     }
     for (part, (table, _)) in tables.iter().zip(looks) {
         Arc::make_mut(&mut extras[part.table.sheet].tables).push(table);
+    }
+    // 印刷の範囲と、繰り返す行と列。
+    for element in root.child("definedNames").into_iter().flat_map(Element::elements) {
+        let home = element.attr("localSheetId").and_then(|index| index.parse::<usize>().ok());
+        let Some(Some(sheet)) = home.and_then(|home| index_in_book.get(home)) else { continue };
+        let setup = Arc::make_mut(&mut extras[*sheet].print);
+        match element.attr("name").as_deref() {
+            Some(print::PRINT_AREA) => setup.areas = print::read_areas(&element.text(), &names),
+            Some(print::PRINT_TITLES) => {
+                let titles = print::read_titles(&element.text(), &names);
+                (setup.title_rows, setup.title_columns) = titles;
+            }
+            _ => {}
+        }
     }
     book.load_extras(extras.clone(), Vec::new());
     let (mut charts, unknown_charts) = read_charts(&mut package, &sheets, &book, &names, &styles)?;
@@ -529,6 +544,7 @@ impl SheetSource<'_> {
             sizes: found.sizes,
             notes: Arc::default(),
             tables: Arc::default(),
+            print: Arc::new(print::read_print(&head, &tail)),
         };
         let filter = find(&tail, "autoFilter").as_ref().and_then(read_filter);
         let rules = source.read(&tail);

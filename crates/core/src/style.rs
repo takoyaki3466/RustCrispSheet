@@ -407,7 +407,7 @@ impl StyleSheet {
         self.default.wrap || self.cols.values().any(|s| s.wrap)
     }
 
-    pub(crate) fn cell_styles(&self) -> &BTreeMap<Pos, Arc<CellStyle>> {
+    pub fn cell_styles(&self) -> &BTreeMap<Pos, Arc<CellStyle>> {
         &self.cells
     }
 

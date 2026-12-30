@@ -23,6 +23,7 @@ pub mod load;
 pub mod merged;
 pub mod names;
 pub mod note;
+pub mod print;
 pub mod refs;
 pub mod sizes;
 pub mod sort;
