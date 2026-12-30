@@ -716,7 +716,7 @@ pub fn enter_text(
             }
         }
     }
-    book.set_cells(sheet, "入力", vec![(at, cell)])
+    book.enter_cells(sheet, "入力", vec![(at, cell)])
         .map(|()| info)
         .map_err(|error| Refusal { message: error.to_string(), can_continue: false })
 }

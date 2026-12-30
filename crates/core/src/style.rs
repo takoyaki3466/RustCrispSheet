@@ -454,6 +454,14 @@ impl StyleSheet {
         Arc::clone(&self.default)
     }
 
+    /// 書式のないセルに、ほかのセルの書式を写す。
+    pub(crate) fn copy_to_plain(&mut self, from: Pos, to: Pos) {
+        let style = self.get(from);
+        if to.is_valid() && !self.cells.contains_key(&to) && self.get(to) != style {
+            Arc::make_mut(&mut self.cells).insert(to, style);
+        }
+    }
+
     /// 範囲に書式を当てる。全行・全列・シート全体でも、持っている要素だけを更新する。
     pub fn apply(&mut self, area: Area, patch: &StylePatch) {
         if patch.is_empty() {

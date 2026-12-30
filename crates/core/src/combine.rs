@@ -24,6 +24,7 @@ pub enum Part {
     Sizes,
     Charts,
     Notes,
+    Tables,
     Names,
 }
 
@@ -39,6 +40,7 @@ impl Part {
             Part::Sizes => "列の幅と行の高さ",
             Part::Charts => "グラフ",
             Part::Notes => "コメント",
+            Part::Tables => "テーブル",
             Part::Names => "名前",
         }
     }
@@ -188,6 +190,18 @@ pub fn combine_extras(
     whole!(conditions, Part::Conditions);
     whole!(validations, Part::Validations);
     whole!(notes, Part::Notes);
+    // ファイルの中での場所と番号は、中身の違いに数えない。
+    let [was, own, other] = [base, mine, theirs].map(|side| {
+        side.tables.iter().map(crate::table::Table::without_origin).collect::<Vec<_>>()
+    });
+    result.tables = match choose(&was, &own, &other) {
+        Some(chosen) if *chosen == other => theirs.tables.clone(),
+        Some(_) => mine.tables.clone(),
+        None => {
+            note(Part::Tables, 1);
+            if prefer_mine(Part::Tables) { mine } else { theirs }.tables.clone()
+        }
+    };
     (result, clashes)
 }
 

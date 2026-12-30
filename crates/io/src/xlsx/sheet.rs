@@ -22,7 +22,7 @@ use table_editor_core::{Area, Axis, Book, ColumnKind, Frozen, Pos, Sizes, Value,
 
 use super::cells::unescape_control;
 use super::color::hex;
-use super::formula::{Table, from_file, to_file};
+use super::formula::{TableRef, from_file, to_file};
 use super::styles::{Styles, from_condition, to_condition};
 use super::xml::{Element, Node};
 use crate::error::{Error, Result};
@@ -337,7 +337,7 @@ pub struct Writer<'a> {
     pub names: &'a [String],
     pub styles: &'a RefCell<Styles>,
     /// シートの番号を、今のブックに合わせたテーブル。
-    pub tables: &'a [Table],
+    pub tables: &'a [TableRef],
     /// ファイルの長さの決まりを守るか。
     pub strict: bool,
     /// 要素の名前に付ける接頭辞（`x:` など）。
@@ -519,7 +519,7 @@ impl Writer<'_> {
         }
     }
 
-    fn write_filter(&self, filter: &Filter) -> Element {
+    pub fn write_filter(&self, filter: &Filter) -> Element {
         let area = filter.area();
         let mut out = self.make("autoFilter").with("ref", &area.to_string());
         for column in area.first.column..=area.last.column {
@@ -971,7 +971,7 @@ impl Writer<'_> {
     }
 }
 
-pub fn on_table(tables: &[Table], sheet: usize, area: Area) -> bool {
+pub fn on_table(tables: &[TableRef], sheet: usize, area: Area) -> bool {
     tables.iter().any(|table| {
         table.sheet == sheet
             && table.area.first.row <= area.last.row
@@ -1040,11 +1040,11 @@ pub fn read_merges(list: Option<&Element>) -> Vec<Area> {
 }
 
 /// 日付のまとまり（年だけ、年と月など）。年から秒までを、書いてあるところまで持つ。
-type DateGroup = (u32, Vec<u32>);
+pub type DateGroup = (u32, Vec<u32>);
 
 pub struct ReadFilter {
     pub filter: Filter,
-    dates: Vec<DateGroup>,
+    pub dates: Vec<DateGroup>,
     /// アプリが知らない条件（色など）の数。
     pub unknown: usize,
 }
@@ -1222,7 +1222,7 @@ fn read_filter_rule(rule: &Element) -> Option<filter::Rule> {
 /// 決まりを読むときに見るもの。
 pub struct Source<'a> {
     pub styles: &'a Styles,
-    pub tables: &'a [Table],
+    pub tables: &'a [TableRef],
     pub sheet: usize,
     pub names: &'a [String],
 }

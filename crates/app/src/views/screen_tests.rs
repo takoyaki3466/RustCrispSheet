@@ -10,13 +10,14 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PlatformInput, Window, point, px, size,
 };
 use table_editor_core::address::Pos;
-use table_editor_core::{Area, sort};
+use table_editor_core::{Area, Value, sort};
 
 use super::history::VersionUse;
 use super::{EDGE, HEADER, PANEL, RAIL, Root};
 use crate::grid::commands::CommandId;
 use crate::grid::document::cell_edit_text;
 use crate::grid::m4::SidePanel;
+use crate::grid::m5::enter_text;
 use crate::grid::sections::{Group, Section};
 use crate::grid::state::EditOrigin;
 
@@ -1534,5 +1535,54 @@ fn names_are_added_used_and_changed_on_the_screen() {
         s.keys("escape");
         s.command(CommandId::ShowNames);
         s.draw();
+    });
+}
+
+#[test]
+fn tables_are_made_grown_and_changed_on_the_screen() {
+    on_screen(1280., 800., |s| {
+        s.pick(Modifiers::default(), 1, &["A1"]);
+        s.keys("k enter a enter b enter");
+        s.pick(Modifiers::default(), 1, &["B1"]);
+        s.keys("n enter 1 enter 2 enter");
+        let table = |s: &mut Screen| {
+            s.with(|root, _| root.workspace.doc().read_book(|b| b.tables(0).first().cloned()))
+                .unwrap()
+        };
+        s.pick(Modifiers::default(), 1, &["A2"]);
+        s.keys("ctrl-t");
+        let made = table(s).unwrap();
+        assert_eq!((made.area.to_string().as_str(), made.header), ("A1:B3", true));
+        assert_eq!(s.section().0, Some(Section::Table));
+        // すぐ下に打つと広がり、1回で元に戻る。
+        s.pick(Modifiers::default(), 1, &["B4"]);
+        s.keys("5 enter");
+        assert_eq!(table(s).unwrap().area.to_string(), "A1:B4");
+        s.keys("ctrl-z");
+        assert_eq!(table(s).unwrap().area.to_string(), "A1:B3");
+        // 「表[列]」は番地になる。
+        let name = table(s).unwrap().name;
+        s.with(|root, _| {
+            let doc = root.workspace.doc_mut();
+            let done = doc.write_book(|b| {
+                enter_text(b, 0, Pos::new(1, 4), &format!("=SUM({name}[n])"), false)
+            });
+            assert_eq!(done, Some(Ok(None)));
+            assert_eq!(doc.read_book(|b| b.value(0, Pos::new(1, 4))), Some(Value::Number(3.)));
+        });
+        // フィルターはテーブルの範囲に付き、もう一度の Ctrl+T では設定を見せるだけ。
+        s.pick(Modifiers::default(), 1, &["A2"]);
+        s.keys("ctrl-shift-l ctrl-t");
+        let filter = s.with(|root, _| {
+            root.workspace.doc().read_book(|b| b.filter(0).map(|f| f.area().to_string()))
+        });
+        assert_eq!(filter, Some(Some("A1:B3".to_owned())));
+        // 名前を変える。
+        s.with(|root, _| {
+            let doc = root.workspace.doc_mut();
+            let id = doc.read_book(|b| b.tables(0)[0].id).unwrap();
+            doc.write_book(|b| b.set_table_totals(0, id, true)).unwrap().unwrap();
+        });
+        assert_eq!(table(s).unwrap().area.to_string(), "A1:B4");
     });
 }

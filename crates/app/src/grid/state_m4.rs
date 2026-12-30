@@ -384,7 +384,8 @@ impl WorkspaceState {
         }
         let area = self.selection_area();
         let Some(res) = self.doc_mut().write_book(|b| {
-            let target = detect_table_area(b, sheet, area);
+            let table = b.table_at(sheet, area.first).map(|table| table.filter_area());
+            let target = table.unwrap_or_else(|| detect_table_area(b, sheet, area));
             let Some(f) = filter::Filter::new(target) else {
                 return Err(EditError::OutOfRange);
             };

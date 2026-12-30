@@ -517,3 +517,28 @@ fn names_added_on_both_sides_are_all_kept() {
     names.sort();
     assert_eq!(names, ["相手", "自分"]);
 }
+
+#[test]
+fn tables_added_on_both_sides_get_different_names() {
+    let folder = Folder::new("tables");
+    let path = folder.0.join("a.xlsx");
+    let mut file = Document::new();
+    file.book.add_sheet().unwrap();
+    for sheet in 0..2 {
+        for (place, text) in [("A1", "数"), ("A2", "1")] {
+            file.book.type_text(sheet, at(place), text).unwrap();
+        }
+    }
+    file.save_as(&path, 0, &Watch::default()).unwrap();
+    let (mut mine, mut theirs) = (open(&path), open(&path));
+    theirs.book.add_table(0, area("A1:A2"), true).unwrap();
+    save(&mut theirs);
+    mine.book.add_table(1, area("A1:A2"), true).unwrap();
+    done(merge(&mut mine, &[]));
+    save(&mut mine);
+    let again = open(&path);
+    let name = |sheet: usize| again.book.tables(sheet)[0].name.clone();
+    assert_eq!((name(0), name(1)), ("テーブル1".to_owned(), "テーブル1_2".to_owned()));
+    let id = |sheet: usize| again.book.tables(sheet)[0].id;
+    assert_ne!(id(0), id(1));
+}

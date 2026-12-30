@@ -188,6 +188,9 @@ impl Root {
         if self.notes.name.as_ref().is_some_and(|edit| edit.doc != here.0) {
             self.notes.name = None;
         }
+        if self.table_naming.is_some() && !self.table_input.focus_handle(cx).is_focused(window) {
+            self.table_naming = None;
+        }
         if self.notes.naming && !self.place_input.focus_handle(cx).is_focused(window) {
             self.notes.naming = false;
         }
@@ -217,6 +220,15 @@ impl Root {
                     window.focus(&self.grid_focus, cx);
                 }
                 "tab" => {}
+                _ => return false,
+            }
+        } else if focused(&self.table_input) {
+            match key {
+                "enter" => self.commit_table_name(window, cx),
+                "escape" => {
+                    self.table_naming = None;
+                    window.focus(&self.grid_focus, cx);
+                }
                 _ => return false,
             }
         } else if focused(&self.place_input) {
@@ -587,6 +599,10 @@ impl Root {
     pub(crate) fn show_group(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.open_section(Section::Table, window, cx);
         self.settings.folded.retain(|folded| *folded != group);
+        // 低い窓でも、開いた見出しが見えるようにする。
+        if let Some(index) = Self::TABLE_GROUPS.iter().position(|known| *known == group) {
+            self.table_scroll.scroll_to_item(index);
+        }
         self.remember_view(cx);
         cx.notify();
     }

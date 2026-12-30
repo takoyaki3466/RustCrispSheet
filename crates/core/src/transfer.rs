@@ -286,6 +286,12 @@ impl Book {
         move_conditions(self, &mut sheets, plan);
         move_validations(self, &mut sheets, plan);
         move_notes(&mut sheets, plan);
+        crate::table::move_tables(
+            &mut sheets,
+            (plan.source_sheet, plan.src_area),
+            (plan.target_sheet, plan.dst_area),
+            |area| plan.shift_area(area),
+        );
         rewrite_charts(&mut charts, plan);
 
         let next_sheets =

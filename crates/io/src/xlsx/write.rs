@@ -10,9 +10,11 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use table_editor_core::book::canonical;
 use table_editor_core::chart::Chart;
+use table_editor_core::filter::Filter;
 use table_editor_core::format::plain;
 use table_editor_core::load::needs_array;
 use table_editor_core::style::CellStyle;
+use table_editor_core::table::Table;
 use table_editor_core::{
     Area, Axis, Book, ChartId, Content, ErrorKind, Layout, Pos, Used, Value, address::column_name,
 };
@@ -25,12 +27,12 @@ use super::chart::{
     Context, DRAWING, Grid, SHEET_DRAWING, change_chart, new_anchor, new_chart, normal,
     read_anchor, read_chart, same_place, write_anchor,
 };
-use super::formula::{Table, from_file, mentions_table, to_file};
+use super::formula::{TableRef, from_file, mentions_table, to_file};
 use super::note;
 use super::package::{Changes, Package, options, relations_name, relations_of};
-use super::read::{Shared, SheetPart, Template};
+use super::read::{Shared, SheetPart, TablePart, Template};
 use super::sheet::{
-    ColumnStyles, Writer, column_styles, height_points, height_px, on_table, place,
+    ColumnStyles, Writer, column_styles, height_points, height_px, on_table, place, read_filter,
 };
 use super::styles::Styles;
 use super::xml::{Document, Element, Node, raw};
@@ -43,6 +45,7 @@ const METADATA_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml";
 const STYLES_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml";
 const DRAWING_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
+const TABLE_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 const CHART_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -160,12 +163,15 @@ impl Template {
 
     /// Excel の決まりで書けないため、保存すると失われるもの。
     pub fn unwritable(&self, book: &Book) -> Vec<String> {
-        let tables = tables_now(self.tables.iter().map(|part| &part.table), &book.layout());
+        let tables = book.table_refs();
         let any = |test: &dyn Fn(usize) -> bool| (0..book.sheet_names().count()).any(test);
         let merged =
             |sheet| book.merges(sheet).all().iter().any(|area| on_table(&tables, sheet, *area));
-        let filtered =
-            |sheet| book.filter(sheet).is_some_and(|f| on_table(&tables, sheet, f.area()));
+        let filtered = |sheet| {
+            let own = |area| book.tables(sheet).iter().any(|t| t.filter_area() == area);
+            let filter = book.filter(sheet).map(Filter::area).filter(|area| !own(*area));
+            filter.is_some_and(|area| on_table(&tables, sheet, area))
+        };
         [
             (any(&merged), "テーブルの中で結合したセル（結合だけを解除します）"),
             (any(&filtered), "テーブルと重なるフィルター"),
@@ -198,22 +204,16 @@ impl Template {
     }
 }
 
-/// 今の行・列・シートに合わせたテーブル。消えたものは除く。
-fn tables_now<'a>(tables: impl Iterator<Item = &'a Table>, layout: &Layout) -> Vec<Table> {
-    tables
-        .filter_map(|table| {
-            let area = layout.area(table.sheet, table.area)?;
-            Some(Table { sheet: layout.now(table.sheet)?, area, ..table.clone() })
-        })
-        .collect()
-}
-
 /// テーブルの直し方の結果。
 #[derive(Default)]
 struct TableChanges {
-    /// 直した後のテーブル。シートは、ブックでの初めの番号。
-    tables: Vec<Table>,
+    /// 直した後のテーブル。シートは、ブックでの初めの番号。名前は元のまま。
+    tables: Vec<TableRef>,
     renames: Vec<(String, String, String)>,
+    /// 名前の変わったテーブル。
+    names: Vec<(String, String)>,
+    /// 今のテーブル。新しいものを含む。シートは今の番号。
+    now: Vec<TableRef>,
     /// 見出しとして書かなければならない文字。シートは今の番号。
     headers: HashMap<(usize, Pos), String>,
     dropped: HashSet<String>,
@@ -228,11 +228,10 @@ struct Saver<'a> {
     strings: Vec<String>,
     used_strings: RefCell<Vec<bool>>,
     styles: RefCell<Styles>,
-    old_tables: Vec<Table>,
-    old_names: Vec<String>,
+    old_tables: Vec<TableRef>,
     tables: TableChanges,
-    /// 直した後のテーブル。シートは今の番号。
-    tables_now: Vec<Table>,
+    /// 新しいテーブルの、シートとのつながりの番号。
+    new_tables: BTreeMap<usize, Vec<String>>,
     names: Vec<String>,
     /// 図を新しく付けたシート（今の番号）と、そのつながりの番号。
     drawings: BTreeMap<usize, String>,
@@ -308,17 +307,9 @@ fn write<W: Write + Seek + Send>(
     let tables = change_tables(book, template, &layout, &mut package, &mut changes)?;
     watch.step(0.1)?;
 
-    let mut current_tables = tables.tables.clone();
-    current_tables.retain_mut(|table| match layout.now(table.sheet) {
-        Some(now) => {
-            table.sheet = now;
-            true
-        }
-        None => false,
-    });
     let mut saver = Saver {
-        tables_now: current_tables,
         names: book.sheet_names().map(str::to_owned).collect(),
+        new_tables: BTreeMap::new(),
         drawings: BTreeMap::new(),
         legacy_drawings: BTreeMap::new(),
         strict,
@@ -328,15 +319,15 @@ fn write<W: Write + Seek + Send>(
         strings,
         styles: RefCell::new(styles),
         old_tables: template.tables.iter().map(|part| part.table.clone()).collect(),
-        old_names: template.tables.iter().map(|part| part.table.name.clone()).collect(),
         tables,
         layout,
         dynamic: DynamicMark { number: metadata, used: false.into() },
     };
     let (parts, mut added) = saver.change_workbook(&mut package, &mut changes)?;
-    if !saver.layout.is_unchanged() || !saver.tables.renames.is_empty() {
+    if !saver.adjust_is_noop() {
         saver.change_parts(&mut package, &mut changes)?;
     }
+    saver.new_tables = saver.finish_tables(&mut package, &mut changes, &parts, &mut added)?;
     saver.drawings = saver.change_charts(&mut package, &mut changes, &parts, &mut added)?;
     saver.legacy_drawings = saver.change_notes(&mut package, &mut changes, &parts, &mut added)?;
     changes.drop_unreachable(&mut package)?;
@@ -548,20 +539,21 @@ fn change_tables(
         let old = &part.table;
         let Some(now) = layout.now(old.sheet) else { continue };
         let mut document = package.document(&part.part)?;
-        let area = layout.area(old.sheet, old.area);
-        // 見出しの行か、データの行がすべて消えたテーブルは、ただの表に戻す。
-        let stays = |row| layout.span(old.sheet, Axis::Rows, [row, row]).is_some();
-        let head = !old.header || stays(old.area.first.row);
-        let totals = old.totals && stays(old.area.last.row);
-        let least = 1 + u32::from(old.header) + u32::from(totals);
-        let area = area.filter(|area| head && area.last.row + 1 - area.first.row >= least);
-        let Some(area) = area else {
+        let shown = book.tables(now).iter().find(|t| t.origin.as_ref() == Some(&part.part));
+        // ただの表に戻したか、行や列を消してなくなったテーブル。
+        let Some(shown) = shown else {
             found.dropped.insert(part.part.to_lowercase());
             continue;
         };
-        let mut table = Table {
+        let area = shown.area;
+        if shown.name != old.name {
+            found.names.push((old.name.clone(), shown.name.clone()));
+        }
+        let new_name = shown.name.clone();
+        let mut table = TableRef {
             area,
-            totals,
+            header: shown.header,
+            totals: shown.totals,
             sheet_name: layout.name(old.sheet).unwrap_or_default().to_owned(),
             ..old.clone()
         };
@@ -585,7 +577,7 @@ fn change_tables(
                 }
             };
             let was = index.map(|index| old.columns[*index].clone());
-            let wanted = if old.header { shown.clone() } else { was.clone().unwrap_or_default() };
+            let wanted = if table.header { shown.clone() } else { was.clone().unwrap_or_default() };
             let mut name = if wanted.is_empty() { was.unwrap_or_default() } else { wanted };
             if name.is_empty() || taken.contains(&name.to_lowercase()) {
                 let stem = if name.is_empty() { "列".to_owned() } else { name };
@@ -599,7 +591,7 @@ fn change_tables(
             }
             taken.insert(name.to_lowercase());
             // 見出しは、列の名前と同じ文字でなければならない。
-            if old.header
+            if table.header
                 && !matches!(book.cell(now, at).content, Content::Text(text) if text == name)
             {
                 found.headers.insert((now, at), name.clone());
@@ -610,16 +602,22 @@ fn change_tables(
             table.columns.push(name);
         }
         change_columns(book, now, &mut document.root, old, &table, &before);
+        found.now.push(TableRef { name: new_name, sheet: now, ..table.clone() });
         found.tables.push(table);
         changes.parts.insert(part.part.clone(), document.write());
     }
     // 数式は、すべてのテーブルの列の名前が決まった後で直す。
-    let names: Vec<String> = template.tables.iter().map(|part| part.table.name.clone()).collect();
+    let olds: Vec<TableRef> = template.tables.iter().map(|part| part.table.clone()).collect();
     for part in &template.tables {
         let Some(text) = changes.parts.get(&part.part) else { continue };
         let mut document = Document::parse(text)?;
-        let adjust =
-            Adjust { layout, renames: &found.renames, tables: &found.tables, old_tables: &names };
+        let adjust = Adjust {
+            layout,
+            renames: &found.renames,
+            tables: &found.tables,
+            old_tables: &olds,
+            names: &found.names,
+        };
         // 範囲は `change_columns` で直してある。
         let area = document.root.attr("ref");
         for child in document.root.elements_mut() {
@@ -627,6 +625,20 @@ fn change_tables(
         }
         document.root.set_attr("ref", area.as_deref());
         changes.parts.insert(part.part.clone(), document.write());
+    }
+    // 新しいテーブル。
+    let made = book.table_refs().into_iter().filter(|table| {
+        let known = |now: &TableRef| now.name == table.name && now.sheet == table.sheet;
+        !found.now.iter().any(known)
+    });
+    for table in made.collect::<Vec<_>>() {
+        let places = (table.area.first.column..).map(|c| Pos::new(table.area.first.row, c));
+        for (name, at) in table.columns.iter().zip(places).filter(|_| table.header) {
+            if !matches!(book.cell(table.sheet, at).content, Content::Text(text) if text == *name) {
+                found.headers.insert((table.sheet, at), name.clone());
+            }
+        }
+        found.now.push(table);
     }
     // なくなったテーブルへのつながりを、シートから外す。
     for sheet in &template.sheets {
@@ -648,12 +660,17 @@ fn change_tables(
     Ok(found)
 }
 
+/// 列の名前の中の改行を、テーブルの部品での書き方にする。
+fn escape_title(title: &str) -> String {
+    title.replace('\r', "_x000d_").replace('\n', "_x000a_")
+}
+
 fn change_columns(
     book: &Book,
     now: usize,
     root: &mut Element,
-    old: &Table,
-    table: &Table,
+    old: &TableRef,
+    table: &TableRef,
     before: &HashMap<u32, usize>,
 ) {
     root.set_attr("ref", Some(&table.area.to_string()));
@@ -675,7 +692,7 @@ fn change_columns(
                 Element::new(&name).with("id", &next.to_string())
             }
         };
-        let title = title.replace('\r', "_x000d_").replace('\n', "_x000a_");
+        let title = escape_title(title);
         if element.attr("name").as_deref() != Some(&title) {
             element.set_attr("name", Some(&title));
         }
@@ -713,7 +730,216 @@ impl Saver<'_> {
             layout: &self.layout,
             renames: &self.tables.renames,
             tables: &self.tables.tables,
-            old_tables: &self.old_names,
+            old_tables: &self.old_tables,
+            names: &self.tables.names,
+        }
+    }
+
+    /// テーブルの見た目・集計・絞り込みを今の内容に合わせ、新しいテーブルの部品を作る。
+    /// 新しいテーブルの、シートごとのつながりの番号を返す。
+    fn finish_tables(
+        &self,
+        package: &mut Package,
+        changes: &mut Changes,
+        parts: &[String],
+        added: &mut Vec<Added>,
+    ) -> Result<BTreeMap<usize, Vec<String>>> {
+        let folder = self.template.workbook.rsplit_once('/');
+        let folder = folder.map_or(String::new(), |(folder, _)| format!("{folder}/"));
+        let mut last = 0;
+        let mut made = Vec::new();
+        for table in &self.tables.now {
+            let shown = self.book.tables(table.sheet).iter().find(|t| t.name == table.name);
+            let Some(shown) = shown else { continue };
+            let known = self
+                .template
+                .tables
+                .iter()
+                .find(|part| Some(&part.part) == shown.origin.as_ref())
+                .filter(|part| changes.parts.contains_key(&part.part));
+            let Some(known) = known else {
+                made.push((table, shown));
+                continue;
+            };
+            let text = changes.parts.get(&known.part).map_or("", String::as_str);
+            let mut document = Document::parse(text)?;
+            let id = document.root.attr("id").and_then(|id| id.parse().ok()).unwrap_or(0);
+            last = last.max(id);
+            self.finish_table(&mut document.root, table, shown, Some(known));
+            changes.parts.insert(known.part.clone(), document.write());
+        }
+        let mut ids: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for (table, shown) in made {
+            last += 1;
+            let part = new_name(package, changes, &format!("{folder}tables/"), "table");
+            let mut root = Element::new("table").with("xmlns", MAIN).with("id", &last.to_string());
+            root.set_attr("ref", Some(&table.area.to_string()));
+            let mut columns =
+                Element::new("tableColumns").with("count", &table.columns.len().to_string());
+            for (index, name) in table.columns.iter().enumerate() {
+                let column = Element::new("tableColumn").with("id", &(index + 1).to_string());
+                let column = column.with("name", &escape_title(name));
+                columns.children.push(Node::Element(column));
+            }
+            root.children.push(Node::Element(columns));
+            root.children.push(Node::Element(Element::new("tableStyleInfo")));
+            self.finish_table(&mut root, table, shown, None);
+            let mut text = HEAD.to_owned();
+            root.write(&mut text);
+            changes.parts.insert(part.clone(), text);
+            added.push((part.clone(), TABLE_TYPE));
+
+            let sheet_relations = relations_name(&parts[table.sheet]);
+            let text = changes.read(package, &sheet_relations)?;
+            let mut relations = Document::parse(text.as_deref().unwrap_or(&no_relations()))?;
+            let id = add_relation(&mut relations, "table", &part);
+            changes.parts.insert(sheet_relations, relations.write());
+            ids.entry(table.sheet).or_default().push(id);
+        }
+        Ok(ids)
+    }
+
+    fn finish_table(
+        &self,
+        root: &mut Element,
+        table: &TableRef,
+        shown: &Table,
+        known: Option<&TablePart>,
+    ) {
+        let now = table.sheet;
+        // 書いてある名前が違うだけのファイルもあるので、変えたときだけ書く。
+        if known.is_none_or(|known| known.table.name != shown.name) {
+            root.set_attr("name", Some(&shown.name));
+            root.set_attr("displayName", Some(&shown.name));
+        }
+        if known.map_or(!table.header, |known| known.table.header != table.header) {
+            root.set_attr("headerRowCount", (!table.header).then_some("0"));
+        }
+        if known.map_or(table.totals, |known| known.table.totals != table.totals) {
+            root.set_attr("totalsRowCount", table.totals.then_some("1"));
+            root.set_attr("totalsRowShown", None);
+        }
+        if known.is_none() && !table.totals {
+            root.set_attr("totalsRowShown", Some("0"));
+        }
+
+        // 絞り込み。
+        let prefix = root.sibling_name("");
+        let area = shown.filter_area();
+        let filter = self.book.filter(now).filter(|f| table.header && f.area() == area);
+        let old = root.child("autoFilter").cloned();
+        let plain = || Element::new(&format!("{prefix}autoFilter")).with("ref", &area.to_string());
+        let wanted = match (filter, &old) {
+            (Some(filter), old) => {
+                let same = old.as_ref().and_then(read_filter).is_some_and(|mut read| {
+                    read.expand_dates(self.book, now);
+                    read.filter == *filter
+                });
+                let writer = self.writer(now, prefix.clone());
+                old.clone().filter(|_| same).or_else(|| Some(writer.write_filter(filter)))
+            }
+            (None, _) if !table.header => None,
+            (None, None) => known.is_none().then(plain),
+            (None, Some(old)) => {
+                let moved = old.attr("ref") != Some(area.to_string());
+                let taken_off = known.is_some_and(|known| known.filtered);
+                Some(if moved || taken_off { plain() } else { old.clone() })
+            }
+        };
+        let changed = wanted != old;
+        if changed {
+            root.retain(|child| child.local() != "autoFilter");
+            if let Some(filter) = wanted {
+                root.children.insert(0, Node::Element(filter));
+            }
+        }
+        root.retain(|child| {
+            let sorted = child.attr("ref").and_then(|area| Area::parse(&area));
+            child.local() != "sortState"
+                || (table.header
+                    && sorted.is_some_and(|s| area.contains(s.first) && area.contains(s.last)))
+        });
+
+        // 集計行。
+        let columns = root.child_mut("tableColumns").into_iter().flat_map(Element::elements_mut);
+        for (column, element) in (table.area.first.column..).zip(columns) {
+            if table.totals {
+                self.finish_total(element, now, shown, Pos::new(table.area.last.row, column));
+            }
+        }
+
+        // 見た目。
+        let info = [
+            ("name", shown.style.clone()),
+            ("showFirstColumn", Some(u8::from(shown.first_column).to_string())),
+            ("showLastColumn", Some(u8::from(shown.last_column).to_string())),
+            ("showRowStripes", Some(u8::from(shown.row_stripes).to_string())),
+            ("showColumnStripes", Some(u8::from(shown.column_stripes).to_string())),
+        ];
+        let usual = [None, Some("0".to_owned())];
+        if root.child("tableStyleInfo").is_none()
+            && info.iter().any(|(_, value)| !usual.contains(value))
+        {
+            let element = Element::new(&format!("{prefix}tableStyleInfo"));
+            insert_after(root, element, &["tableColumns"]);
+        }
+        if let Some(element) = root.child_mut("tableStyleInfo") {
+            let truth = |value: Option<String>| match value.as_deref() {
+                Some("true") => Some("1".to_owned()),
+                None | Some("false") => Some("0".to_owned()),
+                _ => value,
+            };
+            for (name, value) in info {
+                let old = element.attr(name);
+                if (name == "name" && old != value) || (name != "name" && truth(old) != value) {
+                    element.set_attr(name, value.as_deref());
+                }
+            }
+        }
+    }
+
+    /// 集計行の1列。セルの中身と、テーブルの側の設定を合わせる。
+    fn finish_total(&self, element: &mut Element, now: usize, shown: &Table, at: Pos) {
+        let formula = self.book.formula(now, at);
+        let total = self.book.table_total(now, shown, at.column);
+        let label = match self.book.cell(now, at).content {
+            Content::Text(text) => Some(text),
+            _ => None,
+        };
+        let old = element.child("totalsRowFormula").map(Element::text);
+        let same = |old: &String| {
+            let read = from_file(old, &self.tables.now, now, at);
+            formula.as_ref().is_some_and(|formula| canonical(&read) == canonical(formula))
+        };
+        let keeps = old.as_ref().is_some_and(same);
+        let function = match (&formula, total) {
+            (None, _) => None,
+            _ if keeps => Some("custom"),
+            (_, Some(total)) => Some(total.key()),
+            _ => Some("custom"),
+        };
+        element.set_attr("totalsRowLabel", label.as_deref());
+        element.set_attr("totalsRowFunction", function);
+        if keeps {
+            return;
+        }
+        element.retain(|child| child.local() != "totalsRowFormula");
+        if let (Some("custom"), Some(formula)) = (function, formula) {
+            let mut custom = Element::new(&element.sibling_name("totalsRowFormula"));
+            custom.set_text(&to_file(&formula));
+            insert_after(element, custom, &["calculatedColumnFormula"]);
+        }
+    }
+
+    fn writer(&self, now: usize, prefix: String) -> Writer<'_> {
+        Writer {
+            book: self.book,
+            sheet: now,
+            names: &self.names,
+            styles: &self.styles,
+            tables: &self.tables.now,
+            strict: self.strict,
+            prefix,
         }
     }
 
@@ -1141,15 +1367,7 @@ impl Saver<'_> {
         let adjust = self.adjust();
         let mut reader = Reader::from_reader(Feed::new(input));
         let mut buffer = Vec::new();
-        let mut writer = Writer {
-            book: self.book,
-            sheet: now,
-            names: &self.names,
-            styles: &self.styles,
-            tables: &self.tables_now,
-            strict: self.strict,
-            prefix: String::new(),
-        };
+        let mut writer = self.writer(now, String::new());
         // 表の前と後ろの要素は、集めてから今の内容に合わせる。
         let mut text = String::new();
         let mut inside = false;
@@ -1208,6 +1426,19 @@ impl Saver<'_> {
                 }
                 Event::End(end) => {
                     writer.change_tail(&mut around)?;
+                    if let Some(ids) = self.new_tables.get(&now) {
+                        let name = format!("{}tableParts", writer.prefix);
+                        let old = around.iter().position(|e| e.local() == "tableParts");
+                        let mut list = old.map_or(Element::new(&name), |old| around.remove(old));
+                        for id in ids {
+                            let part = Element::new(&format!("{}tablePart", writer.prefix));
+                            let part = part.with("xmlns:r", RELATION).with("r:id", id);
+                            list.children.push(Node::Element(part));
+                        }
+                        let count = list.elements().count().to_string();
+                        list.set_attr("count", Some(&count));
+                        place(&mut around, list);
+                    }
                     if let Some(id) = self.drawings.get(&now) {
                         let drawing = Element::new(&format!("{}drawing", writer.prefix));
                         let drawing = drawing.with("xmlns:r", RELATION).with("r:id", id);
@@ -1235,7 +1466,10 @@ impl Saver<'_> {
     }
 
     fn adjust_is_noop(&self) -> bool {
-        self.layout.is_unchanged() && self.tables.renames.is_empty()
+        self.layout.is_unchanged()
+            && self.tables.renames.is_empty()
+            && self.tables.names.is_empty()
+            && self.tables.dropped.is_empty()
     }
 
     fn keep_tables(&self, element: &mut Element, first: usize) {
@@ -1662,14 +1896,18 @@ impl SheetWriter<'_> {
         } else {
             expected == current || canonical(&expected) == canonical(&current)
         };
-        if !same {
+        let by_table = mentions_table(text, &saver.old_tables);
+        if !same && !by_table {
             return self.cell(at, style, used);
         }
         let mut moved = saver.adjust().formula(text, Some(first));
         // テーブルの形が変わったときは、直した書き方が今の数式と同じ意味かを確かめる。
-        if mentions_table(text, &saver.old_names) {
-            let again = from_file(&moved, &saver.tables_now, self.now, at);
+        if by_table {
+            let again = from_file(&moved, &saver.tables.now, self.now, at);
             if canonical(&again) != canonical(&current) {
+                if !same {
+                    return self.cell(at, style, used);
+                }
                 moved = to_file(&current);
             }
         }

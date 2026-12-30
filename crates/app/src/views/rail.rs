@@ -299,6 +299,7 @@ impl Root {
                         .aria_label(section.name())
                         .size_full()
                         .overflow_y_scroll()
+                        .when(section == Section::Table, |d| d.track_scroll(&self.table_scroll))
                         .px(px(12.))
                         .py(px(6.))
                         .rounded(px(14.))
@@ -499,10 +500,23 @@ impl Root {
 
     // ---- 表 ----
 
+    /// 「表」の見出しの並び。`table_section` と同じ順。
+    pub(crate) const TABLE_GROUPS: [Group; 8] = [
+        Group::Sort,
+        Group::Filter,
+        Group::Table,
+        Group::Lines,
+        Group::Freeze,
+        Group::Find,
+        Group::Notes,
+        Group::Names,
+    ];
+
     fn table_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         vec![
             self.group(Group::Sort, |this, cx| Some(this.sort_group(cx)), cx),
             self.group(Group::Filter, |this, cx| Some(this.filter_group(cx)), cx),
+            self.group(Group::Table, |this, cx| Some(this.table_group(cx)), cx),
             self.group(Group::Lines, |this, cx| Some(this.lines_group(cx)), cx),
             self.group(Group::Freeze, |this, cx| Some(this.freeze_group(cx)), cx),
             self.group(Group::Find, |this, cx| Some(this.find_replace_panel(cx)), cx),

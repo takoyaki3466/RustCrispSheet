@@ -4,7 +4,9 @@ use std::collections::HashSet;
 
 use table_editor_core::{Area, Axis, Layout, Pos};
 
-use super::formula::{Table, rename_columns, repair_tables};
+use table_editor_core::structured::areas;
+
+use super::formula::{TableRef, rename_columns, rename_tables, repair_tables};
 use super::xml::{Element, Node};
 
 /// 直し方。どの部品にも同じものを使う。
@@ -12,16 +14,25 @@ pub struct Adjust<'a> {
     pub layout: &'a Layout,
     /// 名前の変わったテーブルの列（テーブル、前、後）。
     pub renames: &'a [(String, String, String)],
-    /// 直した後のテーブル。
-    pub tables: &'a [Table],
-    /// 元のファイルにあったテーブルの名前。
-    pub old_tables: &'a [String],
+    /// 直した後のテーブル。名前は元のまま。
+    pub tables: &'a [TableRef],
+    /// 元のファイルにあったテーブル。
+    pub old_tables: &'a [TableRef],
+    /// 名前の変わったテーブル（前、後）。
+    pub names: &'a [(String, String)],
 }
 
 impl Adjust<'_> {
     pub fn formula(&self, text: &str, home: Option<usize>) -> String {
-        let text = rename_columns(&self.layout.formula(text, home), self.renames);
-        repair_tables(&text, self.tables, self.old_tables)
+        let renamed = rename_columns(&self.layout.formula(text, home), self.renames);
+        let mut fixed = repair_tables(&renamed, self.tables, self.old_tables);
+        // なくなったテーブルでも、セルが残っていれば番地で指せる。
+        if fixed != renamed && !text.to_ascii_lowercase().contains("#this row") {
+            // シートに属さない数式では、いつもシートの名前を付ける。
+            let plain = areas(text, self.old_tables, home.unwrap_or(usize::MAX), Pos::new(1, 1));
+            fixed = self.layout.formula(&plain, home);
+        }
+        rename_tables(&fixed, self.names)
     }
 
     /// 空白で区切られた範囲の並び。すべて消えたら `None`。

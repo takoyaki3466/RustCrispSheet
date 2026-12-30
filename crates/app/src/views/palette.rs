@@ -271,6 +271,10 @@ impl Root {
                 self.start_name(None, window, cx);
                 return;
             }
+            CommandId::MakeTable => {
+                self.make_table(window, cx);
+                return;
+            }
             CommandId::ShowNames => {
                 self.show_group(Group::Names, window, cx);
                 None

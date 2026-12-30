@@ -265,6 +265,11 @@ impl Book {
         if self.name_index(name, scope).is_some_and(|index| Some(index) != except) {
             return Err(EditError::Name("同じ名前がすでにあります"));
         }
+        // 元のファイルの名前を直すだけのときは、もとの重なりを咎めない。
+        let same = except.is_some_and(|index| same_name(&self.names[index].name, name));
+        if !same && self.all_tables().any(|(_, table)| same_name(&table.name, name)) {
+            return Err(EditError::Name("同じ名前のテーブルがあります"));
+        }
         Ok(())
     }
 
@@ -388,6 +393,27 @@ impl Book {
             edits.push(Edit::Extras(ExtrasEdit::Book { before, after }));
         }
         edits
+    }
+
+    /// 指す範囲を `change` で変える。どれも変わらなければ `None`。
+    pub(crate) fn moved_names(&self, change: impl Fn(usize, Area) -> Option<Area>) -> Option<Edit> {
+        let mut names = (*self.names).clone();
+        for name in &mut names {
+            let Target::Area(first, old) = &name.target else { continue };
+            let layout = self.layout_since(name.since);
+            let scope = name.scope.map(|first| layout.now(first));
+            if let Some((sheet, area)) = layout.now(*first).zip(layout.area(*first, *old))
+                && let Some(next) = change(sheet, area)
+                && scope != Some(None)
+            {
+                name.scope = scope.flatten();
+                name.target = Target::Area(sheet, next);
+                name.since = self.journal_len();
+                name.edited = true;
+            }
+        }
+        let changed = names != *self.names;
+        changed.then(|| Edit::Names { before: self.names.clone(), after: Arc::new(names) })
     }
 
     fn perform_names(

@@ -62,6 +62,7 @@ pub enum CommandId {
     ShowNotes,
     AddName,
     ShowNames,
+    MakeTable,
     OpenConditions,
     OpenValidation,
     OpenList,
@@ -532,6 +533,13 @@ pub const ALL_COMMANDS: &[CommandEntry] = &[
         category: "名前",
         shortcut: Some("Ctrl+F3"),
         aliases: &["なまえのかんり", "なまえいちらん", "name manager"],
+    },
+    CommandEntry {
+        id: CommandId::MakeTable,
+        name: "テーブルにする・テーブルの設定",
+        category: "データ",
+        shortcut: Some("Ctrl+T"),
+        aliases: &["てーぶる", "ひょうにする", "しま", "しゅうけいぎょう", "table"],
     },
     CommandEntry {
         id: CommandId::OpenConditions,

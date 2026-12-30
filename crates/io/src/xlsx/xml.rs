@@ -10,14 +10,14 @@ use crate::error::{Error, Result};
 /// 入れ子の深さの上限。悪意のあるファイルで、処理が落ちないようにする。
 pub const MAX_DEPTH: usize = 200;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Element(Element),
     /// 文字・コメントなど。書いてあるとおりに持つ。
     Raw(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Element {
     /// `<` と `>` の間の文字。
     tag: String,

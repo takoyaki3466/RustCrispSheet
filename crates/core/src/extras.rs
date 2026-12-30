@@ -18,6 +18,7 @@ use crate::refs;
 use crate::sizes::Sizes;
 use crate::sort;
 use crate::style::{Border, CellStyle, MergeError, Merges, StylePatch, StyleSheet, normalize_area};
+use crate::table::{self, Table};
 use crate::validation::{self, ListSource};
 use crate::value::{Content, Value};
 
@@ -104,6 +105,7 @@ pub struct SheetExtras {
     pub validations: Arc<validation::Rules>,
     pub sizes: Sizes,
     pub notes: Arc<Notes>,
+    pub tables: Arc<Vec<Table>>,
 }
 
 impl SheetExtras {
@@ -130,6 +132,7 @@ impl SheetExtras {
             && self.validations.entries().is_empty()
             && self.sizes == Sizes::default()
             && self.notes.is_empty()
+            && self.tables.is_empty()
     }
 
     pub fn style(&self) -> &StyleSheet {
@@ -426,6 +429,9 @@ impl Book {
         let before = self.extras(sheet).clone();
         let mut after = before.clone();
         let merged = after.merges.add(area)?;
+        if self.tables(sheet).iter().any(|table| table::overlaps(table.area, merged)) {
+            return Err(EditError::Table("テーブルの中のセルは結合できません").into());
+        }
 
         let non_empty = self.non_empty_in_area_except(sheet, merged, merged.first);
         if !clear_non_empty && !non_empty.is_empty() {
@@ -475,6 +481,17 @@ impl Book {
         self.data(sheet)?;
         if self.filter(sheet) == filter.as_ref() {
             return Ok(());
+        }
+        if let Some(area) = filter.as_ref().map(Filter::area)
+            && let Some(table) =
+                self.tables(sheet).iter().find(|table| table::overlaps(table.area, area))
+            && !(table.header && table.filter_area() == area)
+        {
+            return Err(EditError::Table(if table.header {
+                "テーブルの一部だけには、フィルターを付けられません"
+            } else {
+                "見出しのないテーブルには、フィルターを付けられません"
+            }));
         }
         let label =
             if filter.is_some() { "フィルターの設定" } else { "フィルターの解除" };
@@ -1321,7 +1338,12 @@ impl Book {
             .collect())
     }
 
-    fn non_empty_in_area_except(&self, sheet: usize, area: Area, keep: Pos) -> Vec<(Pos, Cell)> {
+    pub(crate) fn non_empty_in_area_except(
+        &self,
+        sheet: usize,
+        area: Area,
+        keep: Pos,
+    ) -> Vec<(Pos, Cell)> {
         let mut found: BTreeMap<Pos, Cell> = BTreeMap::new();
         self.visit_rows(sheet, |row, used| {
             if row < area.first.row {
@@ -1556,6 +1578,9 @@ fn apply_structure_to_snapshot(
                 if !target.notes.is_empty() {
                     note::insert_lines(Arc::make_mut(&mut target.notes), *axis, *at, *count);
                 }
+                if !target.tables.is_empty() {
+                    table::insert_lines(Arc::make_mut(&mut target.tables), *axis, *at, *count);
+                }
                 if !target.conditions.is_empty() {
                     condition::insert_lines(
                         Arc::make_mut(&mut target.conditions),
@@ -1601,6 +1626,9 @@ fn apply_structure_to_snapshot(
                 target.sizes.delete_lines(*axis, *at, *count);
                 if !target.notes.is_empty() {
                     note::delete_lines(Arc::make_mut(&mut target.notes), *axis, *at, *count);
+                }
+                if !target.tables.is_empty() {
+                    table::delete_lines(Arc::make_mut(&mut target.tables), *axis, *at, *count);
                 }
                 if !target.conditions.is_empty() {
                     condition::delete_lines(

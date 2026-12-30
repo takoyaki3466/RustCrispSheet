@@ -315,6 +315,7 @@ impl Document {
             extras.push((there, all));
             watch.check()?;
         }
+        theirs.book.match_tables(&mut extras);
         // 相手が途中に足したシートの分だけ、自分の側のグラフのシートの番号を送る。
         let new_sheets: Vec<usize> =
             (0..their_names.len()).filter(|index| added && !kept.contains(index)).collect();
@@ -363,8 +364,10 @@ impl Document {
             if other.is_some() {
                 theirs.book.delete_name(name, *scope)?;
             }
-            if let Some(refers) = own {
-                theirs.book.add_name(name, *scope, refers, 0)?;
+            if let Some(refers) = own
+                && let Err(error) = theirs.book.add_name(name, *scope, refers, 0)
+            {
+                return refuse(&format!("名前「{name}」を合わせられません（{error}）"));
             }
         }
         for (sheet, there, settled) in cells {

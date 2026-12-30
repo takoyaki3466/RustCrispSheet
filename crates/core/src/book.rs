@@ -49,6 +49,8 @@ pub enum EditError {
     Name(&'static str),
     /// コメントを変えられない。理由を持つ。
     Note(&'static str),
+    /// テーブルを変えられない。理由を持つ。
+    Table(&'static str),
     /// エンジンの内部の失敗。
     Engine(String),
 }
@@ -59,9 +61,10 @@ impl fmt::Display for EditError {
             EditError::Formula { message, .. } => f.write_str(message),
             EditError::OutOfRange => f.write_str("表の端を超えるため、変更できません"),
             EditError::NoSuchSheet => f.write_str("シートがありません"),
-            EditError::SheetName(reason) | EditError::Name(reason) | EditError::Note(reason) => {
-                f.write_str(reason)
-            }
+            EditError::SheetName(reason)
+            | EditError::Name(reason)
+            | EditError::Note(reason)
+            | EditError::Table(reason) => f.write_str(reason),
             EditError::LastSheet => f.write_str("最後のシートは削除できません"),
             EditError::Engine(message) => write!(f, "変更できませんでした（{message}）"),
         }
@@ -126,6 +129,8 @@ pub struct Book {
     journal: Vec<Structure>,
     pub(crate) tracker: Tracker,
     pub(crate) names: Arc<Vec<Name>>,
+    /// 次に作るテーブルの番号。
+    pub(crate) next_table: u32,
     pub(crate) needs_fit: bool,
     /// 読み込んでから、まだ一度も行の高さを合わせていない。
     pub(crate) unmeasured: bool,
@@ -182,6 +187,7 @@ impl Book {
             first_names,
             journal: Vec::new(),
             names: Arc::default(),
+            next_table: 1,
             needs_fit: true,
             unmeasured: true,
             unfit: Unfit::new(),
@@ -234,6 +240,22 @@ impl Book {
             .into_iter()
             .flat_map(|data| data.formulas.iter())
             .filter_map(move |at| Some((*at, self.formula_text(sheet, *at)?)))
+    }
+
+    /// `part` を含む数式だけ。整える前に絞るので、数式が多くても速い。
+    pub(crate) fn formulas_with(
+        &self,
+        sheet: usize,
+        part: &str,
+    ) -> impl Iterator<Item = (Pos, String)> {
+        let data = self.sheets.get(sheet);
+        data.into_iter().flat_map(|data| data.formulas.iter().map(move |at| (data, at))).filter_map(
+            move |(data, at)| {
+                let text = self.engine.get_formula(&data.name, at.row, at.column)?;
+                text.contains(part)
+                    .then(|| self.formula_text(sheet, *at).map(|text| (*at, text)))?
+            },
+        )
     }
 
     /// セルに見せる数式。計算できずに残しているものも含む。
@@ -479,7 +501,7 @@ impl Book {
     /// 打ち込まれた文字を、列の型に従って解釈して入れる。
     pub fn type_text(&mut self, sheet: usize, at: Pos, text: &str) -> Result<()> {
         let cell = self.read_input(sheet, at, text);
-        self.set_cells(sheet, "入力", vec![(at, cell)])
+        self.enter_cells(sheet, "入力", vec![(at, cell)])
     }
 
     /// 打ち込まれた文字を、入れずに解釈だけする。
@@ -498,7 +520,10 @@ impl Book {
             Input::Empty => Cell { content: Content::Empty, format: kept() },
             Input::Text(text) => Cell { content: Content::Text(text), format: kept() },
             Input::Bool(on) => Cell { content: Content::Bool(on), format: kept() },
-            Input::Formula(text) => Cell { content: Content::Formula(text), format: kept() },
+            Input::Formula(text) => {
+                let text = self.read_table_refs(sheet, at, &text);
+                Cell { content: Content::Formula(text), format: kept() }
+            }
             Input::Number { value, format } => Cell {
                 content: Content::Number(value),
                 format: format.map(Arc::from).or_else(kept),

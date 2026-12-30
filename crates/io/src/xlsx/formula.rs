@@ -1,7 +1,9 @@
 //! ファイルの中の数式の書き方と、アプリの中の書き方の変換。
 
-use table_editor_core::refs::{bracket_end, is_word, quote_sheet, rewrite, word_end};
-use table_editor_core::{Area, Pos};
+use table_editor_core::Pos;
+use table_editor_core::refs::{bracket_end, rewrite, word_end};
+pub use table_editor_core::structured::TableRef;
+use table_editor_core::structured::{areas, words};
 
 /// `_xlfn.` を付けて書く関数。Excel 2010 より後に加わったもの。
 const NEWER: &str = " ACOT ACOTH AGGREGATE ARABIC ARRAYTOTEXT BASE BETA.DIST BETA.INV BINOM.DIST \
@@ -21,46 +23,6 @@ SECH SEQUENCE SHEET SHEETS SKEW.P SORTBY STDEV.P STDEV.S SWITCH T.DIST T.DIST.2T
 T.INV.2T T.TEST TAKE TEXTAFTER TEXTBEFORE TEXTJOIN TEXTSPLIT TOCOL TOROW TRANSLATE TRIMRANGE \
 UNICHAR UNICODE UNIQUE VALUETOTEXT VAR.P VAR.S VSTACK WEBSERVICE WEIBULL.DIST WRAPCOLS WRAPROWS \
 XLOOKUP XMATCH XOR Z.TEST ";
-
-/// 表（テーブル）の、参照に要る部分。
-#[derive(Clone, Debug)]
-pub struct Table {
-    pub name: String,
-    pub sheet: usize,
-    pub sheet_name: String,
-    pub area: Area,
-    pub header: bool,
-    pub totals: bool,
-    pub columns: Vec<String>,
-}
-
-/// 文字と、「'」で囲んだ名前、`[ ]` の中を飛ばして、語ごとに `change` を呼ぶ。
-/// `change` には、語と、その後ろの文字を渡す。`Some` なら、置き換える文字と、
-/// 後ろの文字から読み飛ばす長さ。
-fn words(text: &str, mut change: impl FnMut(&str, &str) -> Option<(String, usize)>) -> String {
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut at = 0;
-    while let Some(c) = text[at..].chars().next() {
-        let rest = &text[at..];
-        let end = match c {
-            '"' | '\'' => rest[1..].find(c).map_or(rest.len(), |end| end + 2),
-            '[' => bracket_end(rest),
-            _ if is_word(c) => {
-                let end = word_end(rest);
-                if let Some((new, skip)) = change(&rest[..end], &rest[end..]) {
-                    out.push_str(&new);
-                    at += end + skip;
-                    continue;
-                }
-                end
-            }
-            _ => c.len_utf8(),
-        };
-        out.push_str(&rest[..end]);
-        at += end;
-    }
-    out
-}
 
 /// `(` から始まる文字の、対になる `)` の後ろ。
 fn call_end(text: &str) -> Option<usize> {
@@ -85,7 +47,7 @@ fn call_end(text: &str) -> Option<usize> {
 }
 
 /// ファイルの数式を、アプリの書き方にする。テーブルへの参照は、セルの番地に直す。
-pub fn from_file(text: &str, tables: &[Table], sheet: usize, at: Pos) -> String {
+pub fn from_file(text: &str, tables: &[TableRef], sheet: usize, at: Pos) -> String {
     let plain = words(text, |word, _| {
         let mut rest = word;
         while let Some(prefix) = ["_xlfn.", "_xlws.", "_xlpm."]
@@ -97,7 +59,7 @@ pub fn from_file(text: &str, tables: &[Table], sheet: usize, at: Pos) -> String 
         (rest.len() != word.len()).then(|| (rest.to_owned(), 0))
     });
     let plain = marks_from_calls(&plain);
-    let plain = if tables.is_empty() { plain } else { tables_to_areas(&plain, tables, sheet, at) };
+    let plain = if tables.is_empty() { plain } else { areas(&plain, tables, sheet, at) };
     format!("={plain}")
 }
 
@@ -112,100 +74,6 @@ fn marks_from_calls(text: &str) -> String {
         let inner = marks_from_calls(&after[1..end - 1]);
         Some((if anchor { format!("{inner}#") } else { format!("@{inner}") }, end))
     })
-}
-
-fn tables_to_areas(text: &str, tables: &[Table], sheet: usize, at: Pos) -> String {
-    words(text, |word, after| {
-        if after.starts_with(['(', '!']) {
-            return None;
-        }
-        let table = tables.iter().find(|table| table.name.eq_ignore_ascii_case(word))?;
-        let (inner, used) = if after.starts_with('[') {
-            let end = bracket_end(after);
-            (&after[1..end - 1], end)
-        } else {
-            ("", 0)
-        };
-        let place = table.place(inner, at)?;
-        let prefix = if table.sheet == sheet {
-            String::new()
-        } else {
-            format!("{}!", quote_sheet(&table.sheet_name))
-        };
-        Some((format!("{prefix}{place}"), used))
-    })
-}
-
-/// `[#Data],[売上]:[費用]` を、項目に分ける。
-fn items(inner: &str) -> Vec<String> {
-    let unescape = |text: &str| {
-        let mut out = String::new();
-        let mut chars = text.chars();
-        while let Some(c) = chars.next() {
-            out.extend(if c == '\'' { chars.next() } else { Some(c) });
-        }
-        out
-    };
-    if inner.is_empty() {
-        return Vec::new();
-    }
-    if !inner.trim_start().starts_with('[') {
-        return vec![unescape(inner)];
-    }
-    let mut found = Vec::new();
-    let mut rest = inner;
-    while let Some(start) = rest.find('[') {
-        let end = start + bracket_end(&rest[start..]);
-        found.push(unescape(&rest[start + 1..end - 1]));
-        rest = &rest[end..];
-    }
-    found
-}
-
-impl Table {
-    fn column(&self, name: &str) -> Option<u32> {
-        let wanted = name.to_lowercase();
-        let index = self.columns.iter().position(|column| column.to_lowercase() == wanted)?;
-        Some(self.area.first.column + index as u32)
-    }
-
-    fn place(&self, inner: &str, at: Pos) -> Option<String> {
-        let Area { first, last } = self.area;
-        let data = (first.row + u32::from(self.header), last.row - u32::from(self.totals));
-        let mut rows: Option<(u32, u32)> = None;
-        let mut columns = Vec::new();
-        let mut this_row = false;
-        for item in items(inner) {
-            let span = match item.to_ascii_lowercase().as_str() {
-                "#all" => (first.row, last.row),
-                "#data" => data,
-                "#headers" if self.header => (first.row, first.row),
-                "#totals" if self.totals => (last.row, last.row),
-                "#headers" | "#totals" => return None,
-                "#this row" => {
-                    this_row = true;
-                    (at.row, at.row)
-                }
-                _ => {
-                    columns.push(self.column(&item)?);
-                    continue;
-                }
-            };
-            rows = Some(rows.map_or(span, |rows| (rows.0.min(span.0), rows.1.max(span.1))));
-        }
-        let (top, bottom) = rows.unwrap_or(data);
-        let left = columns.first().copied().unwrap_or(first.column);
-        let right = columns.last().copied().unwrap_or(last.column);
-        if top > bottom {
-            return None;
-        }
-        let cell = |row: u32, column: u32| {
-            let name = table_editor_core::address::column_name(column);
-            if this_row { format!("${name}{row}") } else { format!("${name}${row}") }
-        };
-        let (start, end) = (cell(top, left), cell(bottom, right));
-        Some(if start == end { start } else { format!("{start}:{end}") })
-    }
 }
 
 /// テーブルの列の名前が変わったとき、数式の中の名前を変える。
@@ -234,13 +102,24 @@ pub fn rename_columns(text: &str, renames: &[(String, String, String)]) -> Strin
     })
 }
 
-/// なくなったテーブルや列への参照を `#REF!` にする。残すと、Excel がファイルを壊れていると見なす。
-pub fn repair_tables(text: &str, tables: &[Table], old_names: &[String]) -> String {
-    if old_names.is_empty() {
+/// 名前の変わったテーブルの、数式の中の名前を変える。
+pub fn rename_tables(text: &str, names: &[(String, String)]) -> String {
+    if names.is_empty() {
         return text.to_owned();
     }
     words(text, |word, after| {
-        let is_old = old_names.iter().any(|name| name.eq_ignore_ascii_case(word));
+        let found = names.iter().find(|(old, _)| old.eq_ignore_ascii_case(word));
+        found.filter(|_| !after.starts_with(['(', '!'])).map(|(_, new)| (new.clone(), 0))
+    })
+}
+
+/// なくなったテーブルや列への参照を `#REF!` にする。残すと、Excel がファイルを壊れていると見なす。
+pub fn repair_tables(text: &str, tables: &[TableRef], olds: &[TableRef]) -> String {
+    if olds.is_empty() {
+        return text.to_owned();
+    }
+    words(text, |word, after| {
+        let is_old = olds.iter().any(|old| old.name.eq_ignore_ascii_case(word));
         if !is_old || after.starts_with(['(', '!']) {
             return None;
         }
@@ -253,11 +132,11 @@ pub fn repair_tables(text: &str, tables: &[Table], old_names: &[String]) -> Stri
 }
 
 /// テーブルの名前を含むか。
-pub fn mentions_table(text: &str, names: &[String]) -> bool {
+pub fn mentions_table(text: &str, tables: &[TableRef]) -> bool {
     let mut found = false;
-    if !names.is_empty() {
+    if !tables.is_empty() {
         words(text, |word, _| {
-            found |= names.iter().any(|name| name.eq_ignore_ascii_case(word));
+            found |= tables.iter().any(|table| table.name.eq_ignore_ascii_case(word));
             None
         });
     }
@@ -390,11 +269,11 @@ mod tests {
 
     #[test]
     fn tables_become_places() {
-        let table = Table {
+        let table = TableRef {
             name: "売上表".into(),
             sheet: 1,
             sheet_name: "My Data".into(),
-            area: Area::parse("B2:D6").unwrap(),
+            area: table_editor_core::Area::parse("B2:D6").unwrap(),
             header: true,
             totals: true,
             columns: ["品名", "金額", "a[b]#"].map(str::to_owned).to_vec(),

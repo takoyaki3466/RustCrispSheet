@@ -81,6 +81,9 @@ pub fn detect_table_area(book: &Book, sheet: usize, selection: Area) -> Area {
         return selection;
     }
     let anchor = selection.first;
+    if let Some(table) = book.table_at(sheet, anchor) {
+        return table.filter_area();
+    }
     let (used_rows, used_cols) = book.size(sheet);
     if used_rows == 0 || used_cols == 0 || anchor.row > used_rows || anchor.column > used_cols {
         return selection;

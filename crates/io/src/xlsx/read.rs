@@ -9,6 +9,7 @@ use table_editor_core::chart::Chart;
 use table_editor_core::load::{FormulaInput, Name, SheetInput, Target};
 use table_editor_core::refs::{rewrite, translate};
 use table_editor_core::style::{CellStyle, Merges, StyleSheet};
+use table_editor_core::table::Table as ShownTable;
 use table_editor_core::{
     Area, Axis, Book, Cell, ChartId, ColumnKind, Pos, SheetExtras, Sizes, Value, validation,
 };
@@ -16,7 +17,7 @@ use table_editor_core::{
 use super::blocks::{Feed, RowStream};
 use super::cells::{read_strings, unescape_control};
 use super::chart::{Context, Grid, chart_relation, has_chart, read_anchor, read_chart};
-use super::formula::{Table, from_file};
+use super::formula::{TableRef, from_file};
 use super::note::{read_notes, read_persons};
 use super::package::{Bytes, Package};
 use super::sheet::{
@@ -48,7 +49,9 @@ pub(super) struct SheetPart {
 #[derive(Clone, Debug)]
 pub(super) struct TablePart {
     pub part: String,
-    pub table: Table,
+    pub table: TableRef,
+    /// 絞り込みを、シートのフィルターとして見せているか。
+    pub filtered: bool,
 }
 
 /// ファイルにあったグラフのうち、アプリが描けるもの。
@@ -132,16 +135,22 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
         return Err(Error::Damaged("表のシートがありません".into()));
     }
 
-    let mut tables = Vec::new();
+    let mut tables: Vec<TablePart> = Vec::new();
+    let mut looks = Vec::new();
     for (index, sheet) in sheets.iter().enumerate() {
         for relation in package.relations(&sheet.part)? {
             if let (true, Some(part)) = (relation.kind == "table", relation.target) {
-                let table = read_table(&package.document(&part)?.root, index, &names[index]);
-                tables.extend(table.map(|table| TablePart { part, table }));
+                let root = package.document(&part)?.root;
+                let Some(table) = read_table(&root, index, &names[index]) else { continue };
+                let filter = root.child("autoFilter").and_then(read_filter).filter(|read| {
+                    table.header && (read.filter.has_conditions() || !read.dates.is_empty())
+                });
+                looks.push((show_table(&root, &table, &part, looks.len() as u32 + 1), filter));
+                tables.push(TablePart { part, table, filtered: false });
             }
         }
     }
-    let known: Vec<Table> = tables.iter().map(|part| part.table.clone()).collect();
+    let known: Vec<TableRef> = tables.iter().map(|part| part.table.clone()).collect();
 
     let strings = match part_of("sharedStrings").filter(|part| package.has(part)) {
         Some(part) => read_strings(package.stream(&part)?)?,
@@ -198,6 +207,16 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
         watch.step(done + share)?;
     }
     drop(strings);
+    // シートのフィルターがなければ、テーブルの絞り込みを見せる。
+    for (part, (table, filter)) in tables.iter_mut().zip(&mut looks) {
+        let setting = &mut settings[part.table.sheet];
+        if setting.filter.is_none()
+            && let Some(read) = filter.take_if(|read| read.filter.area() == table.filter_area())
+        {
+            setting.filter = Some(read);
+            part.filtered = true;
+        }
+    }
     let mut book = Book::load(inputs, book_names)?;
     let mut unknown = [0; 3];
     let mut extras = Vec::new();
@@ -210,6 +229,9 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
     let persons = read_persons(&mut package, &workbook);
     for (extras, sheet) in extras.iter_mut().zip(&sheets) {
         extras.notes = Arc::new(read_notes(&mut package, &sheet.part, &persons));
+    }
+    for (part, (table, _)) in tables.iter().zip(looks) {
+        Arc::make_mut(&mut extras[part.table.sheet].tables).push(table);
     }
     book.load_extras(extras.clone(), Vec::new());
     let (mut charts, unknown_charts) = read_charts(&mut package, &sheets, &book, &names, &styles)?;
@@ -273,12 +295,12 @@ fn read_target(text: &str, sheets: &[String]) -> Target {
     }
 }
 
-pub(super) fn read_table(root: &Element, sheet: usize, sheet_name: &str) -> Option<Table> {
+pub(super) fn read_table(root: &Element, sheet: usize, sheet_name: &str) -> Option<TableRef> {
     let count = |name: &str, usual: u32| {
         root.attr(name).and_then(|count| count.parse().ok()).unwrap_or(usual)
     };
     let columns = root.child("tableColumns")?.elements();
-    Some(Table {
+    Some(TableRef {
         name: root.attr("displayName").or_else(|| root.attr("name"))?,
         sheet,
         sheet_name: sheet_name.to_owned(),
@@ -289,6 +311,26 @@ pub(super) fn read_table(root: &Element, sheet: usize, sheet_name: &str) -> Opti
             .map(|column| unescape_control(&column.attr("name").unwrap_or_default()))
             .collect(),
     })
+}
+
+/// 画面に見せるテーブル。
+fn show_table(root: &Element, table: &TableRef, part: &str, id: u32) -> ShownTable {
+    let info = root.child("tableStyleInfo");
+    let on = |name: &str| {
+        let value = info.and_then(|info| info.attr(name));
+        value.is_some_and(|value| matches!(value.as_str(), "1" | "true"))
+    };
+    ShownTable {
+        header: table.header,
+        totals: table.totals,
+        style: info.and_then(|info| info.attr("name")),
+        row_stripes: on("showRowStripes"),
+        column_stripes: on("showColumnStripes"),
+        first_column: on("showFirstColumn"),
+        last_column: on("showLastColumn"),
+        origin: Some(part.to_owned()),
+        ..ShownTable::new(id, table.name.clone(), table.area)
+    }
 }
 
 /// 共有された数式を、それぞれのセルの数式にするための記録。
@@ -400,7 +442,7 @@ struct SheetSource<'a> {
     index: usize,
     strings: &'a [String],
     styles: &'a Styles,
-    tables: &'a [Table],
+    tables: &'a [TableRef],
     names: &'a [String],
 }
 
@@ -486,6 +528,7 @@ impl SheetSource<'_> {
             validations: Arc::new(validation::Rules::default()),
             sizes: found.sizes,
             notes: Arc::default(),
+            tables: Arc::default(),
         };
         let filter = find(&tail, "autoFilter").as_ref().and_then(read_filter);
         let rules = source.read(&tail);

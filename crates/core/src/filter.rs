@@ -110,6 +110,14 @@ impl Filter {
         self.columns.get(&column)
     }
 
+    /// 範囲を変えた写し。外に出た列の条件は消える。
+    pub(crate) fn resized(&self, area: Area) -> Option<Self> {
+        let mut next = Self::new(area)?;
+        let inside = self.columns.range(area.first.column..=area.last.column);
+        next.columns = inside.map(|(column, condition)| (*column, condition.clone())).collect();
+        Some(next)
+    }
+
     pub fn has_conditions(&self) -> bool {
         !self.columns.is_empty()
     }

@@ -1204,7 +1204,7 @@ impl WorkspaceState {
         if writes.is_empty() {
             return Ok(());
         }
-        let Some(res) = self.doc_mut().write_book(|b| b.set_cells(sheet, label, writes)) else {
+        let Some(res) = self.doc_mut().write_book(|b| b.enter_cells(sheet, label, writes)) else {
             return Err(EditError::Engine("保存中のため変更できません".to_owned()));
         };
         res?;

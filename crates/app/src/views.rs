@@ -19,6 +19,7 @@ mod rules;
 mod screen_tests;
 mod sharing;
 mod status;
+mod tables;
 mod tabs;
 mod writing;
 
@@ -189,6 +190,10 @@ pub struct Root {
     pub(crate) name_input: Entity<TextInput>,
     pub(crate) refers_input: Entity<TextInput>,
     pub(crate) place_input: Entity<TextInput>,
+    pub(crate) table_input: Entity<TextInput>,
+    pub(crate) table_naming: Option<tables::TableNaming>,
+    /// 「表」の操作盤のスクロール。
+    pub(crate) table_scroll: gpui::ScrollHandle,
     /// 裏の処理のために読めず、数式バーを合わせられなかった。
     inputs_stale: bool,
     input_modes: InputModes,
@@ -325,6 +330,9 @@ impl Root {
             name_input,
             refers_input,
             place_input,
+            table_input: cx.new(|cx| TextInput::new("テーブルの名前", cx)),
+            table_naming: None,
+            table_scroll: gpui::ScrollHandle::new(),
             inputs_stale: false,
             input_modes: InputModes::default(),
             _subscriptions: subscriptions,
@@ -730,6 +738,7 @@ impl Root {
             || self.note_input.read(cx).is_composing()
             || self.name_input.read(cx).is_composing()
             || self.refers_input.read(cx).is_composing()
+            || self.table_input.read(cx).is_composing()
             || self.place_input.read(cx).is_composing()
             || self.field_inputs.iter().any(|input| input.read(cx).is_composing())
     }
@@ -1323,6 +1332,7 @@ impl Render for Root {
             )
             .on_action(cx.listener(|this, _: &grid::OpenWriting, w, cx| this.open_writing(w, cx)))
             .on_action(cx.listener(|this, _: &grid::EditNote, w, cx| this.edit_note(w, cx)))
+            .on_action(cx.listener(|this, _: &grid::MakeTable, w, cx| this.make_table(w, cx)))
             .on_action(cx.listener(|this, _: &grid::ShowNames, w, cx| {
                 this.show_group(Group::Names, w, cx);
             }))

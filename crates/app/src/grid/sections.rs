@@ -109,6 +109,7 @@ pub enum Group {
     FnInformation,
     Sort,
     Filter,
+    Table,
     Lines,
     Freeze,
     Find,
@@ -124,7 +125,7 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::Books,
         Self::Csv,
         Self::Font,
@@ -149,6 +150,7 @@ impl Group {
         Self::FnInformation,
         Self::Sort,
         Self::Filter,
+        Self::Table,
         Self::Lines,
         Self::Freeze,
         Self::Find,
@@ -176,7 +178,8 @@ impl Group {
     ];
 
     /// あまり使わないので、初めはたたんでおく見出し。
-    pub const FOLDED: [Self; 13] = [
+    pub const FOLDED: [Self; 14] = [
+        Self::Table,
         Self::Notes,
         Self::Names,
         Self::Border,
@@ -235,6 +238,7 @@ impl Group {
             Self::FnInformation => Purpose::Information.name(),
             Self::Sort => "並べ替え",
             Self::Filter => "フィルター",
+            Self::Table => "テーブル",
             Self::Lines => "行と列",
             Self::Freeze => "枠の固定",
             Self::Find => "検索と置換",
@@ -277,6 +281,7 @@ impl Group {
             Self::FnInformation => "fn-information",
             Self::Sort => "sort",
             Self::Filter => "filter",
+            Self::Table => "table",
             Self::Lines => "lines",
             Self::Freeze => "freeze",
             Self::Find => "find",

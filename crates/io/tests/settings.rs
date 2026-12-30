@@ -451,13 +451,14 @@ fn unknown_rules_are_kept() {
     assert!(!sheet.contains("$D2&gt;500"), "{sheet}");
 }
 
-/// テーブルの中には、結合もフィルターも書けない。
+/// テーブルの中の結合と、一部だけに重なるフィルターは断る。テーブル自身の絞り込みは、テーブルに書く。
 #[test]
-fn what_a_table_forbids_is_reported() {
+fn what_a_table_forbids_is_refused() {
     let mut opened = load(sample());
-    opened.book.merge_cells_clearing(0, area("A3:B3")).unwrap();
+    assert!(opened.book.merge_cells_clearing(0, area("A3:B3")).is_err());
+    assert!(opened.book.set_filter(0, Filter::new(area("A1:C4"))).is_err());
     opened.book.set_filter(0, Filter::new(area("A1:D6"))).unwrap();
-    assert_eq!(opened.template.unwritable(&opened.book).len(), 2);
+    assert!(opened.template.unwritable(&opened.book).is_empty());
     let sheet = part(&write(&opened), SHEET);
     assert!(!sheet.contains("A3:B3") && !sheet.contains("<autoFilter"), "{sheet}");
 }
