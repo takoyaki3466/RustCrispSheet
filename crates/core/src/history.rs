@@ -8,6 +8,7 @@ use crate::extras::ExtrasEdit;
 use crate::extras::Unfit;
 use crate::input::ColumnKind;
 use crate::layout::Structure;
+use crate::load::Name;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Change {
@@ -80,6 +81,10 @@ pub(crate) enum Edit {
         from: usize,
         to: usize,
     },
+    Names {
+        before: Arc<Vec<Name>>,
+        after: Arc<Vec<Name>>,
+    },
     Extras(ExtrasEdit),
 }
 
@@ -87,7 +92,9 @@ impl Edit {
     /// 行・列・シートの構造を変えるなら、その内容。
     pub fn structure(&self) -> Option<Structure> {
         Some(match self {
-            Edit::Cells { .. } | Edit::Kind { .. } | Edit::Extras(_) => return None,
+            Edit::Cells { .. } | Edit::Kind { .. } | Edit::Names { .. } | Edit::Extras(_) => {
+                return None;
+            }
             Edit::Insert { sheet, axis, at, count, .. } => {
                 Structure::Insert { sheet: *sheet, axis: *axis, at: *at, count: *count }
             }
@@ -108,7 +115,9 @@ impl Edit {
     /// この変更を元に戻したときの構造の変更。
     pub fn inverse_structure(&self) -> Option<Structure> {
         Some(match self {
-            Edit::Cells { .. } | Edit::Kind { .. } | Edit::Extras(_) => return None,
+            Edit::Cells { .. } | Edit::Kind { .. } | Edit::Names { .. } | Edit::Extras(_) => {
+                return None;
+            }
             Edit::Insert { sheet, axis, at, count, .. } => {
                 Structure::Delete { sheet: *sheet, axis: *axis, at: *at, count: *count }
             }

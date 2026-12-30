@@ -328,9 +328,21 @@ impl WorkspaceState {
         Ok(())
     }
 
+    /// 打っている内容を確定してから、ブックを変える。断られたら、その理由を返す。
+    pub fn change_book<T>(
+        &mut self,
+        change: impl FnOnce(&mut Book) -> Result<T, EditError>,
+    ) -> Result<T, String> {
+        self.commit_before_action().map_err(|error| error.to_string())?;
+        match self.doc_mut().write_book(change) {
+            Some(done) => done.map_err(|error| error.to_string()),
+            None => Err("保存中のため変更できません".to_owned()),
+        }
+    }
+
     /// 裏の計算（合計・隠れた行）がブックを使っている間だけ、短く待つ。
     /// 保存のように長くかかるときは、待つのをやめて呼び出し側に任せる。
-    pub(super) fn wait_for_background(&self) {
+    pub(crate) fn wait_for_background(&self) {
         // 控えは後で取り直せるので、編集を優先する。
         if self.doc().read_book(|_| ()).is_none()
             && let Some(backup) = &self.backup

@@ -270,7 +270,7 @@ impl Tracker {
                     entry.label = label;
                 }
             }
-            Edit::Kind { .. } | Edit::Extras(_) => {}
+            Edit::Kind { .. } | Edit::Names { .. } | Edit::Extras(_) => {}
             _ => {
                 let Some(structure) = edit.structure() else { return };
                 let deleted_cells_in_book = match edit {
@@ -306,7 +306,7 @@ impl Tracker {
             Edit::Cells { sheet, changes } => {
                 self.record_cells_with_note(*sheet, changes, note.before_cells, label);
             }
-            Edit::Kind { .. } | Edit::Extras(_) => {}
+            Edit::Kind { .. } | Edit::Names { .. } | Edit::Extras(_) => {}
             _ => {
                 let Some(structure) = edit.structure() else { return };
                 let deleted_cells_in_book = match edit {
@@ -342,7 +342,7 @@ impl Tracker {
             Edit::Cells { sheet, changes } => {
                 self.record_cells_with_note(*sheet, changes, note.before_cells, label);
             }
-            Edit::Kind { .. } | Edit::Extras(_) => {}
+            Edit::Kind { .. } | Edit::Names { .. } | Edit::Extras(_) => {}
             _ => {
                 let Some(structure) = edit.inverse_structure() else { return };
                 let restored_cells = match edit {

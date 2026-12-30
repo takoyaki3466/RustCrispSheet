@@ -434,11 +434,6 @@ impl Root {
     pub(crate) fn formula_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let open = self.settings.formula_open;
-        let editing = self.workspace.editing.as_ref();
-        let addr = editing.map_or_else(
-            || self.workspace.selection_area().to_string(),
-            |edit| edit.cell.to_string(),
-        );
         let (glyph, label) = if open {
             (glyph::UP, "数式の欄をたたむ（Ctrl+Shift+U）")
         } else {
@@ -453,16 +448,7 @@ impl Root {
             .flex_none()
             .items_center()
             .gap(px(8.))
-            .child(
-                div()
-                    .w(px(82.))
-                    .flex_none()
-                    .text_size(px(12.5))
-                    .font_family("BIZ UDGothic")
-                    .text_color(theme.sub)
-                    .truncate()
-                    .child(addr),
-            )
+            .child(self.place_field(cx))
             .child(div().w(px(1.)).h(px(18.)).bg(theme.line))
             .child(div().text_size(px(12.)).text_color(theme.sub).child("fx"))
             .child(if open {

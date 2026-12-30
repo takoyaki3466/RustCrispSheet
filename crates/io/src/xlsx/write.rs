@@ -26,6 +26,7 @@ use super::chart::{
     read_anchor, read_chart, same_place, write_anchor,
 };
 use super::formula::{Table, from_file, mentions_table, to_file};
+use super::note;
 use super::package::{Changes, Package, options, relations_name, relations_of};
 use super::read::{Shared, SheetPart, Template};
 use super::sheet::{
@@ -235,6 +236,8 @@ struct Saver<'a> {
     names: Vec<String>,
     /// 図を新しく付けたシート（今の番号）と、そのつながりの番号。
     drawings: BTreeMap<usize, String>,
+    /// メモの枠を新しく付けたシートと、つながりの番号。
+    legacy_drawings: BTreeMap<usize, String>,
     /// 動的配列の印の番号。使ったときに、部品を足す。
     dynamic: DynamicMark,
 }
@@ -317,6 +320,7 @@ fn write<W: Write + Seek + Send>(
         tables_now: current_tables,
         names: book.sheet_names().map(str::to_owned).collect(),
         drawings: BTreeMap::new(),
+        legacy_drawings: BTreeMap::new(),
         strict,
         book,
         template,
@@ -334,6 +338,7 @@ fn write<W: Write + Seek + Send>(
         saver.change_parts(&mut package, &mut changes)?;
     }
     saver.drawings = saver.change_charts(&mut package, &mut changes, &parts, &mut added)?;
+    saver.legacy_drawings = saver.change_notes(&mut package, &mut changes, &parts, &mut added)?;
     changes.drop_unreachable(&mut package)?;
     changes.forget_unchanged(&mut package)?;
 
@@ -455,8 +460,18 @@ fn find_dynamic(root: &Element) -> Option<u32> {
 }
 
 fn new_name(package: &Package, changes: &Changes, folder: &str, stem: &str) -> String {
+    new_name_of(package, changes, folder, stem, "xml")
+}
+
+fn new_name_of(
+    package: &Package,
+    changes: &Changes,
+    folder: &str,
+    stem: &str,
+    kind: &str,
+) -> String {
     (1..)
-        .map(|number| format!("{folder}{stem}{number}.xml"))
+        .map(|number| format!("{folder}{stem}{number}.{kind}"))
         .find(|name| !package.has(name) && !changes.parts.contains_key(name))
         .unwrap_or_default()
 }
@@ -814,8 +829,61 @@ impl Saver<'_> {
                 }
             }
         }
+        let mut infos = self.book.name_list();
         if let Some(names) = root.child_mut("definedNames") {
+            // 消した名前を外し、付け替えた名前にする。シートの番号を直す前に、元の名前で合わせる。
+            names.retain(|element| {
+                let Some(name) = element.attr("name").filter(|name| !name.starts_with("_xlnm."))
+                else {
+                    return true;
+                };
+                let scope = match element.attr("localSheetId") {
+                    None => None,
+                    Some(index) => match index.parse().ok().and_then(|i: usize| firsts.get(i)) {
+                        Some(Some(first)) => Some(*first),
+                        // 表のないシートの名前は、見せていない。
+                        _ => return true,
+                    },
+                };
+                let key = Some((name, scope));
+                let Some(info) = infos.iter().find(|info| info.origin == key) else {
+                    return false;
+                };
+                if info.edited {
+                    element.set_attr("name", Some(&info.name));
+                }
+                true
+            });
             self.adjust().names(names, |old| Some((*firsts.get(old)?, moved(old)?)));
+        }
+        infos.retain(|info| info.origin.is_none() || info.edited);
+        if !infos.is_empty() && root.child("definedNames").is_none() {
+            let element = Element::new(&root.sibling_name("definedNames"));
+            insert_after(root, element, &["sheets", "functionGroups", "externalReferences"]);
+        }
+        if let Some(names) = root.child_mut("definedNames") {
+            for info in &infos {
+                let scope = info.scope.and_then(|now| {
+                    let name = self.names.get(now)?;
+                    let place =
+                        |(_, sheet): &(_, Element)| sheet.attr("name").as_ref() == Some(name);
+                    news.iter().position(place).map(|place| place.to_string())
+                });
+                let found = names.elements_mut().find(|element| {
+                    element.attr("name").as_ref() == Some(&info.name)
+                        && element.attr("localSheetId") == scope
+                });
+                match found {
+                    Some(element) => element.set_text(&info.refers),
+                    None => {
+                        let name = names.sibling_name("definedName");
+                        let mut element = Element::new(&name).with("name", &info.name);
+                        element.set_attr("localSheetId", scope.as_deref());
+                        element.set_text(&info.refers);
+                        names.children.push(Node::Element(element));
+                    }
+                }
+            }
         }
         if root.child("definedNames").is_some_and(|names| !names.has_elements()) {
             root.retain(|element| element.local() != "definedNames");
@@ -890,6 +958,74 @@ impl Saver<'_> {
             }
         }
         Ok(())
+    }
+
+    /// コメントを今の内容に合わせる。枠の部品を新しく付けたシートと、つながりの番号を返す。
+    fn change_notes(
+        &self,
+        package: &mut Package,
+        changes: &mut Changes,
+        parts: &[String],
+        added: &mut Vec<Added>,
+    ) -> Result<BTreeMap<usize, String>> {
+        let folder = self.template.workbook.rsplit_once('/');
+        let folder = folder.map_or(String::new(), |(folder, _)| format!("{folder}/"));
+        let mut frames = BTreeMap::new();
+        for (now, sheet) in parts.iter().enumerate() {
+            let notes = self.book.notes(now);
+            let relations_part = relations_name(sheet);
+            let text = changes.read(package, &relations_part)?;
+            if notes.is_empty() && text.is_none() {
+                continue;
+            }
+            let mut relations = Document::parse(text.as_deref().unwrap_or(&no_relations()))?;
+            let known = relations_of(sheet, &relations.root);
+            let find = |kind: &str| -> Vec<String> {
+                let parts = known.iter().filter(|r| r.kind == kind);
+                parts.filter_map(|r| r.target.clone()).collect()
+            };
+            let comments = find("comments").into_iter().next();
+            let text = match &comments {
+                Some(part) => changes.read(package, part)?,
+                None => None,
+            };
+            let mut document = note::parse(text.as_deref())?;
+            let difference = note::compare(document.as_ref(), notes);
+            if difference.gone.is_empty() && difference.new.is_empty() {
+                continue;
+            }
+            let part = comments.unwrap_or_else(|| {
+                let part = new_name(package, changes, &folder, "comments");
+                add_relation(&mut relations, "comments", &part);
+                added.push((part.clone(), note::COMMENTS_TYPE));
+                part
+            });
+            let document = document.get_or_insert_with(|| note::new_comments(MAIN));
+            note::change_comments(&mut document.root, &difference);
+            changes.parts.insert(part, document.write());
+
+            let mut frame = None;
+            for part in find("vmlDrawing") {
+                let text = changes.read(package, &part)?.unwrap_or_default();
+                if note::has_controls(&text) {
+                    frame = Some((part, text));
+                    break;
+                }
+            }
+            let (part, text) = match frame {
+                Some(found) => found,
+                None => {
+                    let folder = format!("{folder}drawings/");
+                    let part = new_name_of(package, changes, &folder, "vmlDrawing", "vml");
+                    frames.insert(now, add_relation(&mut relations, "vmlDrawing", &part));
+                    added.push((part.clone(), note::VML_TYPE));
+                    (part, note::new_vml(now + 1))
+                }
+            };
+            changes.parts.insert(part, note::change_vml(&text, &difference));
+            changes.parts.insert(relations_part, relations.write());
+        }
+        Ok(frames)
     }
 
     /// グラフを今の内容に合わせる。図を新しく付けたシートと、つながりの番号を返す。
@@ -1075,6 +1211,12 @@ impl Saver<'_> {
                     if let Some(id) = self.drawings.get(&now) {
                         let drawing = Element::new(&format!("{}drawing", writer.prefix));
                         let drawing = drawing.with("xmlns:r", RELATION).with("r:id", id);
+                        place(&mut around, drawing);
+                    }
+                    if let Some(id) = self.legacy_drawings.get(&now) {
+                        let drawing = Element::new(&format!("{}legacyDrawing", writer.prefix));
+                        let drawing = drawing.with("xmlns:r", RELATION).with("r:id", id);
+                        around.retain(|element| element.local() != "legacyDrawing");
                         place(&mut around, drawing);
                     }
                     around.drain(..).for_each(|element| element.write(&mut text));

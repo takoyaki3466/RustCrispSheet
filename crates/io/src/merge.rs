@@ -335,11 +335,38 @@ impl Document {
                 Pick::Theirs => their_charts,
             },
         };
+        let place = |sheet: usize| if sheets_moved { sheet } else { kept[sheet] };
+        let (base_names, my_names) = (names_of(&base, place), names_of(mine, place));
+        let their_book_names = names_of(&theirs.book, |sheet| sheet);
+        // 名前ごとに、片方だけが変えたものは変えたほう、両方が違う内容に変えたものは選ばれたほう。
+        let keys: BTreeSet<&NameKey> = my_names.keys().chain(their_book_names.keys()).collect();
+        let (mut names, mut clashing) = (Vec::new(), Vec::new());
+        for key in keys {
+            let (was, own, other) =
+                (base_names.get(key), my_names.get(key), their_book_names.get(key));
+            if own != was && own != other {
+                if other == was { &mut names } else { &mut clashing }.push((key, own, other));
+            }
+        }
+        if !clashing.is_empty()
+            && pick_part("", Part::Names, clashing.len(), picks, &mut conflicts) == Pick::Mine
+        {
+            names.append(&mut clashing);
+        }
         if !conflicts.is_empty() {
             return Ok(Merged::Ask(conflicts));
         }
 
         // ここから先で失敗しても、変わるのは相手のファイルの写しだけ。
+        // 名前は、数式より先に付けないと、新しい名前を使う数式が計算できない。
+        for ((name, scope), own, other) in names {
+            if other.is_some() {
+                theirs.book.delete_name(name, *scope)?;
+            }
+            if let Some(refers) = own {
+                theirs.book.add_name(name, *scope, refers, 0)?;
+            }
+        }
         for (sheet, there, settled) in cells {
             let changes: Vec<(Pos, Cell)> = settled
                 .into_iter()
@@ -686,6 +713,17 @@ fn answer(conflict: Conflict, picks: &[(Conflict, Pick)], conflicts: &mut Vec<Co
             Pick::Theirs
         }
     }
+}
+
+/// 名前と、使えるシート。
+type NameKey = (String, Option<usize>);
+
+/// 変えられる名前と、指すもの。シートの番号は `place` で直す。
+fn names_of(book: &Book, place: impl Fn(usize) -> usize) -> BTreeMap<NameKey, String> {
+    // 消えた場所を指す名前は、付け直せないので触れない。
+    let usable =
+        book.name_list().into_iter().filter(|name| name.editable && name.refers != "#REF!");
+    usable.map(|name| ((name.name, name.scope.map(&place)), name.refers)).collect()
 }
 
 fn pick_part(

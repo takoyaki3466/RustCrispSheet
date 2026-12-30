@@ -112,6 +112,8 @@ pub enum Group {
     Lines,
     Freeze,
     Find,
+    Notes,
+    Names,
     NewChart,
     ChartSettings,
     Conditions,
@@ -122,7 +124,7 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 36] = [
         Self::Books,
         Self::Csv,
         Self::Font,
@@ -150,6 +152,8 @@ impl Group {
         Self::Lines,
         Self::Freeze,
         Self::Find,
+        Self::Notes,
+        Self::Names,
         Self::NewChart,
         Self::ChartSettings,
         Self::Conditions,
@@ -172,7 +176,9 @@ impl Group {
     ];
 
     /// あまり使わないので、初めはたたんでおく見出し。
-    pub const FOLDED: [Self; 11] = [
+    pub const FOLDED: [Self; 13] = [
+        Self::Notes,
+        Self::Names,
         Self::Border,
         Self::Merge,
         Self::Freeze,
@@ -232,6 +238,8 @@ impl Group {
             Self::Lines => "行と列",
             Self::Freeze => "枠の固定",
             Self::Find => "検索と置換",
+            Self::Notes => "コメント",
+            Self::Names => "名前",
             Self::NewChart => "グラフを追加",
             Self::ChartSettings => "選んだグラフ",
             Self::Conditions => "条件付き書式",
@@ -272,6 +280,8 @@ impl Group {
             Self::Lines => "lines",
             Self::Freeze => "freeze",
             Self::Find => "find",
+            Self::Notes => "notes",
+            Self::Names => "names",
             Self::NewChart => "new-chart",
             Self::ChartSettings => "chart",
             Self::Conditions => "conditions",

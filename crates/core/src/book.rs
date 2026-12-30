@@ -45,6 +45,10 @@ pub enum EditError {
     /// シートの名前が使えない。理由を持つ。
     SheetName(&'static str),
     LastSheet,
+    /// 名前が使えない。理由を持つ。
+    Name(&'static str),
+    /// コメントを変えられない。理由を持つ。
+    Note(&'static str),
     /// エンジンの内部の失敗。
     Engine(String),
 }
@@ -55,7 +59,9 @@ impl fmt::Display for EditError {
             EditError::Formula { message, .. } => f.write_str(message),
             EditError::OutOfRange => f.write_str("表の端を超えるため、変更できません"),
             EditError::NoSuchSheet => f.write_str("シートがありません"),
-            EditError::SheetName(reason) => f.write_str(reason),
+            EditError::SheetName(reason) | EditError::Name(reason) | EditError::Note(reason) => {
+                f.write_str(reason)
+            }
             EditError::LastSheet => f.write_str("最後のシートは削除できません"),
             EditError::Engine(message) => write!(f, "変更できませんでした（{message}）"),
         }
@@ -119,7 +125,7 @@ pub struct Book {
     /// 読み込んだ後に構造を変えた操作。元に戻せば、ここからも消える。
     journal: Vec<Structure>,
     pub(crate) tracker: Tracker,
-    pub(crate) names: Vec<Name>,
+    pub(crate) names: Arc<Vec<Name>>,
     pub(crate) needs_fit: bool,
     /// 読み込んでから、まだ一度も行の高さを合わせていない。
     pub(crate) unmeasured: bool,
@@ -175,7 +181,7 @@ impl Book {
             tracker: Tracker::new(first_names.len()),
             first_names,
             journal: Vec::new(),
-            names: Vec::new(),
+            names: Arc::default(),
             needs_fit: true,
             unmeasured: true,
             unfit: Unfit::new(),
@@ -251,7 +257,7 @@ impl Book {
         self.layout_since(0)
     }
 
-    fn layout_since(&self, since: usize) -> Layout {
+    pub(crate) fn layout_since(&self, since: usize) -> Layout {
         let since = since.min(self.journal.len());
         let mut layout = Layout::new(self.first_names.iter().cloned());
         self.journal[..since].iter().for_each(|change| layout.apply(change));
@@ -1168,6 +1174,7 @@ impl Book {
                 self.move_at(*from, *to);
                 Ok(())
             }
+            Edit::Names { after, .. } => self.put_names(after),
             Edit::Extras(extra) => {
                 self.apply_extras(extra);
                 Ok(())
@@ -1220,6 +1227,10 @@ impl Book {
             }
             Edit::MoveSheet { from, to } => {
                 self.move_at(*to, *from);
+                Ok(Vec::new())
+            }
+            Edit::Names { before, .. } => {
+                self.put_names(before)?;
                 Ok(Vec::new())
             }
             Edit::Extras(extra) => {

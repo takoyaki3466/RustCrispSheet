@@ -485,3 +485,35 @@ fn was_refused(folder: &Path, seed: u64) -> bool {
     }
     false
 }
+
+#[test]
+fn names_added_on_one_side_are_kept() {
+    let folder = Folder::new("names");
+    let path = folder.0.join("表.xlsx");
+    table(&path);
+    let (mut mine, mut theirs) = (open(&path), open(&path));
+    mine.book.add_name("値段", None, "=B1:B6", 0).unwrap();
+    put(&mut mine, "D1", "=SUM(値段)");
+    put(&mut theirs, "A1", "相手");
+    save(&mut theirs);
+    done(merge(&mut mine, &[]));
+    assert_eq!((value(&mine, "A1"), value(&mine, "D1")), ("相手".to_owned(), "210".to_owned()));
+    save(&mut mine);
+    assert_eq!(open(&path).book.name_list()[0].name, "値段");
+}
+
+#[test]
+fn names_added_on_both_sides_are_all_kept() {
+    let folder = Folder::new("names-both");
+    let path = folder.0.join("表.xlsx");
+    table(&path);
+    let (mut mine, mut theirs) = (open(&path), open(&path));
+    mine.book.add_name("自分", None, "=B1:B6", 0).unwrap();
+    theirs.book.add_name("相手", None, "=A1:A6", 0).unwrap();
+    put(&mut theirs, "A1", "相手");
+    save(&mut theirs);
+    done(merge(&mut mine, &[]));
+    let mut names: Vec<String> = mine.book.name_list().into_iter().map(|n| n.name).collect();
+    names.sort();
+    assert_eq!(names, ["相手", "自分"]);
+}

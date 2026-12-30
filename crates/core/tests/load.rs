@@ -27,7 +27,12 @@ fn sheet(name: &str, numbers: &[(&str, f64)], formulas: &[(&str, &str)]) -> Shee
 }
 
 fn name(name: &str, sheet: usize, area: &str) -> Name {
-    Name { name: name.into(), scope: None, target: Target::Area(sheet, Area::parse(area).unwrap()) }
+    Name {
+        name: name.into(),
+        scope: None,
+        target: Target::Area(sheet, Area::parse(area).unwrap()),
+        ..Name::default()
+    }
 }
 
 fn number(book: &Book, sheet: usize, place: &str) -> f64 {
@@ -74,7 +79,12 @@ fn formulas_that_cannot_be_calculated_keep_their_results() {
         ("B4", "=GetData+A2"),
         ("B5", "=Lost!A1"),
     ];
-    let hidden = Name { name: "GetData".into(), scope: None, target: Target::Unsupported };
+    let hidden = Name {
+        name: "GetData".into(),
+        scope: None,
+        target: Target::Unsupported,
+        ..Name::default()
+    };
     let mut book = Book::load(vec![sheet("S", &[("A2", 5.)], &texts)], vec![hidden]).unwrap();
     assert_eq!(book.kept(0).count(), 5);
     for (place, text) in texts {

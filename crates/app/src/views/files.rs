@@ -39,6 +39,9 @@ impl Root {
             cx.notify();
             return false;
         }
+        if !self.commit_note(cx) {
+            return false;
+        }
         if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {
             cx.notify();
             return false;
@@ -62,6 +65,9 @@ impl Root {
         if self.is_saving() {
             self.workspace.set_info("保存が終わるまで、お待ちください");
             cx.notify();
+            return;
+        }
+        if !self.commit_note(cx) {
             return;
         }
         if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {
@@ -406,6 +412,10 @@ impl Root {
             self.close_plan = None;
             self.workspace.set_error("ほかの読み書きが終わるまでお待ちください");
             cx.notify();
+            return;
+        }
+        if !self.commit_note(cx) {
+            self.close_plan = None;
             return;
         }
         if self.workspace.is_editing() && self.workspace.commit_edit().is_err() {

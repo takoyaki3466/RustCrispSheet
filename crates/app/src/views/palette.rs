@@ -10,7 +10,7 @@ use table_editor_core::style::{Horizontal, StylePatch};
 use table_editor_core::{Axis, sort};
 
 use crate::grid::commands::{CommandId, search_commands};
-use crate::grid::sections::Section;
+use crate::grid::sections::{Group, Section};
 use crate::grid::state::WorkspaceState;
 use crate::views::{Root, centered, sheet};
 use crate::widgets::{button, input_box, motion};
@@ -96,6 +96,9 @@ impl Root {
             return;
         }
         self.workspace.palette.close();
+        if id != CommandId::DeleteNote && !self.commit_note(cx) {
+            return;
+        }
 
         let err: Option<String> = match id {
             CommandId::ToggleBold => self.workspace.toggle_bold().err().map(|e| e.to_string()),
@@ -251,6 +254,26 @@ impl Root {
             }
             CommandId::ShowCols => {
                 self.workspace.set_lines_hidden(Axis::Columns, false).err().map(|e| e.to_string())
+            }
+            CommandId::EditNote => {
+                self.edit_note(window, cx);
+                return;
+            }
+            CommandId::DeleteNote => {
+                self.delete_note(cx);
+                None
+            }
+            CommandId::ShowNotes => {
+                self.show_group(Group::Notes, window, cx);
+                None
+            }
+            CommandId::AddName => {
+                self.start_name(None, window, cx);
+                return;
+            }
+            CommandId::ShowNames => {
+                self.show_group(Group::Names, window, cx);
+                None
             }
             CommandId::OpenConditions => {
                 self.workspace.side_panel = None;

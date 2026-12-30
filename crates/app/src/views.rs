@@ -8,6 +8,7 @@ mod functions;
 mod header;
 mod history;
 mod macros;
+mod notes;
 mod overlay;
 mod palette;
 mod panels;
@@ -28,9 +29,9 @@ use std::sync::atomic::AtomicBool;
 
 use gpui::{
     AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, KeyDownEvent, KeystrokeEvent, MouseButton, Pixels, Point,
-    Role, ScrollHandle, Stateful, Subscription, Task, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions, div, prelude::*, px, size,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, KeystrokeEvent, MouseButton, MouseDownEvent,
+    Pixels, Point, Role, ScrollHandle, Stateful, Subscription, Task, TitlebarOptions, Window,
+    WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, size,
 };
 use table_editor_core::chart::ChartKind;
 use table_editor_core::style::BorderKind;
@@ -42,7 +43,7 @@ use crate::grid::batch::{MoveDir, PasteControl};
 use crate::grid::commands::search_commands;
 use crate::grid::m4::{FilterCondKind, SidePanel};
 use crate::grid::m5::{CheckPanel, CondEdit, FIELDS};
-use crate::grid::sections::Section;
+use crate::grid::sections::{Group, Section};
 use crate::grid::state::{
     ClosePlan, CloseTarget, EditKey, EditKeyOutcome, EditOrigin, WorkspaceState,
 };
@@ -183,6 +184,11 @@ pub struct Root {
     /// 設定の「変更履歴に残す名前」と、版の名前の入力欄。
     pub(crate) user_input: Entity<TextInput>,
     pub(crate) version_input: Entity<TextInput>,
+    pub(crate) notes: notes::NotesView,
+    pub(crate) note_input: Entity<TextInput>,
+    pub(crate) name_input: Entity<TextInput>,
+    pub(crate) refers_input: Entity<TextInput>,
+    pub(crate) place_input: Entity<TextInput>,
     /// 裏の処理のために読めず、数式バーを合わせられなかった。
     inputs_stale: bool,
     input_modes: InputModes,
@@ -218,6 +224,10 @@ impl Root {
 
         let user_input = cx.new(|cx| TextInput::new("Windows の利用者名", cx));
         let version_input = cx.new(|cx| TextInput::new("版の名前", cx));
+        let note_input = cx.new(|cx| TextInput::new("コメントを入力", cx).multiline());
+        let name_input = cx.new(|cx| TextInput::new("名前（例：売上）", cx));
+        let refers_input = cx.new(|cx| TextInput::new("範囲か値（例：A1:A10）", cx));
+        let place_input = cx.new(|cx| TextInput::new("番地か名前", cx));
         user_input.update(cx, |input, cx| input.set_text_silent(&settings.user, true, window, cx));
         let sub_user = cx.subscribe_in(&user_input, window, Self::on_user_input_changed);
 
@@ -310,6 +320,11 @@ impl Root {
             formula: Default::default(),
             user_input,
             version_input,
+            notes: Default::default(),
+            note_input,
+            name_input,
+            refers_input,
+            place_input,
             inputs_stale: false,
             input_modes: InputModes::default(),
             _subscriptions: subscriptions,
@@ -531,6 +546,11 @@ impl Root {
         if self.is_modal() || self.workspace.palette.open || self.is_any_editor_composing(cx) {
             return;
         }
+        let key = event.keystroke.key.as_str();
+        if self.on_note_key(key, event.keystroke.modifiers, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let in_cell = self.cell_input.focus_handle(cx).is_focused(window);
         let in_bar = self.formula_input.focus_handle(cx).is_focused(window);
         let in_grid = self.grid_focus.is_focused(window);
@@ -540,7 +560,6 @@ impl Root {
         self.formula.stop();
         self.stop_region(cx);
         let m = event.keystroke.modifiers;
-        let key = event.keystroke.key.as_str();
         let plain = !m.control && !m.alt && !m.platform && !m.shift;
         if !in_grid
             && self.workspace.is_editing()
@@ -708,6 +727,10 @@ impl Root {
             || self.filter_val2_input.read(cx).is_composing()
             || self.user_input.read(cx).is_composing()
             || self.version_input.read(cx).is_composing()
+            || self.note_input.read(cx).is_composing()
+            || self.name_input.read(cx).is_composing()
+            || self.refers_input.read(cx).is_composing()
+            || self.place_input.read(cx).is_composing()
             || self.field_inputs.iter().any(|input| input.read(cx).is_composing())
     }
 
@@ -1016,6 +1039,7 @@ impl Render for Root {
         self.workspace.writing &= self.workspace.is_editing();
         grid::fit::fit_rows(self.workspace.doc_mut(), window);
         self.settle_panel(cx);
+        self.settle_notes(window, cx);
         self.follow_sheet();
         self.sync_fields(window, cx);
         self.update_modal_focus(window, cx);
@@ -1035,7 +1059,8 @@ impl Render for Root {
 
         let grid_container = div()
             .id("grid-area")
-            .key_context(GRID_CONTEXT)
+            // コメントを打つ間は、Ctrl+Z などで表を変えない。
+            .key_context(if self.is_writing_note(window, cx) { "Note" } else { GRID_CONTEXT })
             .track_focus(&self.grid_focus)
             .flex_1()
             .min_h_0()
@@ -1097,7 +1122,12 @@ impl Render for Root {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event, window, cx| {
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event, window, cx| this.open_cell_menu(event, window, cx)),
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                this.hover_note(event.position, cx);
                 if this.point_move(event, window, cx) {
                     return;
                 }
@@ -1226,6 +1256,9 @@ impl Render for Root {
             .text_size(px(13.5))
             .font_family("Yu Gothic UI")
             .on_key_down(cx.listener(Self::on_workspace_key_down))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                this.press_outside_note(event.position, cx);
+            }))
             .on_mouse_move(cx.listener(|this, event, window, cx| {
                 this.drag_formula_edge(event, window, cx);
             }))
@@ -1289,6 +1322,10 @@ impl Render for Root {
                 cx.listener(|this, _: &grid::ToggleFormula, w, cx| this.toggle_formula(w, cx)),
             )
             .on_action(cx.listener(|this, _: &grid::OpenWriting, w, cx| this.open_writing(w, cx)))
+            .on_action(cx.listener(|this, _: &grid::EditNote, w, cx| this.edit_note(w, cx)))
+            .on_action(cx.listener(|this, _: &grid::ShowNames, w, cx| {
+                this.show_group(Group::Names, w, cx);
+            }))
             .on_action(cx.listener(|this, _: &grid::OpenFormat, w, cx| {
                 this.toggle_section(Section::Text, w, cx);
             }))
@@ -1352,6 +1389,7 @@ impl Render for Root {
             .child(self.rail(cx))
             .children(self.section_panel(cx))
             .children(self.sheet_menu(window, cx))
+            .children(self.cell_menu(window, cx))
             .when(self.workspace.palette.open, |d| d.child(self.command_palette_overlay(cx)))
             .children(self.merge_dialog(cx))
             .when(!self.found_backups.is_empty(), |d| d.child(self.restore_dialog(cx)))

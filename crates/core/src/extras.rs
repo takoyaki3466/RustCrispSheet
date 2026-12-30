@@ -13,6 +13,7 @@ use crate::filter::{self, Filter};
 use crate::find;
 use crate::history::{Change, Edit, Step};
 use crate::layout::{Area, Layout, Structure};
+use crate::note::{self, Note, Notes};
 use crate::refs;
 use crate::sizes::Sizes;
 use crate::sort;
@@ -102,6 +103,7 @@ pub struct SheetExtras {
     pub conditions: Arc<Vec<condition::Rule>>,
     pub validations: Arc<validation::Rules>,
     pub sizes: Sizes,
+    pub notes: Arc<Notes>,
 }
 
 impl SheetExtras {
@@ -127,6 +129,7 @@ impl SheetExtras {
             && self.conditions.is_empty()
             && self.validations.entries().is_empty()
             && self.sizes == Sizes::default()
+            && self.notes.is_empty()
     }
 
     pub fn style(&self) -> &StyleSheet {
@@ -322,6 +325,34 @@ impl Book {
 
     pub fn validations(&self, sheet: usize) -> &validation::Rules {
         self.extras(sheet).validations()
+    }
+
+    pub fn notes(&self, sheet: usize) -> &Notes {
+        &self.extras(sheet).notes
+    }
+
+    /// コメントを付けるか、変えるか、消す（`None`）。返信つきのものは変えられない。
+    pub fn set_note(&mut self, sheet: usize, at: Pos, note: Option<Note>) -> Result<()> {
+        self.data(sheet)?;
+        if !at.is_valid() {
+            return Err(EditError::OutOfRange);
+        }
+        let old = self.notes(sheet).get(&at);
+        if old.is_some_and(|old| old.thread) {
+            return Err(EditError::Note("返信つきのコメントは、Excel で直してください"));
+        }
+        let label = match (old, &note) {
+            (_, None) => "コメントの削除",
+            (None, Some(_)) => "コメントの追加",
+            (Some(_), Some(_)) => "コメントの変更",
+        };
+        self.update_sheet_extras(sheet, label, |extras| {
+            let notes = Arc::make_mut(&mut extras.notes);
+            match note {
+                Some(note) => drop(notes.insert(at, note)),
+                None => drop(notes.remove(&at)),
+            }
+        })
     }
 
     pub fn charts(&self) -> &[ChartEntry] {
@@ -833,6 +864,7 @@ impl Book {
                 let _ = after_extras.merges.add(merged);
             }
         }
+        permute_notes(&mut after_extras, &planned.plan);
         let extras_changed = after_extras != before_extras;
 
         if changes.is_empty() && !extras_changed {
@@ -885,6 +917,7 @@ impl Book {
         let mut after_extras = before_extras.clone();
         permute_styles(before_extras.style(), &mut after_extras.style, &planned);
         after_extras.merges = merges;
+        permute_notes(&mut after_extras, &planned);
         let extras_changed = after_extras != before_extras;
 
         if changes.is_empty() && !extras_changed {
@@ -1070,7 +1103,8 @@ impl Book {
     }
 
     pub(crate) fn perform_many(&mut self, label: &'static str, edits: Vec<Edit>) -> Result<()> {
-        let has_cells = edits.iter().any(|edit| matches!(edit, Edit::Cells { .. }));
+        let has_cells =
+            edits.iter().any(|edit| matches!(edit, Edit::Cells { .. } | Edit::Names { .. }));
         for (index, edit) in edits.iter().enumerate() {
             if let Err(error) = self.apply(edit) {
                 for done in edits[..=index].iter().rev() {
@@ -1456,6 +1490,12 @@ fn full_patch(style: &CellStyle) -> StylePatch {
 }
 
 /// 並べ替えの計画に沿って、セルの書式を行ごと移動する。
+fn permute_notes(extras: &mut SheetExtras, plan: &sort::Plan) {
+    if !extras.notes.is_empty() {
+        note::permute(Arc::make_mut(&mut extras.notes), plan.area, |row| plan.source_row(row));
+    }
+}
+
 fn permute_styles(before: &StyleSheet, after: &mut StyleSheet, planned: &sort::Plan) {
     if before.is_empty() {
         return;
@@ -1513,6 +1553,9 @@ fn apply_structure_to_snapshot(
                 }
                 target.frozen.insert_lines(*axis, *at, *count);
                 target.sizes.insert_lines(*axis, *at, *count);
+                if !target.notes.is_empty() {
+                    note::insert_lines(Arc::make_mut(&mut target.notes), *axis, *at, *count);
+                }
                 if !target.conditions.is_empty() {
                     condition::insert_lines(
                         Arc::make_mut(&mut target.conditions),
@@ -1556,6 +1599,9 @@ fn apply_structure_to_snapshot(
                 }
                 target.frozen.delete_lines(*axis, *at, *count);
                 target.sizes.delete_lines(*axis, *at, *count);
+                if !target.notes.is_empty() {
+                    note::delete_lines(Arc::make_mut(&mut target.notes), *axis, *at, *count);
+                }
                 if !target.conditions.is_empty() {
                     condition::delete_lines(
                         Arc::make_mut(&mut target.conditions),
@@ -1877,6 +1923,9 @@ mod tests {
         )
         .unwrap();
 
+        let note = Note { text: "メモ".into(), ..Note::default() };
+        book.set_note(0, pos("C4"), Some(note)).unwrap();
+
         let opts = sort::Options { has_header: true, case_sensitive: false };
         let before = sheet_snapshot(&book, 0);
 
@@ -1898,6 +1947,7 @@ mod tests {
         assert_eq!(book.value(0, pos("C4")), Value::Number(30.0));
         assert_eq!(book.style(0).get(pos("C2")).fill, Some(red));
         assert_eq!(book.style(0).get(pos("C3")).fill, Some(green));
+        assert!(book.notes(0).keys().eq([&pos("C2")]));
         assert_eq!(book.formula(0, pos("D3")).as_deref(), Some("=C3*10"));
         assert_eq!(book.value(0, pos("D3")), Value::Number(100.0));
         let after_keep = sheet_snapshot(&book, 0);

@@ -746,8 +746,9 @@ impl Suggest {
 pub enum SuggestKind {
     /// 入力規則の一覧。
     List(Pos),
-    /// 数式の中の関数名。値は、打ちかけの文字の場所。
-    Function { start: usize, end: usize },
+    /// 数式の中の関数名と、付けた名前。`start` から `end` は、打ちかけの文字の場所。
+    /// 名前は、推測した数式の後の `names` 個で、「(」を付けない。
+    Function { start: usize, end: usize, names: usize },
 }
 
 /// 推測した数式と、列や見出しに合わせて整えた結果の表示。
@@ -1271,15 +1272,29 @@ impl WorkspaceState {
             }
         }
         let guesses = items.len();
+        let mut names = 0;
 
         let word = function_word(text, cursor);
         if let Some(word) = &word {
             let typed = &text[word.clone()];
+            let start = typed.to_lowercase();
+            let known = self.doc().read_book(Book::name_list).unwrap_or_default();
+            for name in known {
+                // 打ち終えた名前と、このシートで使えない名前は出さない。
+                let lower = name.name.to_lowercase();
+                let usable = name.scope.is_none_or(|scope| scope == sheet);
+                if usable && lower.starts_with(&start) && lower != start && names < FUNCTION_LIMIT {
+                    items.push(name.name);
+                    notes.push(name.refers);
+                    names += 1;
+                }
+            }
             let found = self
                 .doc()
                 .read_book(|b| suggest::functions(b, sheet, cell, typed, FUNCTION_LIMIT))
                 .unwrap_or_else(|| functions::starting_with(typed, FUNCTION_LIMIT));
-            let only = guesses == 0 && found.len() == 1 && found[0].eq_ignore_ascii_case(typed);
+            let only =
+                guesses + names == 0 && found.len() == 1 && found[0].eq_ignore_ascii_case(typed);
             if !only {
                 for name in found {
                     items.push(name.to_owned());
@@ -1294,7 +1309,7 @@ impl WorkspaceState {
         }
         let (start, end) = word.map_or((cursor, cursor), |range| (range.start, range.end));
         self.suggest = Some(Suggest {
-            kind: SuggestKind::Function { start, end },
+            kind: SuggestKind::Function { start, end, names },
             items,
             notes,
             guesses,
@@ -1333,7 +1348,7 @@ impl WorkspaceState {
     /// 選んだ関数名（または推測した数式）を入れた後の、数式全体とカーソルの場所。
     pub fn complete_function(&mut self, index: Option<usize>) -> Option<(String, usize)> {
         let Some(Suggest {
-            kind: SuggestKind::Function { start, end },
+            kind: SuggestKind::Function { start, end, names },
             items,
             guesses,
             selected,
@@ -1351,8 +1366,9 @@ impl WorkspaceState {
         }
         let mut text = edit.text.clone();
         text.get(start..end)?;
-        text.replace_range(start..end, &format!("{item}("));
-        Some((text, start + item.len() + 1))
+        let open = if chosen < guesses + names { "" } else { "(" };
+        text.replace_range(start..end, &format!("{item}{open}"));
+        Some((text, start + item.len() + open.len()))
     }
 }
 
@@ -1612,7 +1628,7 @@ mod tests {
         // 推測の数式は、数式全体に置き換わる。
         ws.on_input_changed("=".to_owned(), false, false);
         ws.suggest = Some(Suggest {
-            kind: SuggestKind::Function { start: 1, end: 1 },
+            kind: SuggestKind::Function { start: 1, end: 1, names: 0 },
             items: vec!["=SUM(B1:B3)".to_owned(), "SUM".to_owned()],
             notes: vec!["60".to_owned(), "合計".to_owned()],
             guesses: 1,

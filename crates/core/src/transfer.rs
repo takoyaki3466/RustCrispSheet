@@ -285,6 +285,7 @@ impl Book {
         move_merges(&mut sheets, plan);
         move_conditions(self, &mut sheets, plan);
         move_validations(self, &mut sheets, plan);
+        move_notes(&mut sheets, plan);
         rewrite_charts(&mut charts, plan);
 
         let next_sheets =
@@ -361,6 +362,29 @@ fn move_styles(sheets: &mut [SheetExtras], plan: &MovePlan<'_>) {
             &mut left[plan.target_sheet].style,
             plan.dst_area,
         );
+    }
+}
+
+/// コメントをセルと一緒に動かす。返信つきのものは、動かせないので残す。
+fn move_notes(sheets: &mut [SheetExtras], plan: &MovePlan<'_>) {
+    let takes = |sheet: &SheetExtras, area: Area| -> Vec<Pos> {
+        let own = sheet.notes.iter().filter(|(at, note)| area.contains(**at) && !note.thread);
+        own.map(|(at, _)| *at).collect()
+    };
+    let moving = takes(&sheets[plan.source_sheet], plan.src_area);
+    let mut taken = Vec::new();
+    if !moving.is_empty() {
+        let notes = Arc::make_mut(&mut sheets[plan.source_sheet].notes);
+        taken.extend(moving.into_iter().filter_map(|at| Some((at, notes.remove(&at)?))));
+    }
+    let covered = takes(&sheets[plan.target_sheet], plan.dst_area);
+    if covered.is_empty() && taken.is_empty() {
+        return;
+    }
+    let notes = Arc::make_mut(&mut sheets[plan.target_sheet].notes);
+    covered.iter().for_each(|at| drop(notes.remove(at)));
+    for (at, note) in taken {
+        notes.entry(plan.shift_area(Area::cell(at)).first).or_insert(note);
     }
 }
 

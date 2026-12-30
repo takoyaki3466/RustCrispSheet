@@ -506,6 +506,8 @@ impl Root {
             self.group(Group::Lines, |this, cx| Some(this.lines_group(cx)), cx),
             self.group(Group::Freeze, |this, cx| Some(this.freeze_group(cx)), cx),
             self.group(Group::Find, |this, cx| Some(this.find_replace_panel(cx)), cx),
+            self.group(Group::Notes, |this, cx| Some(this.notes_group(cx)), cx),
+            self.group(Group::Names, |this, cx| Some(this.names_group(cx)), cx),
         ]
     }
 

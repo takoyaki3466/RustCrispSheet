@@ -248,6 +248,8 @@ pub struct VisibleCache {
     pub filter_active_cols: BTreeSet<u32>,
     /// 条件付き書式のデータバー。塗りと文字は `styles` に混ぜてある。
     pub bars: BTreeMap<Pos, Bar>,
+    /// コメントのあるセル。
+    pub notes: Vec<Pos>,
     /// 範囲の集計を含むので、版が同じ間は使い回す。
     evaluator: Option<(u64, usize, u64, Rc<Evaluator>)>,
 }
@@ -269,6 +271,7 @@ impl Default for VisibleCache {
             filter_area: None,
             filter_active_cols: BTreeSet::new(),
             bars: BTreeMap::new(),
+            notes: Vec::new(),
             evaluator: None,
         }
     }
@@ -336,6 +339,14 @@ impl VisibleCache {
         self.styles.clear();
         self.merges.clear();
         self.bars.clear();
+        self.notes.clear();
+        if let (Some(first), Some(last)) = (rows.first(), rows.last())
+            && !book.notes(sheet).is_empty()
+        {
+            // 固定した枠と、スクロールする部分の間も含む。描くときに、見える所だけが残る。
+            let range = Pos::new(*first, 1)..=Pos::new(*last, u32::MAX);
+            self.notes.extend(book.notes(sheet).range(range).map(|(at, _)| *at));
+        }
         let rules = book.conditions(sheet);
         let evaluator = match &self.evaluator {
             _ if rules.is_empty() => None,

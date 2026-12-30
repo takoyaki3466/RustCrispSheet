@@ -23,6 +23,8 @@ pub enum Part {
     Validations,
     Sizes,
     Charts,
+    Notes,
+    Names,
 }
 
 impl Part {
@@ -36,6 +38,8 @@ impl Part {
             Part::Validations => "入力規則",
             Part::Sizes => "列の幅と行の高さ",
             Part::Charts => "グラフ",
+            Part::Notes => "コメント",
+            Part::Names => "名前",
         }
     }
 }
@@ -183,6 +187,7 @@ pub fn combine_extras(
     whole!(frozen, Part::Frozen);
     whole!(conditions, Part::Conditions);
     whole!(validations, Part::Validations);
+    whole!(notes, Part::Notes);
     (result, clashes)
 }
 

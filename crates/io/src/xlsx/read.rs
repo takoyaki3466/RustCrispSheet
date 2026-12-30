@@ -17,6 +17,7 @@ use super::blocks::{Feed, RowStream};
 use super::cells::{read_strings, unescape_control};
 use super::chart::{Context, Grid, chart_relation, has_chart, read_anchor, read_chart};
 use super::formula::{Table, from_file};
+use super::note::{read_notes, read_persons};
 use super::package::{Bytes, Package};
 use super::sheet::{
     ReadFilter, ReadRules, Source, height_px, read_columns, read_defaults, read_filter,
@@ -173,7 +174,9 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
             }
         };
         let target = read_target(&element.text(), &names);
-        book_names.push(Name { name, scope, target });
+        let raw = element.text();
+        let origin = Some((name.clone(), scope));
+        book_names.push(Name { name, scope, target, raw, origin, ..Name::default() });
     }
 
     let mut inputs = Vec::new();
@@ -203,6 +206,10 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
         unknown[1] += setting.rules.unknown_validations;
         unknown[2] += setting.filter.as_ref().map_or(0, |filter| filter.unknown);
         extras.push(setting.finish(&book, index));
+    }
+    let persons = read_persons(&mut package, &workbook);
+    for (extras, sheet) in extras.iter_mut().zip(&sheets) {
+        extras.notes = Arc::new(read_notes(&mut package, &sheet.part, &persons));
     }
     book.load_extras(extras.clone(), Vec::new());
     let (mut charts, unknown_charts) = read_charts(&mut package, &sheets, &book, &names, &styles)?;
@@ -478,6 +485,7 @@ impl SheetSource<'_> {
             conditions: Arc::default(),
             validations: Arc::new(validation::Rules::default()),
             sizes: found.sizes,
+            notes: Arc::default(),
         };
         let filter = find(&tail, "autoFilter").as_ref().and_then(read_filter);
         let rules = source.read(&tail);

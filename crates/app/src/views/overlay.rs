@@ -368,6 +368,7 @@ impl Root {
         let ws = &self.workspace;
         let mut layers = Vec::new();
         layers.extend(self.region_tip());
+        layers.extend(self.note_layer(cx));
         let Some(rect) = self.active_rect() else { return layers };
         let (w, h) = self.grid.content_size();
         let (right, bottom) = (ROW_HEADER_WIDTH + w, COL_HEADER_HEIGHT + h);

@@ -8,6 +8,7 @@ mod cells;
 mod chart;
 mod color;
 mod formula;
+mod note;
 mod package;
 mod read;
 mod sheet;

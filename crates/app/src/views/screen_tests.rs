@@ -1425,3 +1425,114 @@ fn formulas_are_broken_down_on_the_screen() {
         assert_eq!((s.cell(), count(s)), (Pos::new(3, 1), 3));
     });
 }
+
+fn note_at(s: &mut Screen, at: &str) -> Option<String> {
+    let at = Pos::parse(at).unwrap();
+    s.with(|root, _| {
+        let doc = root.workspace.doc();
+        doc.read_book(|b| b.notes(doc.active_sheet).get(&at).map(|note| note.text.clone())).unwrap()
+    })
+}
+
+#[test]
+fn notes_are_written_shown_and_removed() {
+    on_screen(1280., 800., |s| {
+        s.pick(Modifiers::default(), 1, &["B2"]);
+        s.keys("shift-f2 a enter b ctrl-enter");
+        assert_eq!(note_at(s, "B2").as_deref(), Some("a\nb"));
+        s.keys("down");
+        assert_eq!(s.cell(), Pos::new(3, 2));
+        // 重ねると中身が出て、離れると消える。
+        let (x, y) = s.middle("B2");
+        s.hover(x, y);
+        assert_eq!(s.with(|root, _| root.notes.hover), Some(Pos::new(2, 2)));
+        let (x, y) = s.middle("D9");
+        s.hover(x, y);
+        assert_eq!(s.with(|root, _| root.notes.hover), None);
+        // 打っている間の Ctrl+Z は、表を変えない。もう一度の Shift+F2 では、打ったものが付く。
+        s.pick(Modifiers::default(), 1, &["C2"]);
+        s.keys("shift-f2 q ctrl-z ctrl-d shift-f2 escape");
+        assert_eq!(note_at(s, "B2").as_deref(), Some("a\nb"));
+        assert_eq!(note_at(s, "C2").as_deref(), Some("q"));
+        // Esc では変えない。ほかのセルを押せば、打ったものが付く。
+        s.pick(Modifiers::default(), 1, &["B2"]);
+        s.keys("shift-f2 x escape");
+        assert_eq!(note_at(s, "B2").as_deref(), Some("a\nb"));
+        s.keys("shift-f2 x");
+        s.pick(Modifiers::default(), 1, &["D9"]);
+        assert_eq!(note_at(s, "B2").as_deref(), Some("a\nbx"));
+        assert_eq!(s.cell(), Pos::new(9, 4));
+        // 右クリックのメニュー。
+        let (x, y) = s.middle("B2");
+        s.click_with(MouseButton::Right, x, y);
+        assert_eq!(s.cell(), Pos::new(2, 2));
+        assert!(s.with(|root, _| root.notes.menu.is_some()));
+        // 上から9番目が「コメントを消す」。
+        s.click(x + 40., y + 5. + 32. * 8.5);
+        assert!(s.with(|root, _| root.notes.menu.is_none()));
+        assert_eq!(note_at(s, "B2"), None);
+        s.keys("ctrl-z");
+        assert_eq!(note_at(s, "B2").as_deref(), Some("a\nbx"));
+        s.command(CommandId::ShowNotes);
+        assert_eq!(s.section().0, Some(Section::Table));
+    });
+}
+
+#[test]
+fn names_are_added_used_and_changed_on_the_screen() {
+    on_screen(1280., 800., |s| {
+        let names = |s: &mut Screen| -> Vec<(String, String)> {
+            s.with(|root, _| {
+                let names = root.workspace.doc().read_book(|b| b.name_list()).unwrap();
+                names.into_iter().map(|name| (name.name, name.refers)).collect()
+            })
+        };
+        s.pick(Modifiers::default(), 1, &["A1"]);
+        s.keys("1 enter 2 enter");
+        s.pick(Modifiers::default(), 1, &["A1", "A2"]);
+        // 番地の欄に、新しい名前を打つ。
+        let left = s.with(|root, _| root.table_left());
+        s.click(left + 40., HEADER + 18.);
+        assert!(s.with(|root, _| root.notes.naming));
+        s.keys("t o t enter");
+        assert_eq!(names(s), [("tot".to_owned(), "Sheet1!$A$1:$A$2".to_owned())]);
+        // ある名前なら、そこへ移る。
+        s.pick(Modifiers::default(), 1, &["C5"]);
+        s.click(left + 40., HEADER + 18.);
+        s.keys("t o t enter");
+        assert_eq!(s.with(|root, _| root.workspace.selection_area().to_string()), "A1:A2");
+        // 数式の候補に出て、「(」なしで入る。
+        s.pick(Modifiers::default(), 1, &["C1"]);
+        s.keys("= t o");
+        s.with(|root, _| {
+            assert_eq!(root.workspace.suggest.as_ref().unwrap().items[0], "tot");
+        });
+        s.keys("tab");
+        assert_eq!(s.typed(), "=tot");
+        s.keys("home delete");
+        s.keys("escape");
+        s.with(|root, _| {
+            let doc = root.workspace.doc_mut();
+            doc.write_book(|b| b.type_text(0, Pos::new(1, 3), "=SUM(tot)").unwrap());
+        });
+        // 欄から名前を変えると、数式も変わる。
+        let old = s.with(|root, _| root.workspace.doc().read_book(|b| b.name_list()).unwrap());
+        let (window, root) = (s.window, s.root.clone());
+        window
+            .update(&mut s.cx, |_, window, cx| {
+                root.update(cx, |root, cx| root.start_name(old.into_iter().next(), window, cx));
+            })
+            .unwrap();
+        s.draw();
+        s.keys("k i n enter");
+        assert_eq!(names(s)[0].0, "kin");
+        assert_eq!(s.text(1, 3), "=SUM(kin)");
+        // 誤った名前は、理由を見せて欄に残す。
+        s.command(CommandId::AddName);
+        s.keys("a 1 enter");
+        assert_eq!((names(s).len(), s.with(|root, _| root.notes.name.is_some())), (1, true));
+        s.keys("escape");
+        s.command(CommandId::ShowNames);
+        s.draw();
+    });
+}

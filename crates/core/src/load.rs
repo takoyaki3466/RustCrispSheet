@@ -45,19 +45,28 @@ pub struct FormulaInput {
 }
 
 /// 範囲か値に付けた名前。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Name {
     pub name: String,
     /// その名前が使えるシート。`None` ならブック全体。
     pub scope: Option<usize>,
     pub target: Target,
+    /// 対応していない内容の、書いてあるとおりの文字。
+    pub raw: String,
+    /// ファイルにあった名前の、初めの名前と、使えるシート。後から付けた名前では `None`。
+    pub origin: Option<(String, Option<usize>)>,
+    /// ファイルにあった内容から変えたか。
+    pub edited: bool,
+    /// `scope` と `target` のシートの番号と場所が、いつのものか（構造の変更の数）。
+    pub since: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Target {
     Area(usize, Area),
     Value(Value),
     /// 計算には使えないもの。使っている数式は、結果のまま残す。
+    #[default]
     Unsupported,
 }
 
@@ -116,7 +125,7 @@ impl Book {
             if book.define(&name).is_err() {
                 name.target = Target::Unsupported;
             }
-            book.names.push(name);
+            Arc::make_mut(&mut book.names).push(name);
         }
         let mut loaded = Vec::new();
         for (index, sheet) in sheets.into_iter().enumerate() {
@@ -327,14 +336,28 @@ impl Book {
 
     /// 名前の指す場所を、今の行・列・シートに合わせる。
     pub(crate) fn sync_names(&mut self) -> Result<()> {
-        let names = std::mem::take(&mut self.names);
-        let done = names.iter().try_for_each(|name| self.define(name));
-        self.names = names;
-        done
+        let names = self.names.clone();
+        names.iter().try_for_each(|name| self.define(name))
     }
 
-    fn define(&mut self, name: &Name) -> Result<()> {
-        let layout = self.layout();
+    /// エンジンから名前を消す。
+    pub(crate) fn undefine(&mut self, name: &Name) {
+        let layout = self.layout_since(name.since);
+        let engine = self.engine.engine_mut();
+        let scope = match name.scope {
+            None => Some(NameScope::Workbook),
+            Some(first) => {
+                layout.name(first).and_then(|sheet| engine.sheet_id(sheet)).map(NameScope::Sheet)
+            }
+        };
+        // 計算に使っていない名前は、エンジンにない。
+        if let Some(scope) = scope {
+            let _ = engine.delete_name(&name.name, scope);
+        }
+    }
+
+    pub(crate) fn define(&mut self, name: &Name) -> Result<()> {
+        let layout = self.layout_since(name.since);
         let engine = self.engine.engine_mut();
         let sheet_id = |first: usize| layout.name(first).and_then(|sheet| engine.sheet_id(sheet));
         let scope = match name.scope {

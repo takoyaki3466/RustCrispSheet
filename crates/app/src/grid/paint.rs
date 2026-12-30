@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, ElementInputHandler, Entity, FocusHandle, Font,
-    FontWeight, Pixels, Rgba, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill,
-    outline, point, px, size,
+    FontWeight, PathBuilder, Pixels, Rgba, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle,
+    Window, fill, outline, point, px, size,
 };
 use table_editor_core::address::{Pos, column_name};
 use table_editor_core::condition::Bar;
@@ -70,6 +70,9 @@ fn rgba_to_core(c: Rgba) -> Color {
 }
 
 /// 表全体を描く。見えているセルだけを処理するため、10万行以上でも一定時間で終わる。
+/// コメントのあるセルの印の大きさ。
+const NOTE_MARK: f32 = 7.;
+
 pub fn paint_grid(
     bounds: Bounds<Pixels>,
     ctx: &PaintContext<'_>,
@@ -580,6 +583,22 @@ fn paint_pane(
                     window,
                     cx,
                 );
+            }
+        }
+    }
+
+    // コメントのあるセルの、右上の印。
+    for &at in cache.iter().flat_map(|ca| &ca.notes) {
+        let merge = cache.and_then(|ca| ca.merges.iter().copied().find(|m| m.contains(at)));
+        let area = merge.unwrap_or_else(|| Area::cell(at));
+        if let Some(b) = pane.area_bounds(area, ctx.sizes, ctx.scroll, ctx.hidden) {
+            let mut mark = PathBuilder::fill();
+            mark.move_to(point(b.right() - px(NOTE_MARK), b.top()));
+            mark.line_to(point(b.right(), b.top()));
+            mark.line_to(point(b.right(), b.top() + px(NOTE_MARK)));
+            mark.close();
+            if let Ok(mark) = mark.build() {
+                window.paint_path(mark, theme.accent);
             }
         }
     }
