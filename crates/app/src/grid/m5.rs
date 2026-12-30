@@ -1018,6 +1018,8 @@ impl WorkspaceState {
             moved = true;
             self.selected_chart = None;
             self.chart_preview = None;
+            self.selected_figure = None;
+            self.figure_preview = None;
             self.suggest = None;
         }
         let stale = match self.side_panel {

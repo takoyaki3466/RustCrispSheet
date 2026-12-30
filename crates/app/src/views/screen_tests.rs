@@ -1708,4 +1708,149 @@ fn sample_to_print(book: &mut table_editor_core::Book) {
         table_editor_core::chart::suggest(book, 0, data, ChartKind::Column(Default::default()));
     chart.placement.anchor = Pos::new(84, 1);
     book.add_chart(chart).unwrap();
+    add_figures(book, 104);
+}
+
+/// `row` から下に、画像と、すべての種類の図形を置く。
+fn add_figures(book: &mut table_editor_core::Book, row: u32) {
+    use table_editor_core::figure::{Body, Picture, Shape, ShapeKind, placed};
+    for (i, kind) in super::figures::SHAPES.into_iter().enumerate() {
+        let mut shape = Shape::new(kind);
+        if !kind.is_line() {
+            shape.text = format!("{}の中の文字は、幅に合わせて折り返します", kind.name());
+        }
+        shape.flip.1 = kind == ShapeKind::Line;
+        let at = Pos::new(row + i as u32 / 3 * 5, i as u32 % 3 * 2 + 1);
+        book.add_figure(0, placed(at, 170., 84.), Body::Shape(shape)).unwrap();
+    }
+    // 半分透ける画像を、青い四角に重ねる。
+    let picture = Picture::new(include_bytes!("sample.png").as_slice()).unwrap();
+    book.add_figure(0, placed(Pos::new(row + 2, 2), 192., 128.), Body::Picture(picture)).unwrap();
+}
+
+/// 図形と画像を、マウスとキーで置き、動かし、直し、消す。
+#[test]
+fn figures_are_placed_moved_and_written() {
+    use table_editor_core::figure::{Body, Figure, ShapeKind};
+    on_screen_waiting(1100., 760., async |s: &mut Screen| {
+        fn all(s: &mut Screen) -> Vec<Figure> {
+            s.with(|root, _| root.workspace.doc().read_book(|b| b.figures(0).to_vec()).unwrap())
+        }
+        fn text(figure: &Figure) -> String {
+            match &figure.body {
+                Body::Shape(shape) => shape.text.clone(),
+                Body::Picture(_) => "画像".to_owned(),
+            }
+        }
+        s.pick(Modifiers::default(), 1, &["B3"]);
+        s.command(CommandId::InsertShape(ShapeKind::Rect));
+        assert_eq!(s.section().0, Some(Section::Chart));
+        assert_eq!(all(s)[0].placement.anchor, Pos::new(3, 2));
+
+        // つかんで動かす。離すまで、ブックは変わらない。
+        let [(x, y), _] = s.edges("B3");
+        let held = Modifiers::default();
+        s.mouse(
+            MouseButton::Left,
+            held,
+            1,
+            &[(x + 80., y + 40.), (x + 100., y + 60.), (x + 180., y + 90.)],
+        );
+        let place = all(s)[0].placement;
+        assert_eq!((place.width, place.height), (160., 80.));
+        assert_ne!(place.anchor, Pos::new(3, 2));
+        // 右下の角で、大きさを変える。
+        let [(x, y), _] = s.edges("B3");
+        let corner = (x + 100. + 160. - 2., y + 50. + 80. - 2.);
+        s.mouse(
+            MouseButton::Left,
+            held,
+            1,
+            &[corner, (corner.0 + 20., corner.1 + 10.), (corner.0 + 40., corner.1 + 30.)],
+        );
+        let place = all(s)[0].placement;
+        assert_eq!((place.width, place.height), (200., 110.));
+
+        // 2回押して、文字を打つ。
+        let middle = (x + 200., y + 100.);
+        s.mouse(MouseButton::Left, held, 2, &[middle]);
+        assert!(s.with(|root, _| root.figures.text.is_some()), "文字の欄が開かない");
+        s.keys("a enter b");
+        s.keys("ctrl-enter");
+        assert_eq!(text(&all(s)[0]), "a\nb");
+        assert!(s.with(|root, _| !root.workspace.is_editing() && root.figures.text.is_none()));
+        // Esc ではやめ、欄の外を押すと入れる。
+        s.mouse(MouseButton::Left, held, 2, &[middle]);
+        s.keys("x escape");
+        assert_eq!(text(&all(s)[0]), "a\nb");
+        s.mouse(MouseButton::Left, held, 2, &[middle]);
+        s.keys("c");
+        let state = s.with(|root, cx| {
+            let input = root.figure_input.read(cx);
+            (root.figures.text.clone(), input.text().to_owned(), root.workspace.editing.is_some())
+        });
+        assert_eq!(state.1, "a\nbc", "{state:?}");
+        s.pick(held, 1, &["B10"]);
+        assert_eq!(text(&all(s)[0]), "a\nbc");
+        assert_eq!(s.with(|root, _| root.workspace.selected_figure), None);
+
+        // 画像。裏で読み終わると、選んだセルに置く。
+        let path = std::env::temp_dir().join(format!("te-figure-{}.png", std::process::id()));
+        std::fs::write(&path, include_bytes!("sample.png")).unwrap();
+        let (root, file) = (s.root.clone(), path.clone());
+        s.window
+            .update(&mut s.cx, |_, window, cx| {
+                root.update(cx, |root, cx| root.drop_picture(file, window, cx));
+            })
+            .unwrap();
+        s.until("画像を入れる", |root| root.workspace.selected_figure.is_some()).await;
+        let picture = all(s)[1].clone();
+        assert_eq!((picture.placement.width, picture.placement.height), (96., 64.));
+        let Body::Picture(own) = &picture.body else { panic!("画像でない") };
+        for _ in 0..200 {
+            if matches!(crate::imaging::find(own), Some(crate::imaging::Shown::Ready(_))) {
+                break;
+            }
+            s.cx.background_executor().timer(Duration::from_millis(10)).await;
+            s.draw();
+        }
+        let shown = crate::imaging::find(own);
+        assert!(matches!(shown, Some(crate::imaging::Shown::Ready(_))), "画像を展開しない");
+        std::fs::remove_file(path).unwrap();
+
+        // Delete は図だけを消し、セルは消さない。元に戻せる。
+        s.keys("delete");
+        assert_eq!(all(s).len(), 1);
+        s.keys("ctrl-z");
+        assert_eq!(all(s).len(), 2);
+
+        // クリップボードの画像。ほかの貼り付けの邪魔をしない形で、直接渡す。
+        let image =
+            gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("sample.png").to_vec());
+        let root = s.root.clone();
+        let taken = s
+            .window
+            .update(&mut s.cx, |_, window, cx| {
+                let item = gpui::ClipboardItem::new_image(&image);
+                root.update(cx, |root, cx| root.paste_picture(&item, window, cx))
+            })
+            .unwrap();
+        assert!(taken);
+        s.until("画像を貼る", |root| {
+            root.workspace.doc().read_book(|b| b.figures(0).len()) == Some(3)
+        })
+        .await;
+        s.command(CommandId::InsertShape(ShapeKind::Arrow));
+        s.keys("escape");
+        assert_eq!(s.with(|root, _| root.workspace.selected_figure), None);
+        // すべての種類を描く。
+        s.with(|root, _| {
+            root.workspace.change_book(|b| {
+                add_figures(b, 4);
+                Ok(())
+            })
+        })
+        .unwrap();
+        s.draw();
+    });
 }

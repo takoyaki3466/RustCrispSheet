@@ -6,6 +6,7 @@ use std::sync::Arc;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use table_editor_core::chart::Chart;
+use table_editor_core::figure::Picture;
 use table_editor_core::load::{FormulaInput, Name, SheetInput, Target};
 use table_editor_core::refs::{rewrite, translate};
 use table_editor_core::style::{CellStyle, Merges, StyleSheet};
@@ -17,6 +18,7 @@ use table_editor_core::{
 use super::blocks::{Feed, RowStream};
 use super::cells::{read_strings, unescape_control};
 use super::chart::{Context, Grid, chart_relation, has_chart, read_anchor, read_chart};
+use super::figure::{FigurePart, is_unknown, picture_of, picture_relation, read_figure};
 use super::formula::{TableRef, from_file};
 use super::note::{read_notes, read_persons};
 use super::package::{Bytes, Package};
@@ -38,6 +40,7 @@ pub struct Template {
     pub(super) sheets: Vec<SheetPart>,
     pub(super) tables: Vec<TablePart>,
     pub(super) charts: Vec<ChartPart>,
+    pub(super) figures: Vec<FigurePart>,
     /// ブックの内容が、すべて `bytes` にあるか。
     pub(super) complete: bool,
 }
@@ -251,13 +254,15 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
     book.load_extras(extras.clone(), Vec::new());
     let (mut charts, unknown_charts) = read_charts(&mut package, &sheets, &book, &names, &styles)?;
     let list = charts.iter().map(|(_, chart)| chart.clone()).collect();
+    let (figures, unknown_figures) =
+        read_figures(&mut package, &sheets, &book, &styles, &mut extras)?;
     let ids = book.load_extras(extras, list);
     for ((part, _), id) in charts.iter_mut().zip(ids) {
         part.id = id;
     }
     let charts = charts.into_iter().map(|(part, _)| part).collect();
-    let unknown = [unknown[0], unknown[1], unknown[2], unknown_charts];
-    let kinds = ["条件付き書式", "入力規則", "絞り込みの条件", "グラフ"];
+    let unknown = [unknown[0], unknown[1], unknown[2], unknown_charts, unknown_figures];
+    let kinds = ["条件付き書式", "入力規則", "絞り込みの条件", "グラフ", "画像や図形"];
     for (kind, count) in kinds.into_iter().zip(unknown).filter(|(_, count)| *count > 0) {
         notes.push(format!("見せられない{kind}が{count}個あります。ファイルにはそのまま残します"));
     }
@@ -268,7 +273,7 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
         ));
     }
     watch.step(1.)?;
-    let template = Template { bytes, workbook, sheets, tables, charts, complete: true };
+    let template = Template { bytes, workbook, sheets, tables, charts, figures, complete: true };
     Ok(Opened { book, template, notes })
 }
 
@@ -413,6 +418,55 @@ fn read_charts(
     Ok((found, unknown))
 }
 
+/// 図の部品から、直せる画像と図形を集める。直せないものの数も返す。
+fn read_figures(
+    package: &mut Package,
+    sheets: &[SheetPart],
+    book: &Book,
+    styles: &Styles,
+    extras: &mut [SheetExtras],
+) -> Result<(Vec<FigurePart>, usize)> {
+    let mut found = Vec::new();
+    let mut unknown = 0;
+    // 同じ画像は、1つだけ持つ。
+    let mut pictures: BTreeMap<String, Option<Picture>> = BTreeMap::new();
+    for (sheet, part) in sheets.iter().enumerate() {
+        let drawing = package.relations(&part.part)?.into_iter().find(|r| r.kind == "drawing");
+        let Some(drawing) = drawing.and_then(|r| r.target).filter(|part| package.has(part)) else {
+            continue;
+        };
+        let Ok(document) = package.document(&drawing) else { continue };
+        let relations = package.relations(&drawing)?;
+        let hidden_rows = book.hidden_rows(sheet);
+        let grid = Grid { sizes: book.sizes(sheet), hidden_rows: &hidden_rows };
+        for (anchor, element) in document.root.elements().enumerate() {
+            if has_chart(element) {
+                continue;
+            }
+            let relation = picture_relation(element);
+            let target = relations
+                .iter()
+                .find(|r| r.kind == "image" && Some(&r.id) == relation.as_ref())
+                .and_then(|r| r.target.clone())
+                .filter(|part| package.has(part));
+            let picture = target.and_then(|part| {
+                pictures
+                    .entry(part)
+                    .or_insert_with_key(|part| picture_of(package.read_bytes(part).ok()?))
+                    .clone()
+            });
+            match read_figure(element, anchor, picture.as_ref(), &grid, &styles.palette) {
+                Some(figure) => {
+                    Arc::make_mut(&mut extras[sheet].figures).push(figure);
+                    found.push(FigurePart { sheet, anchor, relation, picture });
+                }
+                None => unknown += usize::from(is_unknown(element)),
+            }
+        }
+    }
+    Ok((found, unknown))
+}
+
 /// 計算した値がそろってから、ブックに入れる設定。
 struct Settings {
     extras: SheetExtras,
@@ -545,6 +599,7 @@ impl SheetSource<'_> {
             notes: Arc::default(),
             tables: Arc::default(),
             print: Arc::new(print::read_print(&head, &tail)),
+            figures: Arc::default(),
         };
         let filter = find(&tail, "autoFilter").as_ref().and_then(read_filter);
         let rules = source.read(&tail);

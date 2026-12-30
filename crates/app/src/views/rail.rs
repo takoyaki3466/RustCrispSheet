@@ -376,7 +376,7 @@ impl Root {
     ) -> Stateful<Div> {
         let theme = self.theme;
         let name = ALL_COMMANDS.iter().find(|entry| entry.id == id).map_or(label, |e| e.name);
-        chip(("command", id as usize), label, false, &theme)
+        chip(("command", id.number()), label, false, &theme)
             .aria_label(name)
             .when(name != label, |d| d.tooltip(tip(name, theme)))
             .when(disabled_reason(id, context).is_some(), |d| d.opacity(0.4))
@@ -396,7 +396,7 @@ impl Root {
         let action = |glyph, label: &'static str, keys: &'static str, id: CommandId| {
             let hover = theme.ink(0.05);
             div()
-                .id(("file-action", id as usize))
+                .id(("file-action", id.number()))
                 .role(Role::Button)
                 .aria_label(label)
                 .h(px(ROW))
@@ -606,6 +606,10 @@ impl Root {
             vec![self.group(Group::NewChart, |this, cx| Some(this.new_chart_group(cx)), cx)];
         if self.workspace.selected_chart.is_some() {
             all.push(self.group(Group::ChartSettings, Self::chart_panel, cx));
+        }
+        all.push(self.group(Group::NewFigure, |this, cx| Some(this.new_figure_group(cx)), cx));
+        if self.workspace.selected_figure().is_some() {
+            all.push(self.group(Group::FigureSettings, Self::figure_panel, cx));
         }
         all
     }

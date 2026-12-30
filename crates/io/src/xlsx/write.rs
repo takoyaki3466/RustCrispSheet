@@ -10,6 +10,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use table_editor_core::book::canonical;
 use table_editor_core::chart::Chart;
+use table_editor_core::figure::Body;
 use table_editor_core::filter::Filter;
 use table_editor_core::format::plain;
 use table_editor_core::load::needs_array;
@@ -24,9 +25,10 @@ use super::adjust::{Adjust, insert_after};
 use super::blocks::{Feed, RowStream};
 use super::cells::{RawCell, RawRow, escape_text, push_text, read_strings};
 use super::chart::{
-    Context, DRAWING, Grid, SHEET_DRAWING, change_chart, new_anchor, new_chart, normal,
+    Context, DRAWING, Grid, SHEET_DRAWING, change_chart, new_anchor, new_chart, next_id, normal,
     read_anchor, read_chart, same_place, write_anchor,
 };
+use super::figure::{change_figure, new_figure, picture_type, read_figure};
 use super::formula::{TableRef, from_file, mentions_table, to_file};
 use super::note;
 use super::package::{Changes, Package, options, relations_name, relations_of};
@@ -151,6 +153,7 @@ impl Template {
             sheets,
             tables: Vec::new(),
             charts: Vec::new(),
+            figures: Vec::new(),
             complete: false,
         })
     }
@@ -385,6 +388,12 @@ fn write<W: Write + Seek + Send>(
             zip.write_all(text.as_bytes())?;
         }
     }
+    for (name, bytes) in &changes.pictures {
+        let stored =
+            options().compression_method(zip::CompressionMethod::Stored).compression_level(None);
+        zip.start_file(name.as_str(), stored)?;
+        zip.write_all(bytes)?;
+    }
     let names: Vec<String> = package.names().map(str::to_owned).collect();
     for name in names {
         let key = name.to_lowercase();
@@ -464,7 +473,11 @@ fn new_name_of(
 ) -> String {
     (1..)
         .map(|number| format!("{folder}{stem}{number}.{kind}"))
-        .find(|name| !package.has(name) && !changes.parts.contains_key(name))
+        .find(|name| {
+            !package.has(name)
+                && !changes.parts.contains_key(name)
+                && !changes.pictures.contains_key(name)
+        })
         .unwrap_or_default()
 }
 
@@ -1311,7 +1324,10 @@ impl Saver<'_> {
                 self.template.charts.iter().filter(|chart| Some(chart.sheet) == first).collect();
             let mut news: BTreeMap<ChartId, &Chart> =
                 self.book.sheet_charts(now).map(|entry| (entry.id, &entry.chart)).collect();
-            if olds.is_empty() && news.is_empty() {
+            let old_figures: Vec<_> =
+                self.template.figures.iter().filter(|part| Some(part.sheet) == first).collect();
+            let figures = self.book.figures(now);
+            if olds.is_empty() && news.is_empty() && old_figures.is_empty() && figures.is_empty() {
                 continue;
             }
             let hidden_rows = self.book.hidden_rows(now);
@@ -1366,6 +1382,59 @@ impl Saver<'_> {
                     changes.parts.insert(old.part.clone(), chart.write());
                 }
             }
+            let mut gone_figures = Vec::new();
+            let mut kept = Vec::new();
+            let mut ordered = Vec::new();
+            for figure in figures {
+                let old = old_figures.iter().find(|part| Some(part.anchor) == figure.origin);
+                let changed = old.and_then(|old| {
+                    let mut anchor = document.root.elements().nth(old.anchor)?.clone();
+                    let palette = &styles.palette;
+                    let picture = old.picture.as_ref();
+                    let before = read_figure(&anchor, old.anchor, picture, &grid, palette)?;
+                    change_figure(&mut anchor, &before, figure, &grid)
+                        .then_some((old.anchor, anchor))
+                });
+                if let Some((at, anchor)) = changed {
+                    kept.push(at);
+                    ordered.push(anchor);
+                    continue;
+                }
+                let relation = match &figure.body {
+                    Body::Shape(_) => None,
+                    Body::Picture(picture) => {
+                        let same = |bytes: &Arc<[u8]>| Arc::ptr_eq(bytes, &picture.bytes);
+                        let made = changes.pictures.iter().find(|(_, bytes)| same(bytes));
+                        let part = match made.map(|(part, _)| part.clone()) {
+                            Some(part) => part,
+                            None => {
+                                let (kind, content) = picture_type(picture.kind);
+                                let media = format!("{folder}media/");
+                                let part = new_name_of(package, changes, &media, "image", kind);
+                                added.push((part.clone(), content));
+                                changes.pictures.insert(part.clone(), picture.bytes.clone());
+                                part
+                            }
+                        };
+                        Some(add_relation(&mut relations, "image", &part))
+                    }
+                };
+                let id = next_id(&document.root) + ordered.len() as u32;
+                ordered.extend(new_figure(figure, id, relation.as_deref(), &grid));
+            }
+            for old in &old_figures {
+                if !kept.contains(&old.anchor) {
+                    gone_figures.push(*old);
+                }
+            }
+            // 重なりの順。元からある場所に手前の順で入れ、残りは後ろに足す。
+            kept.sort_unstable();
+            let mut ordered = ordered.into_iter();
+            for (at, anchor) in kept.iter().zip(ordered.by_ref()) {
+                if let Some(place) = document.root.elements_mut().nth(*at) {
+                    *place = anchor;
+                }
+            }
             let mut index = 0;
             document.root.children.retain(|child| {
                 if !matches!(child, Node::Element(_)) {
@@ -1373,6 +1442,17 @@ impl Saver<'_> {
                 }
                 index += 1;
                 !gone.iter().any(|old| old.anchor + 1 == index)
+                    && !gone_figures.iter().any(|old| old.anchor + 1 == index)
+            });
+            document.root.children.extend(ordered.map(Node::Element));
+            // 消した画像へのつながりは、ほかで使っていなければ消す。
+            let unused: Vec<&String> = {
+                let text = document.write();
+                let relations = gone_figures.iter().filter_map(|old| old.relation.as_ref());
+                relations.filter(|id| !text.contains(&format!("\"{id}\""))).collect()
+            };
+            relations.root.retain(|relation| {
+                relation.attr("Id").is_none_or(|id| !unused.iter().any(|gone| **gone == id))
             });
             relations.root.retain(|relation| {
                 relation.attr("Id").is_none_or(|id| !gone.iter().any(|old| old.relation == id))

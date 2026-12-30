@@ -7,6 +7,7 @@ mod blocks;
 mod cells;
 mod chart;
 mod color;
+mod figure;
 mod formula;
 mod note;
 mod package;

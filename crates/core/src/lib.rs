@@ -11,6 +11,7 @@ pub mod date;
 pub mod entry;
 pub mod explain;
 pub mod extras;
+pub mod figure;
 pub mod filter;
 pub mod find;
 pub mod format;

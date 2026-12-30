@@ -2,6 +2,7 @@
 
 use table_editor_core::Frozen;
 use table_editor_core::address::Pos;
+use table_editor_core::figure::ShapeKind;
 
 /// 実行できるすべてのコマンド。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,6 +64,8 @@ pub enum CommandId {
     AddName,
     ShowNames,
     MakeTable,
+    InsertPicture,
+    InsertShape(ShapeKind),
     Print,
     OpenConditions,
     OpenValidation,
@@ -100,6 +103,13 @@ pub struct CommandEntry {
 pub struct CommandMatch {
     pub entry: &'static CommandEntry,
     pub disabled_reason: Option<String>,
+}
+
+impl CommandId {
+    /// 一覧の中での番号。画面の部品の名前に使う。
+    pub fn number(self) -> usize {
+        ALL_COMMANDS.iter().position(|entry| entry.id == self).unwrap_or(ALL_COMMANDS.len())
+    }
 }
 
 /// コマンドの有効・無効を判定するための現在状態。
@@ -534,6 +544,55 @@ pub const ALL_COMMANDS: &[CommandEntry] = &[
         category: "名前",
         shortcut: Some("Ctrl+F3"),
         aliases: &["なまえのかんり", "なまえいちらん", "name manager"],
+    },
+    CommandEntry {
+        id: CommandId::InsertPicture,
+        name: "画像を追加",
+        category: "図表",
+        shortcut: None,
+        aliases: &["がぞう", "しゃしん", "え", "image", "picture", "photo"],
+    },
+    CommandEntry {
+        id: CommandId::InsertShape(ShapeKind::Rect),
+        name: "四角を追加",
+        category: "図表",
+        shortcut: None,
+        aliases: &["ずけい", "しかく", "rectangle", "shape"],
+    },
+    CommandEntry {
+        id: CommandId::InsertShape(ShapeKind::Rounded),
+        name: "角丸の四角を追加",
+        category: "図表",
+        shortcut: None,
+        aliases: &["ずけい", "かどまる", "rounded", "shape"],
+    },
+    CommandEntry {
+        id: CommandId::InsertShape(ShapeKind::Ellipse),
+        name: "楕円を追加",
+        category: "図表",
+        shortcut: None,
+        aliases: &["ずけい", "だえん", "まる", "ellipse", "circle", "shape"],
+    },
+    CommandEntry {
+        id: CommandId::InsertShape(ShapeKind::Line),
+        name: "線を追加",
+        category: "図表",
+        shortcut: None,
+        aliases: &["ずけい", "せん", "ちょくせん", "line", "shape"],
+    },
+    CommandEntry {
+        id: CommandId::InsertShape(ShapeKind::Arrow),
+        name: "矢印を追加",
+        category: "図表",
+        shortcut: None,
+        aliases: &["ずけい", "やじるし", "arrow", "shape"],
+    },
+    CommandEntry {
+        id: CommandId::InsertShape(ShapeKind::TextBox),
+        name: "文字の箱を追加",
+        category: "図表",
+        shortcut: None,
+        aliases: &["ずけい", "もじのはこ", "てきすとぼっくす", "text box", "shape"],
     },
     CommandEntry {
         id: CommandId::Print,

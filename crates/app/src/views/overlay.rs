@@ -1,7 +1,8 @@
 //! 表に重ねるもの（グラフ、候補の一覧、入力の案内）と、グラフの設定。
 
 use gpui::{
-    AnyElement, App, Context, FontWeight, MouseButton, Role, Window, deferred, div, prelude::*, px,
+    AnyElement, App, Context, Div, FontWeight, MouseButton, Role, Window, deferred, div,
+    prelude::*, px,
 };
 use table_editor_core::chart::{ChartKind, StackMode};
 use table_editor_core::help::{self, Help};
@@ -17,6 +18,7 @@ use crate::grid::m6::{
 use crate::grid::state::EditOrigin;
 use crate::theme::alpha;
 use crate::views::Root;
+use crate::views::figures::CORNERS;
 use crate::views::panels::{chip, section_title};
 use crate::views::rail::stack;
 use crate::views::rules::{error_text, field};
@@ -56,12 +58,6 @@ impl Root {
         let theme = self.theme;
         let ws = &self.workspace;
         let doc = ws.doc();
-        let (w, h) = self.grid.content_size();
-        let view = doc.sheet_view();
-        let frozen = ws.current_frozen();
-        let hidden = ws.hidden_index();
-        let (_, fw) = view.sizes.frozen_cols_layout(frozen, w);
-        let (_, fh) = view.sizes.frozen_rows_layout(frozen, hidden, h);
         let mut cache = self.grid.charts.borrow_mut();
         cache.update(doc);
         cache
@@ -70,62 +66,76 @@ impl Root {
             .filter_map(|(id, chart, data)| {
                 let place = match ws.chart_preview {
                     Some((moving, place)) if moving == *id => place,
-                    _ => ChartBox::of(&chart.placement, &view.sizes, hidden),
+                    _ => ChartBox::of(&chart.placement, &doc.sheet_view().sizes, ws.hidden_index()),
                 };
-                let (x, y, fixed) = place.on_screen(&view.sizes, view.scroll, frozen, hidden);
                 let (width, height) = (place.width as f32, place.height as f32);
-                let left = ROW_HEADER_WIDTH + if fixed.0 { 0. } else { fw };
-                let top = COL_HEADER_HEIGHT + if fixed.1 { 0. } else { fh };
-                let (right, bottom) = (ROW_HEADER_WIDTH + w, COL_HEADER_HEIGHT + h);
-                if x >= right || y >= bottom || x + width <= left || y + height <= top {
-                    return None;
-                }
                 let selected = ws.selected_chart == Some(*id);
-                let handles = selected.then(|| {
-                    [
-                        (0., 0.),
-                        (0.5, 0.),
-                        (1., 0.),
-                        (0., 0.5),
-                        (1., 0.5),
-                        (0., 1.),
-                        (0.5, 1.),
-                        (1., 1.),
-                    ]
-                    .map(|(a, b)| {
-                        div()
-                            .absolute()
-                            .left(px(a * (width - 8.)))
-                            .top(px(b * (height - 8.)))
-                            .size(px(8.))
-                            .bg(theme.card)
-                            .border_2()
-                            .border_color(theme.accent)
-                    })
-                });
-                Some(
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .w(px((right - left).max(0.)))
-                        .h(px((bottom - top).max(0.)))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(x - left))
-                                .top(px(y - top))
-                                .child(
-                                    charts::chart(data.clone(), &theme, width, height)
-                                        .when(selected, |d| d.border_color(theme.accent)),
-                                )
-                                .children(handles.into_iter().flatten()),
-                        )
-                        .into_any_element(),
-                )
+                let handles = selected.then(|| self.handles(CORNERS.to_vec(), width, height));
+                let inner = div()
+                    .child(
+                        charts::chart(data.clone(), &theme, width, height)
+                            .when(selected, |d| d.border_color(theme.accent)),
+                    )
+                    .children(handles.into_iter().flatten());
+                self.on_grid(place, 0., inner)
             })
             .collect()
+    }
+
+    /// 選んだものの角と辺に出すつまみ。`corners` は、左上を 0、右下を 1 とする所。
+    pub(crate) fn handles(
+        &self,
+        corners: Vec<(f32, f32)>,
+        width: f32,
+        height: f32,
+    ) -> impl Iterator<Item = Div> + use<> {
+        let theme = self.theme;
+        // 小さいものでは、つまみの真ん中を角に合わせて外へ出す。
+        let place = move |at: f32, size: f32| {
+            if size < 32. { at * size - 4. } else { at * (size - 8.) }
+        };
+        corners.into_iter().map(move |(a, b)| {
+            div()
+                .absolute()
+                .left(px(place(a, width)))
+                .top(px(place(b, height)))
+                .size(px(8.))
+                .bg(theme.card)
+                .border_2()
+                .border_color(theme.accent)
+        })
+    }
+
+    /// シートの上の場所に重ねる。`around` は、枠の外に描く幅。画面の外なら `None`。
+    pub(crate) fn on_grid(&self, place: ChartBox, around: f32, inner: Div) -> Option<AnyElement> {
+        let ws = &self.workspace;
+        let (w, h) = self.grid.content_size();
+        let view = ws.doc().sheet_view();
+        let frozen = ws.current_frozen();
+        let hidden = ws.hidden_index();
+        let (_, fw) = view.sizes.frozen_cols_layout(frozen, w);
+        let (_, fh) = view.sizes.frozen_rows_layout(frozen, hidden, h);
+        let (x, y, fixed) = place.on_screen(&view.sizes, view.scroll, frozen, hidden);
+        let (width, height) = (place.width as f32, place.height as f32);
+        let left = ROW_HEADER_WIDTH + if fixed.0 { 0. } else { fw };
+        let top = COL_HEADER_HEIGHT + if fixed.1 { 0. } else { fh };
+        let (right, bottom) = (ROW_HEADER_WIDTH + w, COL_HEADER_HEIGHT + h);
+        if x - around >= right
+            || y - around >= bottom
+            || x + width + around <= left
+            || y + height + around <= top
+        {
+            return None;
+        }
+        let made = div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px((right - left).max(0.)))
+            .h(px((bottom - top).max(0.)))
+            .overflow_hidden()
+            .child(inner.absolute().left(px(x - left)).top(px(y - top)));
+        Some(made.into_any_element())
     }
 
     pub(crate) fn insert_chart(
@@ -487,7 +497,7 @@ impl Root {
             }
             return layers;
         }
-        if ws.selected_chart.is_some() {
+        if ws.selected_chart.is_some() || ws.selected_figure.is_some() {
             return layers;
         }
         if ws.active_has_list() {
@@ -570,7 +580,7 @@ impl Root {
     /// Esc で、グラフを選ぶのをやめるか、開いている細かい設定を閉じる。
     pub(crate) fn escape_grid(&mut self) {
         let ws = &mut self.workspace;
-        if ws.selected_chart.is_some() {
+        if ws.selected_chart.is_some() || ws.selected_figure.is_some() {
             ws.select_chart(None);
         } else if ws.side_panel.is_some() {
             ws.side_panel = None;

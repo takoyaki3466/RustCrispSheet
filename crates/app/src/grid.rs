@@ -3,6 +3,7 @@
 pub mod batch;
 pub mod commands;
 pub mod document;
+pub mod figures;
 pub mod fill;
 pub mod fit;
 pub mod geometry;
@@ -32,6 +33,7 @@ use table_editor_core::refs::Shape;
 use table_editor_core::{Area, Axis, ChartId};
 
 use crate::grid::document::VisibleCache;
+use crate::grid::figures::{FigureCache, FigureMove};
 use crate::grid::fill::autofill_target;
 use crate::grid::geometry::{
     COL_HEADER_HEIGHT, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, GridRect, HitTarget,
@@ -186,6 +188,13 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// マウスでつかめる、表に重ねたもの。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    Chart(ChartId),
+    Figure(u32),
+}
+
 /// 枠の縁と角の、つかめる幅。
 const FRAME_EDGE: f32 = 4.;
 const FRAME_CORNER: f32 = 6.;
@@ -214,6 +223,13 @@ pub enum DragMode {
     },
     Chart {
         id: ChartId,
+        grip: Grip,
+        from: ChartBox,
+        start_x: f32,
+        start_y: f32,
+    },
+    Figure {
+        id: u32,
         grip: Grip,
         from: ChartBox,
         start_x: f32,
@@ -250,6 +266,8 @@ pub enum GridMouseOutcome {
     FilterButton(u32),
     Chart,
     DoubleClickChart,
+    Figure,
+    DoubleClickFigure,
 }
 
 /// 表の画面操作の状態（描画枠・ドラッグ・カーソル・保存中用の直前キャッシュ）。
@@ -257,6 +275,7 @@ pub struct GridInteraction {
     pub bounds: Rc<StdCell<Bounds<Pixels>>>,
     pub visible_cache: Rc<RefCell<VisibleCache>>,
     pub charts: Rc<RefCell<ChartCache>>,
+    pub figures: Rc<RefCell<FigureCache>>,
     pub drag: DragMode,
     pub cursor: CursorStyle,
 }
@@ -267,6 +286,7 @@ impl Default for GridInteraction {
             bounds: Rc::new(StdCell::new(Bounds::default())),
             visible_cache: Rc::new(RefCell::new(VisibleCache::default())),
             charts: Rc::default(),
+            figures: Rc::default(),
             drag: DragMode::None,
             cursor: CursorStyle::Arrow,
         }
@@ -323,8 +343,8 @@ impl GridInteraction {
         (x, y, b.size.width.as_f32(), b.size.height.as_f32())
     }
 
-    /// その場所にあるグラフ。重なっていれば、手前のもの。
-    fn chart_at(&self, ws: &WorkspaceState, x: f32, y: f32) -> Option<(ChartId, Grip, ChartBox)> {
+    /// その場所にある図かグラフ。重なっていれば、手前のもの。
+    fn held_at(&self, ws: &WorkspaceState, x: f32, y: f32) -> Option<(Held, Grip, ChartBox)> {
         let (w, h) = self.content_size();
         let view = ws.doc().sheet_view();
         let frozen = ws.current_frozen();
@@ -335,15 +355,26 @@ impl GridInteraction {
         if !(0. ..w).contains(&local_x) || !(0. ..h).contains(&local_y) {
             return None;
         }
+        // 固定した枠の下に隠れた部分は、つかめない。
+        let shown = |fixed: (bool, bool)| (fixed.0 || local_x >= fw) && (fixed.1 || local_y >= fh);
+        let figure = self.figures.borrow().items.iter().rev().find_map(|figure| {
+            let place = ChartBox::of(&figure.placement, &view.sizes, hidden);
+            let (left, top, fixed) = place.on_screen(&view.sizes, view.scroll, frozen, hidden);
+            let (width, height) = (place.width as f32, place.height as f32);
+            let grip = figures::grip(figure, x - left, y - top, width, height)?;
+            shown(fixed).then_some((Held::Figure(figure.id), grip, place))
+        });
+        if figure.is_some() {
+            return figure;
+        }
         self.charts.borrow().items.iter().rev().find_map(|(id, chart, _)| {
             let place = ChartBox::of(&chart.placement, &view.sizes, hidden);
             let (left, top, fixed) = place.on_screen(&view.sizes, view.scroll, frozen, hidden);
             let (width, height) = (place.width as f32, place.height as f32);
-            // 固定した枠の下に隠れた部分は、つかめない。
-            let covered = (!fixed.0 && local_x < fw) || (!fixed.1 && local_y < fh);
-            let inside =
-                (left..left + width).contains(&x) && (top..top + height).contains(&y) && !covered;
-            inside.then(|| (*id, Grip::at(x - left, y - top, width, height), place))
+            let inside = (left..left + width).contains(&x)
+                && (top..top + height).contains(&y)
+                && shown(fixed);
+            inside.then(|| (Held::Chart(*id), Grip::at(x - left, y - top, width, height), place))
         })
     }
 
@@ -460,7 +491,17 @@ impl GridInteraction {
             return GridMouseOutcome::None;
         }
         let (x, y, gw, gh) = self.local_xy(event.position);
-        if let Some((id, grip, from)) = self.chart_at(ws, x, y) {
+        let held = self.held_at(ws, x, y);
+        if let Some((Held::Figure(id), grip, from)) = held {
+            ws.select_figure(id);
+            if event.click_count >= 2 {
+                self.drag = DragMode::None;
+                return GridMouseOutcome::DoubleClickFigure;
+            }
+            self.drag = DragMode::Figure { id, grip, from, start_x: x, start_y: y };
+            return GridMouseOutcome::Figure;
+        }
+        if let Some((Held::Chart(id), grip, from)) = held {
             ws.select_chart(Some(id));
             if event.click_count >= 2 {
                 self.drag = DragMode::None;
@@ -622,7 +663,7 @@ impl GridInteraction {
                 x,
                 y,
             );
-            let on_chart = self.chart_at(ws, x, y).map(|(_, grip, _)| match grip {
+            let on_chart = self.held_at(ws, x, y).map(|(_, grip, _)| match grip {
                 Grip { left: true, top: true, .. } | Grip { right: true, bottom: true, .. } => {
                     CursorStyle::ResizeUpLeftDownRight
                 }
@@ -650,6 +691,7 @@ impl GridInteraction {
         if !event.dragging() {
             self.drag = DragMode::None;
             ws.chart_preview = None;
+            ws.figure_preview = None;
             return true;
         }
 
@@ -730,7 +772,20 @@ impl GridInteraction {
                 if ws.chart_preview.is_none() && dx.abs().max(dy.abs()) < 3. {
                     return false;
                 }
-                ws.chart_preview = Some((id, from.dragged(grip, dx, dy)));
+                ws.chart_preview = Some((id, from.dragged(grip, dx, dy, m6::SMALLEST)));
+                true
+            }
+            DragMode::Figure { id, grip, from, start_x, start_y } => {
+                let (dx, dy) = (f64::from(x - start_x), f64::from(y - start_y));
+                if ws.figure_preview.is_none() && dx.abs().max(dy.abs()) < 3. {
+                    return false;
+                }
+                let cache = self.figures.borrow();
+                let Some(figure) = cache.items.iter().find(|figure| figure.id == id) else {
+                    return false;
+                };
+                let (place, turned) = figures::dragged(&figure.body, from, grip, dx, dy);
+                ws.figure_preview = Some(FigureMove { id, place, turned });
                 true
             }
             DragMode::VScrollbar { start_y, start_scroll } => {
@@ -788,6 +843,11 @@ impl GridInteraction {
         }
         if matches!(drag, DragMode::Chart { .. })
             && let Err(err) = ws.drop_chart()
+        {
+            ws.set_error(err.to_string());
+        }
+        if matches!(drag, DragMode::Figure { .. })
+            && let Err(err) = ws.drop_figure()
         {
             ws.set_error(err.to_string());
         }

@@ -652,7 +652,10 @@ impl Root {
         if self.paste_control.is_some() {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(item) = cx.read_from_clipboard() else { return };
+        // 表の貼り付けでは、文字と絵の両方が入っていることがある。文字があれば、値として貼る。
+        let Some(text) = item.text().filter(|text| !text.is_empty()) else {
+            self.paste_picture(&item, window, cx);
             return;
         };
         let is_internal = self.workspace.clipboard.as_ref().is_some_and(|c| c.tsv == text);

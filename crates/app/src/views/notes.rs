@@ -119,6 +119,9 @@ impl Root {
 
     /// 打ったコメントを付ける。付けられなければ、欄を残して `false`。
     pub(crate) fn commit_note(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.commit_figure_text(cx) {
+            return false;
+        }
         let Some(edit) = self.notes.note.clone() else { return true };
         let text = self.note_input.read(cx).text().trim_end().to_owned();
         let author = edit.before.as_ref().map(|note| note.author.clone());
@@ -149,6 +152,7 @@ impl Root {
 
     /// 欄の外を押したら、押した所の操作より先に付ける。
     pub(crate) fn press_outside_note(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.press_outside_figure_text(at, cx);
         if self.notes.note.is_some() && !self.notes.card.get().contains(&at) {
             self.commit_note(cx);
         }
@@ -156,6 +160,7 @@ impl Root {
 
     pub(crate) fn is_writing_note(&self, window: &Window, cx: &Context<Self>) -> bool {
         self.notes.note.is_some() && self.note_input.focus_handle(cx).is_focused(window)
+            || self.is_writing_figure(window, cx)
     }
 
     pub(crate) fn delete_note(&mut self, cx: &mut Context<Self>) {
@@ -177,6 +182,7 @@ impl Root {
 
     /// 欄の外を押すかキーで離れたら、打ったコメントを付ける。描く前に呼ぶ。
     pub(crate) fn settle_notes(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.settle_figure_text(window, cx);
         let doc = self.workspace.doc();
         let here = (doc.id, doc.active_sheet);
         if let Some(edit) = &self.notes.note {
@@ -217,6 +223,23 @@ impl Root {
                 }
                 "escape" => {
                     self.notes.note = None;
+                    window.focus(&self.grid_focus, cx);
+                }
+                "tab" => {}
+                _ => return false,
+            }
+        } else if focused(&self.figure_input) && self.figures.text.is_some() {
+            match key {
+                "enter" if held.control => {
+                    if self.commit_figure_text(cx) {
+                        window.focus(&self.grid_focus, cx);
+                    }
+                }
+                "enter" => {
+                    self.figure_input.update(cx, |input, cx| input.insert_newline(window, cx));
+                }
+                "escape" => {
+                    self.figures.text = None;
                     window.focus(&self.grid_focus, cx);
                 }
                 "tab" => {}
@@ -469,7 +492,7 @@ impl Root {
             }))
             .children(items.into_iter().map(|(label, id)| {
                 div()
-                    .id(("cell-menu", id as usize))
+                    .id(("cell-menu", id.number()))
                     .role(Role::MenuItem)
                     .aria_label(label)
                     .h(px(MENU_ROW))

@@ -20,8 +20,8 @@ pub const Y_TITLE: usize = 3;
 pub const MIN: usize = 4;
 pub const MAX: usize = 5;
 
-const MIN_WIDTH: f64 = 140.;
-const MIN_HEIGHT: f64 = 100.;
+/// グラフの、いちばん小さい大きさ。
+pub const SMALLEST: (f64, f64) = (140., 100.);
 /// 大きさを変えるときに、つかめる縁の幅。
 pub const EDGE: f32 = 7.;
 
@@ -111,7 +111,7 @@ impl ChartBox {
     }
 
     /// つかんだ所を動かした後の場所。シートの左上からは、はみ出さない。
-    pub fn dragged(self, grip: Grip, dx: f64, dy: f64) -> Self {
+    pub fn dragged(self, grip: Grip, dx: f64, dy: f64, least: (f64, f64)) -> Self {
         let mut to = self;
         if grip.is_move() {
             to.x = (self.x + dx).max(0.);
@@ -119,16 +119,16 @@ impl ChartBox {
             return to;
         }
         if grip.left {
-            to.x = (self.x + dx).clamp(0., (self.x + self.width - MIN_WIDTH).max(0.));
+            to.x = (self.x + dx).clamp(0., (self.x + self.width - least.0).max(0.));
             to.width = self.x + self.width - to.x;
         } else if grip.right {
-            to.width = (self.width + dx).max(MIN_WIDTH);
+            to.width = (self.width + dx).max(least.0);
         }
         if grip.top {
-            to.y = (self.y + dy).clamp(0., (self.y + self.height - MIN_HEIGHT).max(0.));
+            to.y = (self.y + dy).clamp(0., (self.y + self.height - least.1).max(0.));
             to.height = self.y + self.height - to.y;
         } else if grip.bottom {
-            to.height = (self.height + dy).max(MIN_HEIGHT);
+            to.height = (self.height + dy).max(least.1);
         }
         to
     }
@@ -241,6 +241,7 @@ impl WorkspaceState {
 
     /// グラフを選ぶ。`None` なら、選ぶのをやめる。
     pub fn select_chart(&mut self, id: Option<ChartId>) {
+        self.selected_figure = None;
         if self.selected_chart == id {
             return;
         }
@@ -481,11 +482,11 @@ mod tests {
     #[test]
     fn dragging_keeps_the_chart_on_the_sheet_and_above_the_minimum() {
         let start = ChartBox { x: 50., y: 40., width: 300., height: 200. };
-        let moved = start.dragged(Grip::default(), -500., 10.);
+        let moved = start.dragged(Grip::default(), -500., 10., SMALLEST);
         assert_eq!((moved.x, moved.y, moved.width), (0., 50., 300.));
         let grip = Grip { left: true, top: true, ..Grip::default() };
-        let shrunk = start.dragged(grip, 900., 900.);
-        assert_eq!((shrunk.width, shrunk.height), (MIN_WIDTH, MIN_HEIGHT));
+        let shrunk = start.dragged(grip, 900., 900., SMALLEST);
+        assert_eq!((shrunk.width, shrunk.height), SMALLEST);
         assert_eq!(shrunk.x + shrunk.width, start.x + start.width);
         assert!(Grip::at(2., 100., 300., 200.).left && Grip::at(150., 100., 300., 200.).is_move());
     }

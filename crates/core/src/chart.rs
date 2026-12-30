@@ -1881,7 +1881,7 @@ fn shift_pos_insert(pos: Pos, axis: Axis, at: u32, count: u32) -> Option<Pos> {
     })
 }
 
-fn clamp_pos_after_insert(pos: Pos, axis: Axis, at: u32, count: u32) -> Pos {
+pub(crate) fn clamp_pos_after_insert(pos: Pos, axis: Axis, at: u32, count: u32) -> Pos {
     shift_pos_insert(pos, axis, at, count).unwrap_or_else(|| match axis {
         Axis::Rows => Pos::new(MAX_ROWS, pos.column),
         Axis::Columns => Pos::new(pos.row, MAX_COLUMNS),
@@ -1907,7 +1907,7 @@ fn shift_pos_delete(pos: Pos, axis: Axis, at: u32, count: u32) -> Option<Pos> {
     }
 }
 
-fn clamp_pos_after_delete(pos: Pos, axis: Axis, at: u32, count: u32) -> Pos {
+pub(crate) fn clamp_pos_after_delete(pos: Pos, axis: Axis, at: u32, count: u32) -> Pos {
     shift_pos_delete(pos, axis, at, count).unwrap_or_else(|| {
         let clamped = at.clamp(1, axis.limit());
         match axis {

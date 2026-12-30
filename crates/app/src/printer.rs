@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use gpui::{Bounds, Hsla, Pixels, Point, Rgba};
+use gpui::{Bounds, Hsla, Pixels, Point, RenderImage, Rgba};
 use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Printing::{
@@ -424,7 +424,130 @@ impl Device {
                     SelectObject(self.dc, before);
                 }
                 Shape::Text(text) => self.text(text, scale, fonts),
+                Shape::Image(seen, whole, image) => self.image(*seen, *whole, image, scale),
             }
+        }
+    }
+
+    /// # Safety
+    /// `shape` と同じ。
+    unsafe fn image(
+        &self,
+        seen: Bounds<Pixels>,
+        whole: Bounds<Pixels>,
+        image: &RenderImage,
+        scale: &Scale,
+    ) {
+        let Some(bytes) = image.as_bytes(0) else { return };
+        let size = image.size(0);
+        let (width, height) = (size.width.0, size.height.0);
+        if width <= 0 || height <= 0 || bytes.len() < width as usize * height as usize * 4 {
+            return;
+        }
+        // 高さを負にすると、上の行から並んだ点として読む。
+        let header = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let info = BITMAPINFO { bmiHeader: header, ..Default::default() };
+        let (seen, to) = (scale.area(seen), scale.area(whole));
+        let place = (to.left, to.top, to.right - to.left, to.bottom - to.top);
+        let clear = bytes.as_chunks::<4>().0.iter().any(|dot| dot[3] != 255);
+        // SAFETY: 点の数だけのバイトがあることは、上で確かめた。作った部品は、選択を外してから消す。
+        unsafe {
+            IntersectClipRect(self.dc, seen.left, seen.top, seen.right, seen.bottom);
+            if clear && self.blend(bytes, &info, place) {
+                return;
+            }
+            // 透ける所を重ねられないプリンターでは、白い紙に置いた色にする。
+            let flat: Vec<u8>;
+            let bytes = if clear {
+                let over = |value: u8, alpha: u8| {
+                    ((u32::from(value) * u32::from(alpha) + 255 * (255 - u32::from(alpha))) / 255)
+                        as u8
+                };
+                flat = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|dot| {
+                        [over(dot[0], dot[3]), over(dot[1], dot[3]), over(dot[2], dot[3]), 255]
+                    })
+                    .collect();
+                flat.as_slice()
+            } else {
+                bytes
+            };
+            SetStretchBltMode(self.dc, HALFTONE);
+            let data = Some(bytes.as_ptr().cast());
+            let (x, y, w, h) = place;
+            StretchDIBits(
+                self.dc,
+                x,
+                y,
+                w,
+                h,
+                0,
+                0,
+                width,
+                height,
+                data,
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+
+    /// 透ける画像を重ねる。できなければ `false`。
+    ///
+    /// # Safety
+    /// `bytes` は、`info` の大きさの点を持つ。
+    unsafe fn blend(
+        &self,
+        bytes: &[u8],
+        info: &BITMAPINFO,
+        (x, y, w, h): (i32, i32, i32, i32),
+    ) -> bool {
+        let (width, height) = (info.bmiHeader.biWidth, -info.bmiHeader.biHeight);
+        // SAFETY: 作った絵の大きさは `width * height * 4` で、その分だけ書く。
+        unsafe {
+            if GetDeviceCaps(Some(self.dc), SHADEBLENDCAPS) as u32 & SB_PIXEL_ALPHA == 0 {
+                return false;
+            }
+            let memory = CreateCompatibleDC(Some(self.dc));
+            let mut dots = std::ptr::null_mut();
+            let made = CreateDIBSection(Some(memory), info, DIB_RGB_COLORS, &mut dots, None, 0);
+            let Ok(bitmap) = made else {
+                let _ = DeleteDC(memory);
+                return false;
+            };
+            let bitmap = Owned(bitmap.into());
+            let count = width as usize * height as usize * 4;
+            let to = std::slice::from_raw_parts_mut(dots.cast::<u8>(), count);
+            for (to, from) in to.as_chunks_mut::<4>().0.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                for part in 0..3 {
+                    to[part] = (u32::from(from[part]) * u32::from(from[3]) / 255) as u8;
+                }
+                to[3] = from[3];
+            }
+            let before = SelectObject(memory, bitmap.0);
+            let how = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let done = AlphaBlend(self.dc, x, y, w, h, memory, 0, 0, width, height, how);
+            SelectObject(memory, before);
+            drop(bitmap);
+            let _ = DeleteDC(memory);
+            done.as_bool()
         }
     }
 

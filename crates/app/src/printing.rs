@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use gpui::{App, Bounds, Pixels, Window, WindowAppearance, font, point, px, size};
 use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos, column_name};
+use table_editor_core::chart::Placement;
+use table_editor_core::figure::Body;
 use table_editor_core::print::{INCH, Lines, Page, Piece, PrintSetup, layout, sections};
 use table_editor_core::style::Horizontal;
 use table_editor_core::{Area, Book, Value};
@@ -17,6 +19,7 @@ use crate::grid::style_ui::font_size_px;
 use crate::pen::{Look, Mark, Pen};
 use crate::settings::ThemeMode;
 use crate::theme::Theme;
+use crate::{figures, imaging};
 
 /// はみ出す文字を調べる行の数。大きな表で、画面を待たせないため。
 const SPILL_ROWS: u32 = 50_000;
@@ -64,7 +67,7 @@ fn spilled(book: &Book, sheet: usize, rows: u32, column: u32) -> u32 {
     last
 }
 
-/// 紙に出すものがある範囲。値、テーブル、グラフまで。
+/// 紙に出すものがある範囲。値、テーブル、グラフ、画像と図形まで。
 fn extent(book: &Book, sheet: usize) -> Option<Area> {
     let (mut rows, mut columns) = book.size(sheet);
     // 罫線か塗りのあるセルと、結合したセルも出す。
@@ -84,8 +87,9 @@ fn extent(book: &Book, sheet: usize) -> Option<Area> {
         columns = columns.max(table.area.last.column);
     }
     let (sizes, hidden) = (book.sizes(sheet), book.hidden_rows(sheet));
-    for chart in book.charts().iter().map(|entry| &entry.chart).filter(|c| c.sheet == sheet) {
-        let place = &chart.placement;
+    let charts = book.charts().iter().map(|entry| &entry.chart).filter(|c| c.sheet == sheet);
+    let figures = book.figures(sheet).iter().map(|figure| &figure.placement);
+    for place in charts.map(|chart| &chart.placement).chain(figures) {
         let mut left = place.offset_x + place.width;
         let mut column = place.anchor.column;
         while left > sizes.col_width(column) && column < place.anchor.column + 200 {
@@ -300,8 +304,7 @@ impl Painter {
             point(px(left + col.x), px(top + row.y)),
             point(px(left + width), px(top + height)),
         );
-        for chart in book.charts().iter().map(|entry| &entry.chart).filter(|c| c.sheet == *sheet) {
-            let place = &chart.placement;
+        let place_of = |place: &Placement| {
             let away = |from: u32, to: u32, size: &dyn Fn(u32) -> f32| -> f32 {
                 if from <= to {
                     (from..to).map(size).sum()
@@ -316,9 +319,12 @@ impl Painter {
                 inside.origin + point(px(x), px(y)),
                 size(px(place.width), px(place.height)),
             );
-            if bounds.intersect(&inside).is_empty() {
-                continue;
-            }
+            // 高さのない線も、紙の中にあれば描く。
+            let near = bounds.dilate(px(1.));
+            (!near.intersect(&inside).is_empty()).then_some(bounds)
+        };
+        for chart in book.charts().iter().map(|entry| &entry.chart).filter(|c| c.sheet == *sheet) {
+            let Some(bounds) = place_of(&chart.placement) else { continue };
             let data = chart.resolve(book);
             pen.clip(inside, |pen| {
                 pen.fill(bounds, theme.card);
@@ -334,6 +340,14 @@ impl Painter {
                 ];
                 pen.lines(vec![ends.to_vec()], 1., gray);
             });
+        }
+        for figure in book.figures(*sheet) {
+            let Some(bounds) = place_of(&figure.placement) else { continue };
+            let shown = match &figure.body {
+                Body::Picture(picture) => Some(imaging::wait(picture, pen.app())),
+                Body::Shape(_) => None,
+            };
+            pen.clip(inside, |pen| figures::paint(figure, (false, false), shown, bounds, pen));
         }
     }
 

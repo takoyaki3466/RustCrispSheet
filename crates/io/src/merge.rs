@@ -316,6 +316,7 @@ impl Document {
             watch.check()?;
         }
         theirs.book.match_tables(&mut extras);
+        theirs.book.match_figures(&mut extras);
         // 相手が途中に足したシートの分だけ、自分の側のグラフのシートの番号を送る。
         let new_sheets: Vec<usize> =
             (0..their_names.len()).filter(|index| added && !kept.contains(index)).collect();

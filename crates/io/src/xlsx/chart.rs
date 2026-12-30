@@ -19,7 +19,7 @@ pub const CHART: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 pub const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 pub const SHEET_DRAWING: &str =
     "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
-const RELATION: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub const RELATION: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 /// 1 px の長さ（EMU）。
 const EMU: f32 = 9525.;
 
@@ -243,15 +243,20 @@ pub fn write_anchor(anchor: &mut Element, place: &Placement, grid: &Grid) {
     }
 }
 
-/// 新しいグラフの置き場所。`relation` は、図の部品からグラフへのつながりの番号。
-pub fn new_anchor(root: &Element, place: &Placement, grid: &Grid, relation: &str) -> Element {
+/// 図の部品の中で、まだ使っていない番号。
+pub fn next_id(root: &Element) -> u32 {
     fn highest(element: &Element) -> u32 {
         let own = (element.local() == "cNvPr").then(|| element.attr("id")?.parse().ok());
         let inner = element.elements().map(highest).max();
         own.flatten().unwrap_or(0).max(inner.unwrap_or(0))
     }
+    highest(root).saturating_add(1).max(2)
+}
+
+/// 新しいグラフの置き場所。`relation` は、図の部品からグラフへのつながりの番号。
+pub fn new_anchor(root: &Element, place: &Placement, grid: &Grid, relation: &str) -> Element {
     let new = |name: &str| Element::new(&root.sibling_name(name));
-    let id = highest(root).saturating_add(1).max(2).to_string();
+    let id = next_id(root).to_string();
     let mut anchor = new("oneCellAnchor");
     push(&mut anchor, new("from"));
     push(&mut anchor, new("ext"));

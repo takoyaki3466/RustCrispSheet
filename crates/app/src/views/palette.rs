@@ -255,6 +255,14 @@ impl Root {
             CommandId::ShowCols => {
                 self.workspace.set_lines_hidden(Axis::Columns, false).err().map(|e| e.to_string())
             }
+            CommandId::InsertPicture => {
+                self.pick_picture(window, cx);
+                return;
+            }
+            CommandId::InsertShape(kind) => {
+                self.insert_shape(kind, window, cx);
+                return;
+            }
             CommandId::EditNote => {
                 self.edit_note(window, cx);
                 return;

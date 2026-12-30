@@ -19,6 +19,7 @@ use crate::grid::commands::PaletteState;
 pub use crate::grid::document::{
     CachedCell, CellKind, Document, Selection, SheetView, VisibleCache, cell_edit_text,
 };
+use crate::grid::figures::FigureMove;
 use crate::grid::fill::{plan_autofill_visible, plan_fill_down_visible, plan_fill_right_visible};
 use crate::grid::geometry::HiddenIndex;
 use crate::grid::m4::{
@@ -217,6 +218,9 @@ pub struct WorkspaceState {
     /// 動かしている間のグラフの場所。
     pub chart_preview: Option<(ChartId, ChartBox)>,
     pub chart_error: Option<String>,
+    /// 選んでいる画像か図形の番号。グラフとは、同時に選ばない。
+    pub selected_figure: Option<u32>,
+    pub figure_preview: Option<FigureMove>,
     /// 直前に見ていたブックとシート。
     pub home: (u64, usize),
     /// 編集のために中止してよい、裏の控え。
@@ -270,6 +274,8 @@ impl WorkspaceState {
             selected_chart: None,
             chart_preview: None,
             chart_error: None,
+            selected_figure: None,
+            figure_preview: None,
             home: (0, 0),
             backup: None,
         }
@@ -845,6 +851,7 @@ impl WorkspaceState {
         });
         self.suggest = None;
         self.selected_chart = None;
+        self.selected_figure = None;
         Some(text)
     }
 

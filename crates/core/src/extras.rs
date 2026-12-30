@@ -9,6 +9,7 @@ use crate::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
 use crate::book::{Book, Cell, EditError, Result, Used, check_formula, same_name};
 use crate::chart::{self, Chart};
 use crate::condition;
+use crate::figure::{self, Figure};
 use crate::filter::{self, Filter};
 use crate::find;
 use crate::history::{Change, Edit, Step};
@@ -108,6 +109,7 @@ pub struct SheetExtras {
     pub notes: Arc<Notes>,
     pub tables: Arc<Vec<Table>>,
     pub print: Arc<PrintSetup>,
+    pub figures: Arc<Vec<Figure>>,
 }
 
 impl SheetExtras {
@@ -136,6 +138,7 @@ impl SheetExtras {
             && self.notes.is_empty()
             && self.tables.is_empty()
             && *self.print == PrintSetup::default()
+            && self.figures.is_empty()
     }
 
     pub fn style(&self) -> &StyleSheet {
@@ -1599,6 +1602,10 @@ fn apply_structure_to_snapshot(
                     table::insert_lines(Arc::make_mut(&mut target.tables), *axis, *at, *count);
                 }
                 Arc::make_mut(&mut target.print).insert_lines(*axis, *at, *count);
+                if !target.figures.is_empty() {
+                    let figures = Arc::make_mut(&mut target.figures);
+                    figure::insert_lines(figures, *axis, *at, *count);
+                }
                 if !target.conditions.is_empty() {
                     condition::insert_lines(
                         Arc::make_mut(&mut target.conditions),
@@ -1649,6 +1656,10 @@ fn apply_structure_to_snapshot(
                     table::delete_lines(Arc::make_mut(&mut target.tables), *axis, *at, *count);
                 }
                 Arc::make_mut(&mut target.print).delete_lines(*axis, *at, *count);
+                if !target.figures.is_empty() {
+                    let figures = Arc::make_mut(&mut target.figures);
+                    figure::delete_lines(figures, *axis, *at, *count);
+                }
                 if !target.conditions.is_empty() {
                     condition::delete_lines(
                         Arc::make_mut(&mut target.conditions),

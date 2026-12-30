@@ -3,10 +3,12 @@
 pub mod backups;
 pub mod charts;
 pub mod editor;
+pub mod figures;
 pub mod files;
 pub mod glass;
 pub mod grid;
 pub mod history;
+pub mod imaging;
 pub mod input;
 pub mod log;
 pub mod pen;

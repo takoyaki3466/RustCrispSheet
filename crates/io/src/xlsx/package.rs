@@ -87,13 +87,18 @@ impl Package {
         Ok(BufReader::with_capacity(1 << 16, file.take(size)))
     }
 
-    pub fn read(&mut self, name: &str) -> Result<String> {
+    /// 画像など、文字ではない部品。
+    pub fn read_bytes(&mut self, name: &str) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         self.stream(name)?.take(MAX_PART + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_PART {
             return Err(Error::TooBig("中の部品が大きすぎます"));
         }
-        String::from_utf8(bytes)
+        Ok(bytes)
+    }
+
+    pub fn read(&mut self, name: &str) -> Result<String> {
+        String::from_utf8(self.read_bytes(name)?)
             .map_err(|_| Error::Damaged(format!("{name} の文字コードが UTF-8 ではありません")))
     }
 
@@ -166,13 +171,15 @@ fn resolve(part: &str, target: &str) -> String {
 pub struct Changes {
     /// 中身を変えた部品と、新しい部品。
     pub parts: BTreeMap<String, String>,
+    /// 新しく足す画像。
+    pub pictures: BTreeMap<String, Arc<[u8]>>,
     /// 書かない部品（小文字）。
     pub dropped: HashSet<String>,
 }
 
 impl Changes {
     pub fn new() -> Self {
-        Self { parts: BTreeMap::new(), dropped: HashSet::new() }
+        Self { parts: BTreeMap::new(), pictures: BTreeMap::new(), dropped: HashSet::new() }
     }
 
     /// 今の内容。変えていれば変えた後のもの。

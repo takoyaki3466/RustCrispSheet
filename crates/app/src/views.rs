@@ -1,6 +1,7 @@
 //! 窓の骨組み。左に機能の列と操作盤、上に操作、中央に不透明な表、下にシートの一覧と集計。
 
 mod dialogs;
+mod figures;
 mod files;
 mod filter_find;
 mod formula;
@@ -188,6 +189,8 @@ pub struct Root {
     pub(crate) version_input: Entity<TextInput>,
     pub(crate) notes: notes::NotesView,
     pub(crate) note_input: Entity<TextInput>,
+    pub(crate) figure_input: Entity<TextInput>,
+    pub(crate) figures: figures::FiguresView,
     pub(crate) name_input: Entity<TextInput>,
     pub(crate) refers_input: Entity<TextInput>,
     pub(crate) place_input: Entity<TextInput>,
@@ -234,6 +237,7 @@ impl Root {
         let user_input = cx.new(|cx| TextInput::new("Windows の利用者名", cx));
         let version_input = cx.new(|cx| TextInput::new("版の名前", cx));
         let note_input = cx.new(|cx| TextInput::new("コメントを入力", cx).multiline());
+        let figure_input = cx.new(|cx| TextInput::new("文字を入力", cx).multiline());
         let name_input = cx.new(|cx| TextInput::new("名前（例：売上）", cx));
         let refers_input = cx.new(|cx| TextInput::new("範囲か値（例：A1:A10）", cx));
         let place_input = cx.new(|cx| TextInput::new("番地か名前", cx));
@@ -335,6 +339,8 @@ impl Root {
             version_input,
             notes: Default::default(),
             note_input,
+            figure_input,
+            figures: figures::FiguresView::default(),
             name_input,
             refers_input,
             place_input,
@@ -749,6 +755,7 @@ impl Root {
             || self.user_input.read(cx).is_composing()
             || self.version_input.read(cx).is_composing()
             || self.note_input.read(cx).is_composing()
+            || self.figure_input.read(cx).is_composing()
             || self.name_input.read(cx).is_composing()
             || self.refers_input.read(cx).is_composing()
             || self.table_input.read(cx).is_composing()
@@ -1068,17 +1075,21 @@ impl Render for Root {
         self.sync_fields(window, cx);
         self.update_modal_focus(window, cx);
         self.settle_print(window, cx);
+        self.settle_figures(window, cx);
         self.refresh_hidden_rows_if_needed(window, cx);
         self.refresh_summary_if_needed(window, cx);
         let theme = self.theme;
         let frames = self.dress_formula(window, cx);
+        let mut above = self.chart_layer();
+        above.extend(self.figure_layer());
+        above.extend(self.figure_editor(cx));
         let grid_canvas = render_grid_canvas(
             &self.workspace,
             &self.grid,
             &self.grid_focus,
             &self.cell_input,
             theme,
-            Layers { charts: self.chart_layer(), frames },
+            Layers { charts: above, frames },
             cx,
         );
 
@@ -1131,6 +1142,18 @@ impl Render for Root {
                         GridMouseOutcome::DoubleClickChart => {
                             this.workspace.open_chart_panel();
                             this.sync_fields(window, cx);
+                            window.focus(&this.grid_focus, cx);
+                            cx.notify();
+                        }
+                        GridMouseOutcome::DoubleClickFigure => {
+                            window.focus(&this.grid_focus, cx);
+                            this.open_section(Section::Chart, window, cx);
+                            this.edit_figure_text(window, cx);
+                            // 押した先（表）に、入力先を移させない。
+                            window.prevent_default();
+                            cx.notify();
+                        }
+                        GridMouseOutcome::Figure => {
                             window.focus(&this.grid_focus, cx);
                             cx.notify();
                         }
@@ -1206,7 +1229,10 @@ impl Render for Root {
         )
         .on_action(cx.listener(|this, _: &grid::EditCell, w, cx| this.begin_in_cell_edit(w, cx)))
         .on_action(cx.listener(|this, _: &grid::ClearCells, w, cx| {
-            let removed = this.workspace.remove_chart();
+            let removed = match this.workspace.remove_figure() {
+                Ok(false) => this.workspace.remove_chart(),
+                other => other,
+            };
             let cleared = match removed {
                 Ok(false) => this.workspace.clear_selection(),
                 other => other.map(|_| ()),
@@ -1293,6 +1319,10 @@ impl Render for Root {
             )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if let Some(path) = paths.paths().first() {
+                    if figures::is_picture(path) {
+                        this.drop_picture(path.clone(), window, cx);
+                        return;
+                    }
                     this.open_path(path.clone(), window, cx);
                 }
             }))

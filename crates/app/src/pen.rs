@@ -4,8 +4,8 @@ use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ContentMask, Font, Hsla, PathBuilder, Pixels, Point, ShapedLine, SharedString,
-    StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px,
+    App, Bounds, ContentMask, Font, Hsla, PathBuilder, Pixels, Point, RenderImage, ShapedLine,
+    SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px,
 };
 
 /// 記録した命令。長さは、見本の左上を原点とする 1/96 インチ。
@@ -21,6 +21,8 @@ pub enum Shape {
     Polygon(Vec<Point<Pixels>>, Hsla),
     Lines(Vec<Vec<Point<Pixels>>>, f32, Hsla),
     Text(Text),
+    /// 見せる所と、画像の全体を置く所。
+    Image(Bounds<Pixels>, Bounds<Pixels>, Arc<RenderImage>),
 }
 
 /// 1行の文字。`origin` は行の左上、`height` は行の高さ。
@@ -79,6 +81,30 @@ impl<'a> Pen<'a> {
     /// 命令を記録する。`window` は、文字の幅を測るためだけに使う。
     pub fn record(marks: &'a mut Vec<Mark>, window: &'a mut Window, cx: &'a mut App) -> Self {
         Self { window, cx, marks: Some(marks), clip: None }
+    }
+
+    pub fn app(&self) -> &App {
+        self.cx
+    }
+
+    /// `whole` に置いた画像のうち、`seen` の中を描く。
+    pub fn image(&mut self, seen: Bounds<Pixels>, whole: Bounds<Pixels>, image: Arc<RenderImage>) {
+        if !self.keep(|| Shape::Image(seen, whole, image.clone())) {
+            let size = image.size(0);
+            // 小さい画像を引き伸ばすと、縁に隣の画像の色がにじむ。点の半分だけ外へ広げて隠す。
+            let grown = |start: Pixels, length: Pixels, dots: i32| {
+                let dots = dots as f32;
+                if length.as_f32() < dots * 1.5 {
+                    return (start, length);
+                }
+                let more = length / (dots - 1.).max(0.001);
+                (start - more / 2., length + more)
+            };
+            let (x, width) = grown(whole.origin.x, whole.size.width, size.width.0);
+            let (y, height) = grown(whole.origin.y, whole.size.height, size.height.0);
+            let whole = Bounds::new(point(x, y), gpui::size(width, height));
+            let _ = self.window.paint_image(seen, whole, Default::default(), image, 0, false);
+        }
     }
 
     pub fn window(&self) -> &Window {
@@ -230,6 +256,9 @@ impl Mark {
             Shape::Lines(runs, width, color) => {
                 Shape::Lines(runs.iter().map(all).collect(), width * scale, *color)
             }
+            Shape::Image(seen, whole, image) => {
+                Shape::Image(area(*seen), area(*whole), image.clone())
+            }
             Shape::Text(text) => Shape::Text(Text {
                 text: text.text.clone(),
                 look: Look { size: text.look.size * scale, ..text.look.clone() },
@@ -246,6 +275,7 @@ impl Mark {
             Shape::Fill(bounds, color) => pen.fill(*bounds, *color),
             Shape::Polygon(points, color) => pen.polygon(points.clone(), *color),
             Shape::Lines(runs, width, color) => pen.lines(runs.clone(), width.max(0.5), *color),
+            Shape::Image(seen, whole, image) => pen.image(*seen, *whole, image.clone()),
             // 読めないほど小さい文字は、帯で見せる。
             Shape::Text(text) if text.look.size < 2.5 => {
                 let bounds = Bounds::new(

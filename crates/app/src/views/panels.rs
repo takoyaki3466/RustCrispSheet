@@ -54,7 +54,7 @@ pub(crate) fn chip(
         .child(div().min_w_0().truncate().child(label))
 }
 
-fn swatch_btn(
+pub(crate) fn swatch_btn(
     id: impl Into<gpui::ElementId>,
     name: &'static str,
     color: Color,

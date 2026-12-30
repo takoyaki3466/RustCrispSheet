@@ -117,6 +117,8 @@ pub enum Group {
     Names,
     NewChart,
     ChartSettings,
+    NewFigure,
+    FigureSettings,
     Conditions,
     Validation,
     Sharing,
@@ -125,7 +127,7 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 39] = [
         Self::Books,
         Self::Csv,
         Self::Font,
@@ -158,6 +160,8 @@ impl Group {
         Self::Names,
         Self::NewChart,
         Self::ChartSettings,
+        Self::NewFigure,
+        Self::FigureSettings,
         Self::Conditions,
         Self::Validation,
         Self::Sharing,
@@ -246,6 +250,8 @@ impl Group {
             Self::Names => "名前",
             Self::NewChart => "グラフを追加",
             Self::ChartSettings => "選んだグラフ",
+            Self::NewFigure => "画像と図形を追加",
+            Self::FigureSettings => "選んだ画像か図形",
             Self::Conditions => "条件付き書式",
             Self::Validation => "入力規則",
             Self::Sharing => "共有",
@@ -289,6 +295,8 @@ impl Group {
             Self::Names => "names",
             Self::NewChart => "new-chart",
             Self::ChartSettings => "chart",
+            Self::NewFigure => "new-figure",
+            Self::FigureSettings => "figure",
             Self::Conditions => "conditions",
             Self::Validation => "validation",
             Self::Sharing => "sharing",

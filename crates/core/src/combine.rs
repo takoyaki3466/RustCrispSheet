@@ -26,6 +26,7 @@ pub enum Part {
     Notes,
     Tables,
     Print,
+    Figures,
     Names,
 }
 
@@ -43,6 +44,7 @@ impl Part {
             Part::Notes => "コメント",
             Part::Tables => "テーブル",
             Part::Print => "印刷の設定",
+            Part::Figures => "画像と図形",
             Part::Names => "名前",
         }
     }
@@ -197,6 +199,17 @@ pub fn combine_extras(
     let [was, own, other] = [base, mine, theirs].map(|side| {
         side.tables.iter().map(crate::table::Table::without_origin).collect::<Vec<_>>()
     });
+    let [figures_was, figures_own, figures_other] = [base, mine, theirs].map(|side| {
+        side.figures.iter().map(crate::figure::Figure::without_origin).collect::<Vec<_>>()
+    });
+    result.figures = match choose(&figures_was, &figures_own, &figures_other) {
+        Some(chosen) if *chosen == figures_other => theirs.figures.clone(),
+        Some(_) => mine.figures.clone(),
+        None => {
+            note(Part::Figures, 1);
+            if prefer_mine(Part::Figures) { mine } else { theirs }.figures.clone()
+        }
+    };
     result.tables = match choose(&was, &own, &other) {
         Some(chosen) if *chosen == other => theirs.tables.clone(),
         Some(_) => mine.tables.clone(),
