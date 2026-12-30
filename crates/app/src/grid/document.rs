@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
 use table_editor_core::condition::{self, Bar, Evaluator, Resolved};
 use table_editor_core::style::{CellStyle, Color};
-use table_editor_core::{Area, Book, Content, Frozen, Value, format, table};
+use table_editor_core::{Area, Book, Content, Frozen, Value, format, pivot, table};
 use table_editor_io::Document as FileDocument;
 use table_editor_io::csv::CsvStyle;
 
@@ -394,11 +394,14 @@ impl VisibleCache {
         extra_cols.sort_unstable();
         extra_cols.dedup();
 
-        let tables = book.tables(sheet);
+        let (tables, pivots) = (book.tables(sheet), book.pivots(sheet));
         let mut fetch_cell = |pos: Pos| {
             let mut st = style_sheet.get(pos);
             if let Some(found) = tables.iter().find(|table| table.area.contains(pos)) {
                 st = Arc::new(table::styled(&st, &table::look(found, pos)));
+            }
+            if let Some(found) = pivots.iter().find(|pivot| pivot.whole().contains(pos)) {
+                st = Arc::new(table::styled(&st, &pivot::look(found, pos)));
             }
             if let Some(found) = evaluator.as_ref().and_then(|e| e.evaluate(book, sheet, pos)) {
                 st = Arc::new(conditional_style(&st, &found));

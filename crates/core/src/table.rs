@@ -10,6 +10,7 @@ use crate::filter::Filter;
 use crate::history::{Change, Edit};
 use crate::layout::Area;
 use crate::names::check_name;
+use crate::pivot::Source;
 use crate::refs::{Line, rewrite, translate};
 use crate::structured::{TableRef, areas, with_table_name};
 use crate::style::{Border, BorderKind, CellStyle, Color};
@@ -87,7 +88,7 @@ pub(crate) fn overlaps(a: Area, b: Area) -> bool {
         && b.first.column <= a.last.column
 }
 
-fn holds(outer: Area, inner: Area) -> bool {
+pub(crate) fn holds(outer: Area, inner: Area) -> bool {
     outer.contains(inner.first) && outer.contains(inner.last)
 }
 
@@ -490,7 +491,9 @@ impl Book {
     pub fn rename_table(&mut self, sheet: usize, id: u32, name: &str) -> Result<()> {
         self.check_table_name(name, Some(id))?;
         let table = Table { name: name.to_owned(), ..self.table(sheet, id)?.clone() };
-        self.swap_table(sheet, "テーブルの名前の変更", Vec::new(), table)
+        let old = self.table(sheet, id)?.name.clone();
+        self.swap_table(sheet, "テーブルの名前の変更", Vec::new(), table)?;
+        self.follow_table(&old, &Source::Table(name.to_owned()))
     }
 
     /// 縞模様などの見た目を変える。範囲と名前は変えない。
@@ -652,10 +655,12 @@ impl Book {
 
     /// テーブルをやめて、ただの表に戻す。中身と、セルに付けた書式は残す。
     pub fn remove_table(&mut self, sheet: usize, id: u32) -> Result<()> {
-        self.table(sheet, id)?;
+        let table = self.table(sheet, id)?.clone();
         self.change_tables(sheet, "テーブルの解除", Vec::new(), |tables| {
             tables.retain(|table| table.id != id);
-        })
+        })?;
+        let from = self.data(sheet)?.name.clone();
+        self.follow_table(&table.name, &Source::Area { sheet: from, area: table.filter_area() })
     }
 
     /// ほかのブックから移すテーブルを、このブックのファイルにあるテーブルと名前で対応させる。

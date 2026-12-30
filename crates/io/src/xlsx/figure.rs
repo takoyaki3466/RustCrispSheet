@@ -276,16 +276,18 @@ fn change_look(look: &mut Element, old: &Shape, new: &Shape) {
     }
 }
 
-fn change_text(body: &mut Element, old: &Shape, new: &Shape) {
-    if body.child("txBody").is_none() {
-        let name = body.sibling_name("txBody");
-        let mut text = Element::new(&name);
-        text.children.push(Node::Element(Element::new("a:bodyPr").with("xmlns:a", DRAWING)));
-        // `style` の後ろに置く決まり。
-        body.children.push(Node::Element(text));
-    }
-    let Some(text) = body.child_mut("txBody") else { return };
-    let mut run = first_run(text).cloned().unwrap_or_else(|| Element::new("a:rPr"));
+/// ファイルに書ける文字だけにする。文字の中の改行（`\u{B}`）は、段落の改行にする。
+fn plain(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace(['\u{B}', '\r'], "\n");
+    text.chars()
+        .filter(|c| {
+            matches!(c, '\n' | '\t') || (*c >= ' ' && !matches!(c, '\u{FFFE}' | '\u{FFFF}'))
+        })
+        .collect()
+}
+
+/// 文字の大きさと色を変える。変えていないほうは残す。
+fn change_run(run: &mut Element, old: &Shape, new: &Shape) {
     if old.text_size != new.text_size {
         run.set_attr("sz", Some(&((new.text_size * 100.).round() as i64).to_string()));
     }
@@ -300,8 +302,40 @@ fn change_text(body: &mut Element, old: &Shape, new: &Shape) {
         fill.children.push(Node::Element(color_element(new.text_color)));
         run.children.insert(line.map_or(0, |at| at + 1), Node::Element(fill));
     }
-    let first = text.elements().find(|element| element.local() == "p");
-    let own = first.and_then(|p| p.child("pPr")).cloned();
+}
+
+fn change_text(body: &mut Element, old: &Shape, new: &Shape) {
+    if body.child("txBody").is_none() {
+        let name = body.sibling_name("txBody");
+        let mut text = Element::new(&name);
+        text.children.push(Node::Element(Element::new("a:bodyPr").with("xmlns:a", DRAWING)));
+        // `style` の後ろに置く決まり。
+        body.children.push(Node::Element(text));
+    }
+    let Some(text) = body.child_mut("txBody") else { return };
+    let mut run = first_run(text).cloned().unwrap_or_else(|| Element::new("a:rPr"));
+    change_run(&mut run, old, new);
+    if old.text == new.text {
+        // 文字が同じなら、部分ごとの太字や段落の配置を残す。
+        for piece in
+            text.elements_mut().filter(|p| p.local() == "p").flat_map(Element::elements_mut)
+        {
+            if piece.local() == "endParaRPr" {
+                change_run(piece, old, new);
+            } else if matches!(piece.local(), "r" | "br" | "fld") {
+                if piece.child("rPr").is_none() {
+                    let empty = Element::new("a:rPr").with("xmlns:a", DRAWING);
+                    piece.children.insert(0, Node::Element(empty));
+                }
+                if let Some(run) = piece.child_mut("rPr") {
+                    change_run(run, old, new);
+                }
+            }
+        }
+        return;
+    }
+    let paragraphs = text.elements().filter(|element| element.local() == "p");
+    let owns: Vec<Option<Element>> = paragraphs.map(|p| p.child("pPr").cloned()).collect();
     let renamed = |name: &str| {
         let mut made = Element::new(name).with("xmlns:a", DRAWING);
         for key in ["lang", "altLang", "sz", "b", "i", "u"] {
@@ -313,9 +347,10 @@ fn change_text(body: &mut Element, old: &Shape, new: &Shape) {
         made
     };
     text.retain(|element| element.local() != "p");
-    for line in new.text.split('\n') {
+    for (index, line) in plain(&new.text).split('\n').enumerate() {
         let mut paragraph = Element::new("a:p").with("xmlns:a", DRAWING);
-        paragraph.children.extend(own.clone().map(Node::Element));
+        let own = owns.get(index).or(owns.last()).cloned().flatten();
+        paragraph.children.extend(own.map(Node::Element));
         if line.is_empty() {
             paragraph.children.push(Node::Element(renamed("a:endParaRPr")));
         } else {
@@ -400,8 +435,7 @@ pub fn new_figure(
                     (shape.text_size * 100.).round() as i64,
                     paint(Some(shape.text_color)),
                 );
-                let lines: String = shape
-                    .text
+                let lines: String = plain(&shape.text)
                     .split('\n')
                     .map(|line| {
                         let text = if line.is_empty() {

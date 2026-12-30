@@ -14,6 +14,7 @@ use table_editor_core::figure::Body;
 use table_editor_core::filter::Filter;
 use table_editor_core::format::plain;
 use table_editor_core::load::needs_array;
+use table_editor_core::pivot::Pivot;
 use table_editor_core::style::CellStyle;
 use table_editor_core::table::Table;
 use table_editor_core::{
@@ -154,6 +155,7 @@ impl Template {
             tables: Vec::new(),
             charts: Vec::new(),
             figures: Vec::new(),
+            pivots: Vec::new(),
             complete: false,
         })
     }
@@ -334,6 +336,7 @@ fn write<W: Write + Seek + Send>(
     saver.new_tables = saver.finish_tables(&mut package, &mut changes, &parts, &mut added)?;
     saver.drawings = saver.change_charts(&mut package, &mut changes, &parts, &mut added)?;
     saver.legacy_drawings = saver.change_notes(&mut package, &mut changes, &parts, &mut added)?;
+    saver.change_pivots(&mut package, &mut changes, &parts, &mut added)?;
     changes.drop_unreachable(&mut package)?;
     changes.forget_unchanged(&mut package)?;
 
@@ -500,6 +503,37 @@ fn add_relation(document: &mut Document, kind: &str, part: &str) -> String {
         .with("Type", &format!("{RELATION}/{kind}"))
         .with("Target", &format!("/{part}"));
     document.root.children.push(Node::Element(relation));
+    id
+}
+
+/// 元の表の写しをブックの一覧に足し、その番号を返す。
+fn add_pivot_cache(root: &mut Element, relation: &str) -> u32 {
+    // 拡張の一覧にも、同じ種類の番号がある。
+    fn last(element: &Element) -> u32 {
+        let own = element.attr("cacheId").and_then(|id| id.parse().ok()).unwrap_or(0);
+        element.elements().map(last).fold(own, u32::max)
+    }
+    let id = last(root) + 1;
+    if root.child("pivotCaches").is_none() {
+        let element = Element::new(&root.sibling_name("pivotCaches"));
+        let before = [
+            "sheets",
+            "functionGroups",
+            "externalReferences",
+            "definedNames",
+            "calcPr",
+            "oleSize",
+            "customWorkbookViews",
+        ];
+        insert_after(root, element, &before);
+    }
+    if let Some(caches) = root.child_mut("pivotCaches") {
+        let element = Element::new(&caches.sibling_name("pivotCache"))
+            .with("cacheId", &id.to_string())
+            .with("xmlns:r", RELATION)
+            .with("r:id", relation);
+        caches.children.push(Node::Element(element));
+    }
     id
 }
 
@@ -1307,6 +1341,136 @@ impl Saver<'_> {
         Ok(frames)
     }
 
+    /// ピボットテーブルを今の内容に合わせる。アプリで直していないものは、そのまま残す。
+    fn change_pivots(
+        &self,
+        package: &mut Package,
+        changes: &mut Changes,
+        parts: &[String],
+        added: &mut Vec<Added>,
+    ) -> Result<()> {
+        // 部品をそのまま残すピボットの、元の表の写し。
+        let mut used = HashSet::new();
+        let mut unused = Vec::new();
+        for part in &self.template.pivots {
+            let now = self.layout.now(part.sheet);
+            let shown = now.and_then(|now| {
+                self.book.pivots(now).iter().find(|p| p.origin.as_ref() == Some(&part.part))
+            });
+            if now.is_none() || shown.is_some_and(|pivot| !pivot.edited) {
+                used.extend(part.cache.clone());
+            } else {
+                unused.extend(part.cache.clone());
+            }
+        }
+        let folder = self.template.workbook.rsplit_once('/');
+        let folder = folder.map_or(String::new(), |(folder, _)| format!("{folder}/"));
+        let book_relations = relations_name(&self.template.workbook);
+        for (now, sheet_part) in parts.iter().enumerate() {
+            let first = self.layout.first(now);
+            let olds = self.template.pivots.iter().filter(|part| Some(part.sheet) == first);
+            let pivots = self.book.pivots(now);
+            let mut gone: Vec<&str> = Vec::new();
+            for old in olds {
+                if !pivots.iter().any(|pivot| pivot.origin.as_ref() == Some(&old.part)) {
+                    gone.push(&old.part);
+                }
+            }
+            let edited: Vec<&Pivot> = pivots.iter().filter(|pivot| pivot.edited).collect();
+            if gone.is_empty() && edited.is_empty() {
+                continue;
+            }
+            let sheet_relations = relations_name(sheet_part);
+            let text = changes.read(package, &sheet_relations)?;
+            let mut relations = Document::parse(text.as_deref().unwrap_or(&no_relations()))?;
+            for pivot in edited {
+                let Some(setup) = &pivot.setup else { continue };
+                let report = match &pivot.report {
+                    Some(report) => Some(Arc::clone(report)),
+                    None => self.book.pivot_report(setup).ok().map(Arc::new),
+                };
+                let cache = report.as_ref().and_then(|r| super::pivot::new_cache(setup, r, MAIN));
+                let (Some(report), Some(cache)) = (report, cache) else {
+                    // 元の表が消えて、作り直せない。集計した値だけを残す。
+                    gone.extend(pivot.origin.as_deref());
+                    continue;
+                };
+                let caches = format!("{folder}pivotCache/");
+                let cache_part = new_name(package, changes, &caches, "pivotCacheDefinition");
+                let mut text = HEAD.to_owned();
+                cache.write(&mut text);
+                changes.parts.insert(cache_part.clone(), text);
+                added.push((cache_part.clone(), super::pivot::CACHE_TYPE));
+
+                let text = changes.read(package, &book_relations)?.unwrap_or_default();
+                let mut list = Document::parse(&text)?;
+                let relation = add_relation(&mut list, "pivotCacheDefinition", &cache_part);
+                changes.parts.insert(book_relations.clone(), list.write());
+                let text = changes.read(package, &self.template.workbook)?.unwrap_or_default();
+                let mut workbook = Document::parse(&text)?;
+                let id = add_pivot_cache(&mut workbook.root, &relation);
+                changes.parts.insert(self.template.workbook.clone(), workbook.write());
+
+                let (part, mut root) = match &pivot.origin {
+                    Some(part) => {
+                        let text = changes.read(package, part)?.unwrap_or_default();
+                        (part.clone(), Document::parse(&text)?.root)
+                    }
+                    None => {
+                        let tables = format!("{folder}pivotTables/");
+                        let part = new_name(package, changes, &tables, "pivotTable");
+                        added.push((part.clone(), super::pivot::TABLE_TYPE));
+                        add_relation(&mut relations, "pivotTable", &part);
+                        (part, Element::new("pivotTableDefinition").with("xmlns", MAIN))
+                    }
+                };
+                super::pivot::change_pivot(&mut root, pivot, (setup, &report), id, |code| {
+                    self.styles.borrow_mut().number_id(code)
+                });
+                let mut text = HEAD.to_owned();
+                root.write(&mut text);
+                changes.parts.insert(part.clone(), text);
+                let mut own = Document::parse(&no_relations())?;
+                add_relation(&mut own, "pivotCacheDefinition", &cache_part);
+                changes.parts.insert(relations_name(&part), own.write());
+            }
+            let targets = relations_of(sheet_part, &relations.root);
+            relations.root.retain(|relation| {
+                let id = relation.attr("Id");
+                let target = targets.iter().find(|r| Some(&r.id) == id.as_ref());
+                let target =
+                    target.filter(|r| r.kind == "pivotTable").and_then(|r| r.target.as_ref());
+                target.is_none_or(|part| !gone.contains(&part.as_str()))
+            });
+            changes.parts.insert(sheet_relations, relations.write());
+        }
+
+        // どのピボットも使わなくなった写しを外す。
+        unused.retain(|cache| !used.contains(cache));
+        if unused.is_empty() {
+            return Ok(());
+        }
+        let text = changes.read(package, &book_relations)?.unwrap_or_default();
+        let mut list = Document::parse(&text)?;
+        let gone: Vec<String> = relations_of(&self.template.workbook, &list.root)
+            .into_iter()
+            .filter(|r| r.target.as_ref().is_some_and(|part| unused.contains(part)))
+            .map(|r| r.id)
+            .collect();
+        list.root.retain(|relation| relation.attr("Id").is_none_or(|id| !gone.contains(&id)));
+        changes.parts.insert(book_relations, list.write());
+        let text = changes.read(package, &self.template.workbook)?.unwrap_or_default();
+        let mut workbook = Document::parse(&text)?;
+        if let Some(caches) = workbook.root.child_mut("pivotCaches") {
+            caches.retain(|c| c.attr_local(true, "id").is_none_or(|id| !gone.contains(&id)));
+            if !caches.has_elements() {
+                workbook.root.retain(|element| element.local() != "pivotCaches");
+            }
+        }
+        changes.parts.insert(self.template.workbook.clone(), workbook.write());
+        Ok(())
+    }
+
     /// グラフを今の内容に合わせる。図を新しく付けたシートと、つながりの番号を返す。
     fn change_charts(
         &self,
@@ -1397,7 +1561,7 @@ impl Saver<'_> {
                 });
                 if let Some((at, anchor)) = changed {
                     kept.push(at);
-                    ordered.push(anchor);
+                    ordered.push((true, anchor));
                     continue;
                 }
                 let relation = match &figure.body {
@@ -1420,31 +1584,47 @@ impl Saver<'_> {
                     }
                 };
                 let id = next_id(&document.root) + ordered.len() as u32;
-                ordered.extend(new_figure(figure, id, relation.as_deref(), &grid));
+                let made = new_figure(figure, id, relation.as_deref(), &grid);
+                ordered.extend(made.map(|anchor| (false, anchor)));
             }
             for old in &old_figures {
                 if !kept.contains(&old.anchor) {
                     gone_figures.push(*old);
                 }
             }
-            // 重なりの順。元からある場所に手前の順で入れ、残りは後ろに足す。
+            // 重なりの順。元からある図は元からある場所に入れ、新しい図は、すぐ手前になる図の
+            // 直前に挟む。知らない図形やグラフとの上下は、動かしたものだけが変わる。
             kept.sort_unstable();
-            let mut ordered = ordered.into_iter();
-            for (at, anchor) in kept.iter().zip(ordered.by_ref()) {
-                if let Some(place) = document.root.elements_mut().nth(*at) {
-                    *place = anchor;
+            let mut slots = kept.iter();
+            let mut waiting = Vec::new();
+            let mut under: BTreeMap<usize, Vec<Element>> = BTreeMap::new();
+            for (was_there, anchor) in ordered {
+                match was_there.then(|| slots.next()).flatten() {
+                    Some(at) => {
+                        if let Some(place) = document.root.elements_mut().nth(*at) {
+                            *place = anchor;
+                        }
+                        under.insert(*at, std::mem::take(&mut waiting));
+                    }
+                    None => waiting.push(anchor),
                 }
             }
             let mut index = 0;
-            document.root.children.retain(|child| {
-                if !matches!(child, Node::Element(_)) {
-                    return true;
+            for child in std::mem::take(&mut document.root.children) {
+                if matches!(child, Node::Element(_)) {
+                    let at = index;
+                    index += 1;
+                    let made = under.remove(&at).unwrap_or_default();
+                    document.root.children.extend(made.into_iter().map(Node::Element));
+                    if gone.iter().any(|old| old.anchor == at)
+                        || gone_figures.iter().any(|old| old.anchor == at)
+                    {
+                        continue;
+                    }
                 }
-                index += 1;
-                !gone.iter().any(|old| old.anchor + 1 == index)
-                    && !gone_figures.iter().any(|old| old.anchor + 1 == index)
-            });
-            document.root.children.extend(ordered.map(Node::Element));
+                document.root.children.push(child);
+            }
+            document.root.children.extend(waiting.into_iter().map(Node::Element));
             // 消した画像へのつながりは、ほかで使っていなければ消す。
             let unused: Vec<&String> = {
                 let text = document.write();

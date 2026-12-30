@@ -110,6 +110,7 @@ pub enum Group {
     Sort,
     Filter,
     Table,
+    Pivot,
     Lines,
     Freeze,
     Find,
@@ -127,7 +128,7 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Books,
         Self::Csv,
         Self::Font,
@@ -153,6 +154,7 @@ impl Group {
         Self::Sort,
         Self::Filter,
         Self::Table,
+        Self::Pivot,
         Self::Lines,
         Self::Freeze,
         Self::Find,
@@ -243,6 +245,7 @@ impl Group {
             Self::Sort => "並べ替え",
             Self::Filter => "フィルター",
             Self::Table => "テーブル",
+            Self::Pivot => "ピボットテーブル",
             Self::Lines => "行と列",
             Self::Freeze => "枠の固定",
             Self::Find => "検索と置換",
@@ -288,6 +291,7 @@ impl Group {
             Self::Sort => "sort",
             Self::Filter => "filter",
             Self::Table => "table",
+            Self::Pivot => "pivot",
             Self::Lines => "lines",
             Self::Freeze => "freeze",
             Self::Find => "find",

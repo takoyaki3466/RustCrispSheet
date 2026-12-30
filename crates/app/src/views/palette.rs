@@ -287,6 +287,14 @@ impl Root {
                 self.make_table(window, cx);
                 return;
             }
+            CommandId::MakePivot => {
+                self.start_pivot(window, cx);
+                return;
+            }
+            CommandId::RefreshPivot => {
+                self.refresh_pivot(window, cx);
+                return;
+            }
             CommandId::ShowNames => {
                 self.show_group(Group::Names, window, cx);
                 None

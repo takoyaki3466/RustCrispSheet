@@ -315,6 +315,20 @@ impl Styles {
         Some(count as u32 - 1)
     }
 
+    /// 番号の表示形式。標準なら `None`。
+    pub fn code(&self, id: u32) -> Option<&Arc<str>> {
+        self.codes.get(&id).filter(|code| !code.eq_ignore_ascii_case("general"))
+    }
+
+    /// 表示形式の番号。なければ一覧に足す。
+    pub fn number_id(&mut self, code: &Arc<str>) -> Option<u32> {
+        let mut document = self.document.take()?;
+        let id = self.code_id(&mut document.root, code);
+        self.document = Some(document);
+        self.changed = true;
+        Some(id)
+    }
+
     fn code_id(&mut self, root: &mut Element, code: &Arc<str>) -> u32 {
         let known = self.codes.iter().filter(|(id, known)| {
             (**id >= 164 || SAFE.contains(id)) && known.as_ref() == code.as_ref()

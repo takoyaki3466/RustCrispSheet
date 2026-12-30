@@ -210,6 +210,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(taken) = self.on_pivot_key(key, window, cx) {
+            return taken;
+        }
         let focused = |input: &Entity<TextInput>| input.focus_handle(cx).is_focused(window);
         if focused(&self.note_input) && self.notes.note.is_some() {
             match key {

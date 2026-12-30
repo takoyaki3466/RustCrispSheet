@@ -41,6 +41,7 @@ pub struct Template {
     pub(super) tables: Vec<TablePart>,
     pub(super) charts: Vec<ChartPart>,
     pub(super) figures: Vec<FigurePart>,
+    pub(super) pivots: Vec<PivotPart>,
     /// ブックの内容が、すべて `bytes` にあるか。
     pub(super) complete: bool,
 }
@@ -48,6 +49,16 @@ pub struct Template {
 #[derive(Clone, Debug)]
 pub(super) struct SheetPart {
     pub part: String,
+}
+
+/// ファイルにあったピボットテーブル。
+#[derive(Clone, Debug)]
+pub(super) struct PivotPart {
+    /// 置いたシートの、ファイルでの番号。
+    pub sheet: usize,
+    pub part: String,
+    /// 元の表の写し。
+    pub cache: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +267,7 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
     let list = charts.iter().map(|(_, chart)| chart.clone()).collect();
     let (figures, unknown_figures) =
         read_figures(&mut package, &sheets, &book, &styles, &mut extras)?;
+    let pivots = read_pivots(&mut package, &workbook, &sheets, &book, &styles, &mut extras)?;
     let ids = book.load_extras(extras, list);
     for ((part, _), id) in charts.iter_mut().zip(ids) {
         part.id = id;
@@ -273,8 +285,46 @@ pub fn open(bytes: Bytes, watch: &Watch) -> Result<Opened> {
         ));
     }
     watch.step(1.)?;
-    let template = Template { bytes, workbook, sheets, tables, charts, figures, complete: true };
+    let template =
+        Template { bytes, workbook, sheets, tables, charts, figures, pivots, complete: true };
     Ok(Opened { book, template, notes })
+}
+
+/// ピボットテーブルを集める。元の表を探すので、テーブルを読んだ後に呼ぶ。
+fn read_pivots(
+    package: &mut Package,
+    workbook: &str,
+    sheets: &[SheetPart],
+    book: &Book,
+    styles: &Styles,
+    extras: &mut [SheetExtras],
+) -> Result<Vec<PivotPart>> {
+    let mut found = Vec::new();
+    // スライサーは元の表の写しを名指しするので、写しを作り直せない。
+    let relations = package.relations(workbook)?;
+    let has_slicers =
+        relations.iter().any(|r| matches!(r.kind.as_str(), "slicerCache" | "timelineCache"));
+    for (sheet, source) in sheets.iter().enumerate() {
+        for relation in package.relations(&source.part)? {
+            let Some(part) = relation.target.filter(|part| package.has(part)) else { continue };
+            if relation.kind != "pivotTable" {
+                continue;
+            }
+            let Ok(document) = package.document(&part) else { continue };
+            let cache = package.relations(&part)?.into_iter();
+            let cache = cache.filter(|r| r.kind == "pivotCacheDefinition").find_map(|r| r.target);
+            let cache = cache.filter(|cache| package.has(cache));
+            let root = cache.as_ref().and_then(|cache| package.document(cache).ok());
+            let known = (extras[sheet].pivots.len() as u32 + 1, part.as_str(), has_slicers);
+            let root = root.as_ref().map(|document| &document.root);
+            let pivot = super::pivot::read_pivot(&document.root, root, book, styles, known);
+            if let Some(pivot) = pivot {
+                Arc::make_mut(&mut extras[sheet].pivots).push(pivot);
+                found.push(PivotPart { sheet, part, cache });
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// 名前の内容。1つの範囲か、値だけを計算に使う。
@@ -600,6 +650,7 @@ impl SheetSource<'_> {
             tables: Arc::default(),
             print: Arc::new(print::read_print(&head, &tail)),
             figures: Arc::default(),
+            pivots: Arc::default(),
         };
         let filter = find(&tail, "autoFilter").as_ref().and_then(read_filter);
         let rules = source.read(&tail);

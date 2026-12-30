@@ -24,6 +24,7 @@ pub mod load;
 pub mod merged;
 pub mod names;
 pub mod note;
+pub mod pivot;
 pub mod print;
 pub mod refs;
 pub mod sizes;

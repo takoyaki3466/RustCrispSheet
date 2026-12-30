@@ -292,6 +292,15 @@ impl Book {
             (plan.target_sheet, plan.dst_area),
             |area| plan.shift_area(area),
         );
+        let names =
+            [plan.source_sheet, plan.target_sheet].map(|sheet| self.sheets[sheet].name.clone());
+        crate::pivot::move_pivots(
+            &mut sheets,
+            (plan.source_sheet, plan.src_area),
+            plan.target_sheet,
+            &names,
+            |area| plan.shift_area(area),
+        );
         rewrite_charts(&mut charts, plan);
 
         let next_sheets =

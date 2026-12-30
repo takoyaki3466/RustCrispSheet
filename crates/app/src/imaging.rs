@@ -14,6 +14,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::core::GUID;
 
 #[derive(Clone)]
 pub enum Shown {
@@ -95,10 +96,14 @@ pub fn import(bytes: Vec<u8>) -> Result<Picture, String> {
         // 大きすぎるものは、直しても入らない。
         Err(error) if table_editor_core::figure::is_known(&bytes) => Err(error),
         _ => {
-            let made = to_png(&bytes, turn).map_err(|_| {
-                "この画像は読めません。PNG か JPEG の画像を選んでください".to_owned()
-            })?;
-            Picture::new(made)
+            let made = |kind| {
+                convert(&bytes, turn, kind).map_err(|_| {
+                    "この画像は読めません。PNG か JPEG の画像を選んでください".to_owned()
+                })
+            };
+            let png = Picture::new(made(&GUID_ContainerFormatPng)?);
+            // 写真は、PNG にすると大きくなりすぎることがある。
+            png.or_else(|_| Picture::new(made(&GUID_ContainerFormatJpeg)?))
         }
     }
 }
@@ -141,8 +146,8 @@ fn exif_orientation(body: &[u8]) -> Option<u16> {
         .and_then(|at| small(at + 8))
 }
 
-/// Windows の画像の部品で読み、向きを直して PNG にする。
-fn to_png(bytes: &[u8], turn: u16) -> windows::core::Result<Vec<u8>> {
+/// Windows の画像の部品で読み、向きを直して `kind` の形にする。
+fn convert(bytes: &[u8], turn: u16, kind: &GUID) -> windows::core::Result<Vec<u8>> {
     // 左右を裏返してから、回す。
     let both = |turn: WICBitmapTransformOptions| {
         WICBitmapTransformOptions(turn.0 | WICBitmapTransformFlipHorizontal.0)
@@ -181,7 +186,7 @@ fn to_png(bytes: &[u8], turn: u16) -> windows::core::Result<Vec<u8>> {
         let whole = factory.CreateBitmapFromSource(&frame, WICBitmapCacheOnLoad)?;
         turned.Initialize(&whole, turn)?;
         let out = CreateStreamOnHGlobal(Default::default(), true)?;
-        let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        let encoder = factory.CreateEncoder(kind, std::ptr::null())?;
         encoder.Initialize(&out, WICBitmapEncoderNoCache)?;
         let mut page = None;
         encoder.CreateNewFrame(&mut page, std::ptr::null_mut())?;
@@ -226,12 +231,13 @@ mod tests {
     fn other_formats_and_turned_photos_become_png() {
         let picture = import(bmp()).unwrap();
         assert_eq!((picture.kind, picture.pixels()), (PictureKind::Png, (2, 1)));
-        let turned = Picture::new(to_png(&bmp(), 6).unwrap()).unwrap();
+        let turned = Picture::new(convert(&bmp(), 6, &GUID_ContainerFormatPng).unwrap()).unwrap();
         assert_eq!(turned.pixels(), (1, 2));
         assert!(import(b"not a picture".to_vec()).is_err());
         // 左が赤の横長の絵は、5 では赤が上、7 では赤が下になる。
         for (turn, red) in [(5, 0), (7, 1), (6, 0), (8, 1)] {
-            let picture = Picture::new(to_png(&bmp(), turn).unwrap()).unwrap();
+            let picture =
+                Picture::new(convert(&bmp(), turn, &GUID_ContainerFormatPng).unwrap()).unwrap();
             let Shown::Ready(image) = decode(&picture, SvgRenderer::new(Arc::new(()))) else {
                 panic!("展開できない");
             };

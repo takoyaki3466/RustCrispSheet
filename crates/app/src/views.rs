@@ -13,6 +13,7 @@ mod notes;
 mod overlay;
 mod palette;
 mod panels;
+mod pivots;
 mod pointing;
 mod print;
 mod rail;
@@ -196,6 +197,10 @@ pub struct Root {
     pub(crate) place_input: Entity<TextInput>,
     pub(crate) table_input: Entity<TextInput>,
     pub(crate) table_naming: Option<tables::TableNaming>,
+    pub(crate) pivots: pivots::PivotView,
+    pub(crate) pivot_source_input: Entity<TextInput>,
+    pub(crate) pivot_place_input: Entity<TextInput>,
+    pub(crate) pivot_find_input: Entity<TextInput>,
     pub(crate) print: Option<print::PrintView>,
     /// 印刷の倍率。
     pub(crate) print_input: Entity<TextInput>,
@@ -346,6 +351,10 @@ impl Root {
             place_input,
             table_input: cx.new(|cx| TextInput::new("テーブルの名前", cx)),
             table_naming: None,
+            pivots: pivots::PivotView::default(),
+            pivot_source_input: cx.new(|cx| TextInput::new("シート名!A1:D20", cx)),
+            pivot_place_input: cx.new(|cx| TextInput::new("F1", cx)),
+            pivot_find_input: cx.new(|cx| TextInput::new("項目を探す", cx)),
             print: None,
             print_input,
             table_scroll: gpui::ScrollHandle::new(),
@@ -585,6 +594,7 @@ impl Root {
             return;
         }
         self.formula.stop();
+        self.pivots.stop();
         self.stop_region(cx);
         let m = event.keystroke.modifiers;
         let plain = !m.control && !m.alt && !m.platform && !m.shift;
@@ -759,6 +769,9 @@ impl Root {
             || self.name_input.read(cx).is_composing()
             || self.refers_input.read(cx).is_composing()
             || self.table_input.read(cx).is_composing()
+            || self.pivot_source_input.read(cx).is_composing()
+            || self.pivot_place_input.read(cx).is_composing()
+            || self.pivot_find_input.read(cx).is_composing()
             || self.place_input.read(cx).is_composing()
             || self.field_inputs.iter().any(|input| input.read(cx).is_composing())
     }
@@ -1071,6 +1084,7 @@ impl Render for Root {
         grid::fit::fit_rows(self.workspace.doc_mut(), window);
         self.settle_panel(cx);
         self.settle_notes(window, cx);
+        self.follow_pivot(window, cx);
         self.follow_sheet();
         self.sync_fields(window, cx);
         self.update_modal_focus(window, cx);
@@ -1114,6 +1128,7 @@ impl Render for Root {
                 cx.listener(|this, event, window, cx| {
                     this.renaming_sheet = None;
                     this.formula.stop();
+                    this.pivots.stop();
                     this.stop_region(cx);
                     if this.point_down(event, window, cx) {
                         return;
@@ -1380,6 +1395,7 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &grid::EditNote, w, cx| this.edit_note(w, cx)))
             .on_action(cx.listener(|this, _: &grid::Print, w, cx| this.open_print(w, cx)))
             .on_action(cx.listener(|this, _: &grid::MakeTable, w, cx| this.make_table(w, cx)))
+            .on_action(cx.listener(|this, _: &grid::RefreshPivot, w, cx| this.refresh_pivot(w, cx)))
             .on_action(cx.listener(|this, _: &grid::ShowNames, w, cx| {
                 this.show_group(Group::Names, w, cx);
             }))

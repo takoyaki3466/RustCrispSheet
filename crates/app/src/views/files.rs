@@ -654,7 +654,9 @@ impl Root {
         }
         let Some(item) = cx.read_from_clipboard() else { return };
         // 表の貼り付けでは、文字と絵の両方が入っていることがある。文字があれば、値として貼る。
-        let Some(text) = item.text().filter(|text| !text.is_empty()) else {
+        // ファイルだけのときの `text` は、ファイルの場所になる。
+        let has_text = item.entries().iter().any(|e| matches!(e, gpui::ClipboardEntry::String(_)));
+        let Some(text) = item.text().filter(|text| has_text && !text.is_empty()) else {
             self.paste_picture(&item, window, cx);
             return;
         };

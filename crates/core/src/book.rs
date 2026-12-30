@@ -51,6 +51,8 @@ pub enum EditError {
     Note(&'static str),
     /// テーブルを変えられない。理由を持つ。
     Table(&'static str),
+    /// ピボットテーブルを作れない。理由を持つ。
+    Pivot(String),
     /// エンジンの内部の失敗。
     Engine(String),
 }
@@ -65,6 +67,7 @@ impl fmt::Display for EditError {
             | EditError::Name(reason)
             | EditError::Note(reason)
             | EditError::Table(reason) => f.write_str(reason),
+            EditError::Pivot(reason) => f.write_str(reason),
             EditError::LastSheet => f.write_str("最後のシートは削除できません"),
             EditError::Engine(message) => write!(f, "変更できませんでした（{message}）"),
         }
@@ -551,6 +554,7 @@ impl Book {
 
     pub fn insert(&mut self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
         self.check_lines(sheet, axis, at, count)?;
+        self.check_pivot_lines(sheet, axis, at, None)?;
         let label = match axis {
             Axis::Rows => "行の挿入",
             Axis::Columns => "列の挿入",
@@ -582,6 +586,7 @@ impl Book {
 
     pub fn delete(&mut self, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
         self.check_lines(sheet, axis, at, count)?;
+        self.check_pivot_lines(sheet, axis, at, Some(count))?;
         let label = match axis {
             Axis::Rows => "行の削除",
             Axis::Columns => "列の削除",
@@ -692,6 +697,11 @@ impl Book {
         });
         self.amend_formulas(before);
         Ok(())
+    }
+
+    /// 最後の2つの操作を、1回で元に戻せるようにする。
+    pub(crate) fn join_last_steps(&mut self) {
+        self.history.join_last();
     }
 
     /// 直前の操作を取り消し、その名前を返す。

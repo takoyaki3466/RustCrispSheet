@@ -1854,3 +1854,111 @@ fn figures_are_placed_moved_and_written() {
         s.draw();
     });
 }
+
+/// 地域・品名・日付・売上の、小さな表。
+fn sales(book: &mut table_editor_core::Book) -> Result<(), table_editor_core::EditError> {
+    use table_editor_core::{Cell, Content};
+    let text = |text: &str| Cell::from(Content::Text(text.to_owned()));
+    let mut cells: Vec<(Pos, Cell)> = Vec::new();
+    for (column, name) in (1..).zip(["地域", "品名", "日付", "売上"]) {
+        cells.push((Pos::new(1, column), text(name)));
+    }
+    let lines = [
+        ("東京", "りんご", 45_300., 100.),
+        ("大阪", "みかん", 45_340., 200.),
+        ("東京", "みかん", 45_700., 300.),
+        ("大阪", "りんご", 45_710., 400.),
+    ];
+    for (row, (place, name, date, sales)) in (2..).zip(lines) {
+        cells.push((Pos::new(row, 1), text(place)));
+        cells.push((Pos::new(row, 2), text(name)));
+        let date = Cell { content: Content::Number(date), format: Some("yyyy/m/d".into()) };
+        cells.push((Pos::new(row, 3), date));
+        cells.push((Pos::new(row, 4), Content::Number(sales).into()));
+    }
+    book.set_cells(0, "用意", cells)
+}
+
+#[test]
+fn pivots_are_made_changed_and_refreshed() {
+    use super::pivots::Slot;
+    on_screen_waiting(1100., 760., async |s: &mut Screen| {
+        fn known(root: &Root) -> bool {
+            let now = root.workspace.doc().current_revision();
+            root.pivots.known.as_ref().is_some_and(|(_, revision, _)| *revision == now)
+        }
+        s.with(|root, _| root.workspace.change_book(sales)).unwrap();
+        s.pick(Modifiers::default(), 1, &["B3"]);
+        s.command(CommandId::MakePivot);
+        assert_eq!(
+            s.with(|root, cx| root.pivot_source_input.read(cx).text().to_owned()),
+            "Sheet1!A1:D5"
+        );
+        assert_eq!(s.with(|root, cx| root.pivot_place_input.read(cx).text().to_owned()), "F1");
+        // Enter で作り、新しいシートの左上を選ぶ。
+        s.window
+            .update(&mut s.cx, |_, window, cx| {
+                let input = s.root.read(cx).pivot_source_input.clone();
+                window.focus(&gpui::Focusable::focus_handle(&input, cx), cx);
+            })
+            .unwrap();
+        s.keys("enter");
+        assert_eq!(s.with(|root, _| root.workspace.doc().active_sheet), 1);
+        assert_eq!(
+            (s.text(2, 1), s.text(2, 2), s.text(4, 2)),
+            ("大阪".into(), "600".into(), "1000".into())
+        );
+        s.until("元の表を調べる", known).await;
+        assert!(!s.with(|root, _| root.pivots.known.clone().unwrap().2.unwrap().is_stale));
+
+        // 開いた見出しの中も描ける。項目を1つ外す。
+        for open in [(Slot::Rows, 0), (Slot::Values, 0)] {
+            s.with(|root, cx| {
+                root.pivots.open = Some(open);
+                cx.notify();
+            });
+            s.draw();
+        }
+
+        // 元の表を直してから戻ると、古いとわかる。Alt+F5 で新しくする。
+        s.with(|root, _| {
+            root.workspace.change_book(|book| book.type_text(0, Pos::new(2, 4), "1100"))
+        })
+        .unwrap();
+        s.draw();
+        s.until("古いとわかる", |root| {
+            known(root) && root.pivots.known.clone().unwrap().2.unwrap().is_stale
+        })
+        .await;
+        s.keys("alt-f5");
+        assert_eq!(s.text(4, 2), "2000");
+        s.keys("ctrl-z");
+        assert_eq!(s.text(4, 2), "1000");
+        s.keys("ctrl-z ctrl-z");
+        // 作ったシートも、1回で戻る。
+        assert_eq!(s.with(|root, _| root.workspace.doc().sheets.len()), 1);
+
+        // 今のシートに置く。中身のある所には置けない。
+        s.pick(Modifiers::default(), 1, &["A1"]);
+        s.command(CommandId::MakePivot);
+        let make = |s: &mut Screen, at: &'static str| {
+            let root = s.root.clone();
+            s.window
+                .update(&mut s.cx, |_, window, cx| {
+                    root.update(cx, |root, cx| {
+                        root.pivots.making.as_mut().unwrap().1 = true;
+                        root.pivot_place_input
+                            .update(cx, |input, cx| input.set_text_silent(at, false, window, cx));
+                        root.make_pivot(window, cx);
+                    });
+                })
+                .unwrap();
+            s.draw();
+        };
+        make(s, "D3");
+        assert!(s.with(|root, _| root.pivots.making.is_some() && root.workspace.notice.is_some()));
+        make(s, "F1");
+        assert_eq!((s.cell(), s.text(4, 7)), (Pos::new(1, 6), "1000".into()));
+        s.draw();
+    });
+}

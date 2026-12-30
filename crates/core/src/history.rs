@@ -176,6 +176,20 @@ impl History {
         }
     }
 
+    /// 最後の2つの操作を、1回で元に戻せるようにまとめる。名前は後のものにする。
+    pub fn join_last(&mut self) {
+        if self.done.len() < 2 {
+            return;
+        }
+        let Some(last) = self.done.pop() else { return };
+        if let Some(step) = self.done.last_mut() {
+            step.label = last.label;
+            step.edits.extend(last.edits);
+            step.after_revision = last.after_revision;
+            step.refit.extend(last.refit);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.done.is_empty() && self.undone.is_empty()
     }

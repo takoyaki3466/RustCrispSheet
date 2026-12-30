@@ -27,6 +27,7 @@ pub enum Part {
     Tables,
     Print,
     Figures,
+    Pivots,
     Names,
 }
 
@@ -45,6 +46,7 @@ impl Part {
             Part::Tables => "テーブル",
             Part::Print => "印刷の設定",
             Part::Figures => "画像と図形",
+            Part::Pivots => "ピボットテーブル",
             Part::Names => "名前",
         }
     }
@@ -202,6 +204,17 @@ pub fn combine_extras(
     let [figures_was, figures_own, figures_other] = [base, mine, theirs].map(|side| {
         side.figures.iter().map(crate::figure::Figure::without_origin).collect::<Vec<_>>()
     });
+    let [pivots_was, pivots_own, pivots_other] = [base, mine, theirs].map(|side| {
+        side.pivots.iter().map(crate::pivot::Pivot::without_origin).collect::<Vec<_>>()
+    });
+    result.pivots = match choose(&pivots_was, &pivots_own, &pivots_other) {
+        Some(chosen) if *chosen == pivots_other => theirs.pivots.clone(),
+        Some(_) => mine.pivots.clone(),
+        None => {
+            note(Part::Pivots, 1);
+            if prefer_mine(Part::Pivots) { mine } else { theirs }.pivots.clone()
+        }
+    };
     result.figures = match choose(&figures_was, &figures_own, &figures_other) {
         Some(chosen) if *chosen == figures_other => theirs.figures.clone(),
         Some(_) => mine.figures.clone(),

@@ -497,7 +497,7 @@ impl Root {
             }
             return layers;
         }
-        if ws.selected_chart.is_some() || ws.selected_figure.is_some() {
+        if ws.selected_chart.is_some() || ws.selected_figure().is_some() {
             return layers;
         }
         if ws.active_has_list() {
@@ -580,7 +580,7 @@ impl Root {
     /// Esc で、グラフを選ぶのをやめるか、開いている細かい設定を閉じる。
     pub(crate) fn escape_grid(&mut self) {
         let ws = &mut self.workspace;
-        if ws.selected_chart.is_some() || ws.selected_figure.is_some() {
+        if ws.selected_chart.is_some() || ws.selected_figure().is_some() {
             ws.select_chart(None);
         } else if ws.side_panel.is_some() {
             ws.side_panel = None;

@@ -86,6 +86,10 @@ fn extent(book: &Book, sheet: usize) -> Option<Area> {
         rows = rows.max(table.area.last.row);
         columns = columns.max(table.area.last.column);
     }
+    for pivot in book.pivots(sheet) {
+        rows = rows.max(pivot.area.last.row);
+        columns = columns.max(pivot.area.last.column);
+    }
     let (sizes, hidden) = (book.sizes(sheet), book.hidden_rows(sheet));
     let charts = book.charts().iter().map(|entry| &entry.chart).filter(|c| c.sheet == sheet);
     let figures = book.figures(sheet).iter().map(|figure| &figure.placement);

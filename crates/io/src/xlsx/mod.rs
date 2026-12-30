@@ -11,6 +11,7 @@ mod figure;
 mod formula;
 mod note;
 mod package;
+mod pivot;
 mod print;
 mod read;
 mod sheet;

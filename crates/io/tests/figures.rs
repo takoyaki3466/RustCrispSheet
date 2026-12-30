@@ -143,3 +143,46 @@ fn unknown_shapes_and_details_stay() {
         assert!(text.contains(kept), "{kept}: {text}");
     }
 }
+
+#[test]
+fn only_what_was_touched_moves_or_changes() {
+    let shape = |id: u32, kind: &str, text: &str| {
+        format!(
+            "<xdr:oneCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff>\
+             <xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>\
+             <xdr:ext cx=\"952500\" cy=\"476250\"/><xdr:sp macro=\"\" textlink=\"\">\
+             <xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"図{id}\"/><xdr:cNvSpPr/></xdr:nvSpPr>\
+             <xdr:spPr><a:prstGeom prst=\"{kind}\"><a:avLst/></a:prstGeom></xdr:spPr>\
+             <xdr:txBody><a:bodyPr/>{text}</xdr:txBody></xdr:sp>\
+             <xdr:clientData/></xdr:oneCellAnchor>"
+        )
+    };
+    let text = "<a:p><a:pPr algn=\"l\"/><a:r><a:rPr sz=\"1100\" b=\"1\"/><a:t>太い</a:t></a:r>\
+                <a:r><a:rPr sz=\"1100\"/><a:t>細い</a:t></a:r></a:p>\
+                <a:p><a:pPr algn=\"r\"/><a:r><a:rPr sz=\"1100\"/><a:t>右</a:t></a:r></a:p>";
+    let name = "xl/drawings/drawing1.xml";
+    let body = [shape(12, "rect", text), shape(13, "star5", "")].concat();
+    let bytes = sample_with(name, "</xdr:wsDr>", &format!("{body}</xdr:wsDr>"));
+    let mut opened = load(bytes);
+    let book = &mut opened.book;
+    let old = book.figures(0)[0].id;
+    book.change_figure(0, old, "大きさ", |figure| {
+        if let Body::Shape(shape) = &mut figure.body {
+            shape.text_size = 20.;
+        }
+    })
+    .unwrap();
+    let mut new = Shape::new(ShapeKind::Rect);
+    new.text = "上\u{B}下\u{1}".into();
+    let id = book.add_figure(0, placed(Pos::new(2, 2), 120., 80.), Body::Shape(new)).unwrap();
+    book.order_figure(0, id, Order::Back).unwrap();
+    let named = book.figure(0, id).unwrap().name.clone();
+
+    let text = part(&write(book, &opened.template), name);
+    let place = |name: &str| text.find(&format!("name=\"{name}\"")).unwrap();
+    assert!(place(&named) < place("図12") && place("図12") < place("図13"), "{text}");
+    for kept in ["b=\"1\"", "algn=\"r\"", "<a:t>細い</a:t>", "<a:t>上</a:t>", "<a:t>下</a:t>"] {
+        assert!(text.contains(kept), "{kept}: {text}");
+    }
+    assert_eq!(text.matches("sz=\"2000\"").count(), 3);
+}

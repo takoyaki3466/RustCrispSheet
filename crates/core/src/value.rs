@@ -115,6 +115,18 @@ impl From<Value> for Content {
 }
 
 impl Content {
+    /// 数式でないセルの値。計算できない数式では、残してある結果。
+    pub(crate) fn plain(&self) -> Value {
+        match self {
+            Self::Number(number) => Value::Number(*number),
+            Self::Text(text) => Value::Text(text.clone()),
+            Self::Bool(on) => Value::Bool(*on),
+            Self::Error(kind) => Value::Error(*kind),
+            Self::Kept(kept) => kept.value.clone(),
+            Self::Empty | Self::Formula(_) => Value::Empty,
+        }
+    }
+
     /// 数式以外を、エンジンに渡す値にする。
     pub(crate) fn literal(&self) -> LiteralValue {
         match self {

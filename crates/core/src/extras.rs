@@ -15,6 +15,7 @@ use crate::find;
 use crate::history::{Change, Edit, Step};
 use crate::layout::{Area, Layout, Structure};
 use crate::note::{self, Note, Notes};
+use crate::pivot::{self, Pivot, Source};
 use crate::print::PrintSetup;
 use crate::refs;
 use crate::sizes::Sizes;
@@ -110,6 +111,7 @@ pub struct SheetExtras {
     pub tables: Arc<Vec<Table>>,
     pub print: Arc<PrintSetup>,
     pub figures: Arc<Vec<Figure>>,
+    pub pivots: Arc<Vec<Pivot>>,
 }
 
 impl SheetExtras {
@@ -139,6 +141,7 @@ impl SheetExtras {
             && self.tables.is_empty()
             && *self.print == PrintSetup::default()
             && self.figures.is_empty()
+            && self.pivots.is_empty()
     }
 
     pub fn style(&self) -> &StyleSheet {
@@ -1606,6 +1609,10 @@ fn apply_structure_to_snapshot(
                     let figures = Arc::make_mut(&mut target.figures);
                     figure::insert_lines(figures, *axis, *at, *count);
                 }
+                if !target.pivots.is_empty() {
+                    let moved = |area| layout.area(*sheet, area);
+                    pivot::move_lines(Arc::make_mut(&mut target.pivots), moved);
+                }
                 if !target.conditions.is_empty() {
                     condition::insert_lines(
                         Arc::make_mut(&mut target.conditions),
@@ -1634,6 +1641,9 @@ fn apply_structure_to_snapshot(
                     }
                 });
             }
+            if let Some(name) = target_name {
+                pivot::move_sources(&mut sheets, |s| pivot::moved_source(s, &layout, *sheet, name));
+            }
             for entry in &mut charts {
                 entry.chart.insert_lines(*sheet, *axis, *at, *count);
             }
@@ -1659,6 +1669,10 @@ fn apply_structure_to_snapshot(
                 if !target.figures.is_empty() {
                     let figures = Arc::make_mut(&mut target.figures);
                     figure::delete_lines(figures, *axis, *at, *count);
+                }
+                if !target.pivots.is_empty() {
+                    let moved = |area| layout.area(*sheet, area);
+                    pivot::move_lines(Arc::make_mut(&mut target.pivots), moved);
                 }
                 if !target.conditions.is_empty() {
                     condition::delete_lines(
@@ -1688,6 +1702,9 @@ fn apply_structure_to_snapshot(
                     }
                 });
             }
+            if let Some(name) = target_name {
+                pivot::move_sources(&mut sheets, |s| pivot::moved_source(s, &layout, *sheet, name));
+            }
             for entry in &mut charts {
                 entry.chart.delete_lines(*sheet, *axis, *at, *count);
             }
@@ -1714,6 +1731,13 @@ fn apply_structure_to_snapshot(
                     }
                 });
             }
+            pivot::move_sources(&mut sheets, |source| {
+                if let Source::Area { sheet, .. } = source
+                    && deleted_name.is_some_and(|name| same_name(name, sheet))
+                {
+                    *source = Source::Lost;
+                }
+            });
             charts.retain_mut(|entry| entry.chart.delete_sheet(*index));
         }
         Structure::RenameSheet { index, name: new_name } => {
@@ -1728,6 +1752,13 @@ fn apply_structure_to_snapshot(
                     }
                 });
             }
+            pivot::move_sources(&mut sheets, |source| {
+                if let Source::Area { sheet, .. } = source
+                    && old_name.is_some_and(|old| same_name(sheet, old))
+                {
+                    *sheet = new_name.clone();
+                }
+            });
         }
         Structure::MoveSheet { from, to } => {
             if *from < sheets.len() && *to < sheets.len() {

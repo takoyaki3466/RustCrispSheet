@@ -45,6 +45,21 @@ pub fn serial(year: i64, month: i64, day: i64) -> Option<i64> {
     Some(if serial < 61 { serial - 1 } else { serial })
 }
 
+/// 通し番号の日付の、年・月・日。
+pub fn parts(serial: f64) -> Option<(i32, u32, u32)> {
+    let whole = serial.floor();
+    if !(1. ..2_958_466.).contains(&whole) {
+        return None;
+    }
+    let whole = whole as i64;
+    // Excel にだけある 1900-02-29。
+    if whole == 60 {
+        return Some((1900, 2, 29));
+    }
+    let (year, month, day) = civil(whole + i64::from(whole < 60) + ORIGIN);
+    Some((year as i32, month as u32, day as u32))
+}
+
 /// 「2026-12-28」「2026-12-28T09:30:00」「09:30:00」の形を、通し番号にする。
 pub fn parse_iso(text: &str) -> Option<f64> {
     let text = text.trim_end_matches('Z');
