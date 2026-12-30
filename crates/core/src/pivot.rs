@@ -351,6 +351,15 @@ impl Pivot {
         area
     }
 
+    /// 自分で書いたセルか。絞り込みの欄の右や、すぐ下の空いた行は、書いていない。
+    fn owns(&self, at: Pos) -> bool {
+        let whole = self.whole();
+        self.area.contains(at)
+            || (whole.contains(at)
+                && at.row + 1 < self.area.first.row
+                && at.column <= whole.first.column + 1)
+    }
+
     pub(crate) fn without_origin(&self) -> Self {
         Self { id: 0, origin: None, report: None, ..self.clone() }
     }
@@ -1119,13 +1128,14 @@ impl Book {
             edited: true,
             origin: old.and_then(|old| old.origin.clone()),
         };
-        let whole = pivot.whole();
-        self.check_pivot_place(sheet, whole, old, &setup)?;
+        self.check_pivot_place(sheet, &pivot, old, &setup)?;
 
         let mut cells: BTreeMap<Pos, Cell> = BTreeMap::new();
         if let Some(old) = old {
             for (at, _) in self.non_empty_in_area_except(sheet, old.whole(), Pos::new(0, 0)) {
-                cells.insert(at, Cell::default());
+                if old.owns(at) {
+                    cells.insert(at, Cell::default());
+                }
             }
         }
         for ((row, column), cell) in Self::filter_cells(&setup, &made.report) {
@@ -1188,10 +1198,11 @@ impl Book {
     fn check_pivot_place(
         &self,
         sheet: usize,
-        whole: Area,
+        new: &Pivot,
         old: Option<&Pivot>,
         setup: &Setup,
     ) -> Result<()> {
+        let whole = new.whole();
         let id = old.map(|old| old.id);
         let (from, source) = self.pivot_source(&setup.source)?;
         if from == sheet && overlaps(source, whole) {
@@ -1206,9 +1217,9 @@ impl Book {
         if self.merges(sheet).all().iter().any(|merge| overlaps(*merge, whole)) {
             return refuse("結合したセルと重なります。先に結合を解除してください");
         }
-        let own = old.map(Pivot::whole);
         let others = self.non_empty_in_area_except(sheet, whole, Pos::new(0, 0));
-        let other = others.iter().find(|(at, _)| own.is_none_or(|own| !own.contains(*at)));
+        let other =
+            others.iter().find(|(at, _)| new.owns(*at) && old.is_none_or(|old| !old.owns(*at)));
         match other {
             Some((at, _)) => refuse(format!(
                 "{at}に中身があり、出すと上書きしてしまいます。そこを空けるか、離れた場所に出してください"
@@ -1320,7 +1331,8 @@ impl Book {
             return refuse(LOCKED);
         }
         let cells = self.non_empty_in_area_except(sheet, old.whole(), Pos::new(0, 0));
-        let cells = cells.into_iter().map(|(at, _)| (at, Cell::default())).collect();
+        let cells = cells.into_iter().filter(|(at, _)| old.owns(*at));
+        let cells = cells.map(|(at, _)| (at, Cell::default())).collect();
         let changes = self.validated_changes(sheet, cells)?;
         let before = self.extras(sheet).clone();
         let mut after = before.clone();
@@ -1391,6 +1403,25 @@ impl Book {
             }
         }
         Ok(left != 0)
+    }
+
+    /// 切り取って貼ると、ピボットテーブルが壊れるなら断る。
+    pub(crate) fn check_pivot_move(
+        &self,
+        (from, moved): (usize, Area),
+        (to, target): (usize, Area),
+    ) -> Result<()> {
+        let locked = |pivot: &Pivot| pivot.setup.is_none() && overlaps(pivot.whole(), moved);
+        if self.pivots(from).iter().any(locked) {
+            return refuse("このピボットテーブルは動かせません。Excel でだけ直せます");
+        }
+        let goes = |sheet: usize, pivot: &Pivot| sheet == from && holds(moved, pivot.whole());
+        let any = self.pivots(from).iter().any(|pivot| goes(from, pivot));
+        let hits = |pivot: &Pivot| !goes(to, pivot) && overlaps(pivot.whole(), target);
+        if any && self.pivots(to).iter().any(hits) {
+            return refuse("ほかのピボットテーブルと重なります。離れた場所に貼ってください");
+        }
+        Ok(())
     }
 
     /// 行や列を入れたり消したりして、ピボットテーブルが壊れるなら断る。
@@ -1523,6 +1554,7 @@ pub(crate) fn move_pivots(
             pivots.push(Pivot { id, area, edited: true, origin: None, ..pivot });
         }
     }
+    let before: Vec<_> = sheets.iter().map(|extras| extras.pivots.clone()).collect();
     move_sources(sheets, |source| {
         if let Source::Area { sheet, area } = source
             && same_name(sheet, &names[0])
@@ -1531,6 +1563,14 @@ pub(crate) fn move_pivots(
             *source = Source::Area { sheet: names[1].clone(), area: shift(*area) };
         }
     });
+    // ファイルの部品に書いてある場所も変える。
+    for (extras, before) in sheets.iter_mut().zip(before) {
+        if extras.pivots != before {
+            for (new, old) in Arc::make_mut(&mut extras.pivots).iter_mut().zip(&*before) {
+                new.edited |= new != old;
+            }
+        }
+    }
 }
 
 /// `sheet` の行と列の変更に合わせて、元の表の場所を直す。
@@ -1726,6 +1766,39 @@ mod tests {
             assert!(book.add_pivot(None, bad).is_err());
         }
         assert_eq!(book.sheet_names().count(), 1);
+    }
+
+    #[test]
+    fn notes_beside_the_filters_are_kept() {
+        let mut book = book();
+        let mut wanted = setup(&book, &["地域"], &["品名"]);
+        wanted.filters = vec![Field::new("日付", Part::Year)];
+        let (sheet, id) = book.add_pivot(None, wanted).unwrap();
+        let area = book.pivots(sheet)[0].area;
+        assert_eq!(area.first, at("A3"));
+        for text in ["C1", "A2"] {
+            book.type_text(sheet, at(text), "メモ").unwrap();
+        }
+        book.refresh_pivot(sheet, id).unwrap();
+        // 絞り込みをやめると、メモのある行に出ることになるので断る。
+        assert!(book.change_pivot(sheet, id, |setup| setup.filters.clear()).is_err());
+        book.remove_pivot(sheet, id).unwrap();
+        for text in ["C1", "A2"] {
+            assert_eq!(book.value(sheet, at(text)), Value::Text("メモ".into()), "{text}");
+        }
+        assert_eq!(book.value(sheet, at("A1")), Value::Empty);
+    }
+
+    #[test]
+    fn moved_pivots_do_not_overlap() {
+        let mut book = book();
+        let wanted = setup(&book, &["地域"], &[]);
+        let (sheet, _) = book.add_pivot(None, wanted.clone()).unwrap();
+        book.add_pivot(Some((sheet, at("F1"))), wanted).unwrap();
+        let area = book.pivots(sheet)[0].area;
+        assert!(book.move_cells(sheet, area, sheet, at("E1")).is_err());
+        book.move_cells(sheet, area, sheet, at("A20")).unwrap();
+        assert!(book.pivots(sheet).iter().any(|pivot| pivot.area.first == at("A20")));
     }
 
     #[test]

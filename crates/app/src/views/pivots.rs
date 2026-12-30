@@ -86,6 +86,8 @@ pub(crate) struct PivotView {
     key: Option<(Place, u64)>,
     /// 古いと知らせたもの。
     told: Option<Place>,
+    /// 裏の処理でブックを読めない間も見せる、選んでいるピボットテーブル。
+    current: Option<(u64, usize, Pivot)>,
     cancel: Arc<AtomicBool>,
     task: Option<Task<()>>,
 }
@@ -155,7 +157,12 @@ impl Root {
     pub(crate) fn current_pivot(&self) -> Option<Pivot> {
         let doc = self.workspace.doc();
         let at = self.workspace.active_cell();
-        doc.read_book(|book| book.pivot_at(doc.active_sheet, at).cloned()).flatten()
+        let read = doc.read_book(|book| book.pivot_at(doc.active_sheet, at).cloned());
+        read.unwrap_or_else(|| {
+            let (id, sheet, pivot) = self.pivots.current.as_ref()?;
+            let is_here = (*id, *sheet) == (doc.id, doc.active_sheet);
+            (is_here && pivot.whole().contains(at)).then(|| pivot.clone())
+        })
     }
 
     fn pivot_place(&self, pivot: &Pivot) -> Place {
@@ -181,6 +188,7 @@ impl Root {
         let place = self.pivot_place(&pivot);
         let key = (place, doc.current_revision());
         let shared = doc.shared_file();
+        self.pivots.current = Some((place.0, place.1, pivot.clone()));
         self.pivots.making = None;
         if self.pivots.key.is_none_or(|(known, _)| known != place) {
             self.pivots.open = None;
@@ -205,6 +213,7 @@ impl Root {
         self.pivots.key = Some(key);
         let cancel = Arc::new(AtomicBool::new(false));
         self.pivots.cancel = cancel.clone();
+        self.workspace.summing = cancel.clone();
         self.pivots.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             let known = cx
@@ -470,7 +479,7 @@ impl Root {
                 d.child(quiet("元の表が、集計した後に変わっています", theme.warning))
             })
             .child(
-                button("pivot-refresh", "更新", is_stale, &theme)
+                button("pivot-refresh", "更新", false, &theme)
                     .w_full()
                     .on_click(cx.listener(|this, _, window, cx| this.refresh_pivot(window, cx))),
             )
@@ -533,7 +542,7 @@ impl Root {
                         },
                     )))
                     .child(
-                        button("pivot-make", "作る", true, &theme).on_click(
+                        button("pivot-make", "作る", false, &theme).on_click(
                             cx.listener(|this, _, window, cx| this.make_pivot(window, cx)),
                         ),
                     ),
@@ -702,8 +711,13 @@ impl Root {
                                         this.pivots.open = None;
                                         this.change_pivot(
                                             |setup| match slot {
-                                                Slot::Values => setup.values.swap(index - 1, index),
-                                                _ => slot.fields(setup).swap(index - 1, index),
+                                                Slot::Values if index < setup.values.len() => {
+                                                    setup.values.swap(index - 1, index);
+                                                }
+                                                _ if index < slot.fields(setup).len() => {
+                                                    slot.fields(setup).swap(index - 1, index);
+                                                }
+                                                _ => {}
                                             },
                                             cx,
                                         );
@@ -731,9 +745,14 @@ impl Root {
                                     this.change_pivot(
                                         |setup| {
                                             if slot == Slot::Values {
-                                                setup.values.remove(index);
+                                                if index < setup.values.len() {
+                                                    setup.values.remove(index);
+                                                }
                                             } else {
-                                                slot.fields(setup).remove(index);
+                                                let fields = slot.fields(setup);
+                                                if index < fields.len() {
+                                                    fields.remove(index);
+                                                }
                                             }
                                         },
                                         cx,
@@ -766,7 +785,7 @@ impl Root {
                 cx.listener(move |this, _, _, cx| {
                     this.change_pivot(
                         |setup| {
-                            let old = &setup.values[index];
+                            let Some(old) = setup.values.get(index) else { return };
                             // 個数に、日付や金額の形が残らないように作り直す。
                             if old.summary != summary {
                                 setup.values[index] = Measure::new(&old.name.clone(), summary);
@@ -793,7 +812,8 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let done = this.change_pivot(
                             |setup| {
-                                let name = setup.values[index].name.clone();
+                                let Some(old) = setup.values.get(index) else { return };
+                                let name = old.name.clone();
                                 setup.values.insert(index + 1, Measure::new(&name, summary));
                             },
                             cx,
@@ -834,7 +854,11 @@ impl Root {
                 let row = check_row(("pivot-item", at), label.clone(), on, self).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.change_pivot(
-                            |setup| toggle_item(&mut slot.fields(setup)[index], &all, &one),
+                            |setup| {
+                                if let Some(field) = slot.fields(setup).get_mut(index) {
+                                    toggle_item(field, &all, &one);
+                                }
+                            },
                             cx,
                         );
                     }),
@@ -847,7 +871,9 @@ impl Root {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.change_pivot(
                                 |setup| {
-                                    let field = &mut slot.fields(setup)[index];
+                                    let Some(field) = slot.fields(setup).get_mut(index) else {
+                                        return;
+                                    };
                                     field.only = None;
                                     let rest = others.iter().filter(|item| **item != alone);
                                     field.hidden = rest.cloned().collect();
@@ -874,7 +900,9 @@ impl Root {
                     cx.listener(move |this, _, _, cx| {
                         this.change_pivot(
                             |setup| {
-                                let field = &mut slot.fields(setup)[index];
+                                let Some(field) = slot.fields(setup).get_mut(index) else {
+                                    return;
+                                };
                                 field.only = None;
                                 field.hidden.clear();
                             },

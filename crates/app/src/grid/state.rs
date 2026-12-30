@@ -225,6 +225,8 @@ pub struct WorkspaceState {
     pub home: (u64, usize),
     /// 編集のために中止してよい、裏の控え。
     pub backup: Option<Arc<Watch>>,
+    /// 編集のために止めてよい、裏の集計（ピボットテーブル）。
+    pub summing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// CSV の文字コードと区切りを選び直すポップアップ。
@@ -278,6 +280,7 @@ impl WorkspaceState {
             figure_preview: None,
             home: (0, 0),
             backup: None,
+            summing: Arc::default(),
         }
     }
 
@@ -350,10 +353,11 @@ impl WorkspaceState {
     /// 保存のように長くかかるときは、待つのをやめて呼び出し側に任せる。
     pub(crate) fn wait_for_background(&self) {
         // 控えは後で取り直せるので、編集を優先する。
-        if self.doc().read_book(|_| ()).is_none()
-            && let Some(backup) = &self.backup
-        {
-            backup.cancel();
+        if self.doc().read_book(|_| ()).is_none() {
+            self.summing.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(backup) = &self.backup {
+                backup.cancel();
+            }
         }
         let until = std::time::Instant::now() + BACKGROUND_WAIT;
         while self.doc().read_book(|_| ()).is_none() && std::time::Instant::now() < until {

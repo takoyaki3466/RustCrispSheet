@@ -152,6 +152,7 @@ impl Book {
         }
         let skip_moving = same_sheet.then_some(src_area);
         check_partial_merges(self, target_sheet, dst_area, skip_moving)?;
+        self.check_pivot_move((source_sheet, src_area), (target_sheet, dst_area))?;
 
         let plan = MovePlan {
             source_sheet,

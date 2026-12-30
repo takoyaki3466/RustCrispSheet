@@ -246,3 +246,24 @@ fn unusual_sources_survive() {
     let read = opened.book.pivots(4)[0].setup.as_ref().unwrap();
     assert_eq!((&read.source, &read.rows), (&table.source, &table.rows));
 }
+
+/// ファイルから読んだ後に元の表を動かしても、保存に残る。改行のある見出しも使える。
+#[test]
+fn moved_sources_and_broken_lines_in_headers_survive() {
+    let mut book = book();
+    book.set_cells(0, "見出し", vec![(at("B1"), Content::Text("地\n域".into()).into())]).unwrap();
+    let mut wanted = Setup::new(book.read_pivot_source("Sheet1!A1:E13", 0).unwrap());
+    wanted.rows = vec![Field::new("地\n域", Part::Whole)];
+    wanted.values = vec![Measure::new("地\n域", Summary::Count)];
+    book.add_pivot(None, wanted).unwrap();
+    let mut opened = load(write(&book, &blank()));
+    let source = table_editor_core::Area::parse("A1:E13").unwrap();
+    opened.book.move_cells(0, source, 0, at("H20")).unwrap();
+    let bytes = write(&opened.book, &opened.template);
+    let mut again = load(bytes.clone()).book;
+    let setup = again.pivots(1)[0].setup.clone().unwrap();
+    assert_eq!(Book::pivot_source_text(&setup.source), "Sheet1!H20:L32");
+    assert_eq!(setup.captions(), ["個数 / 地\n域"]);
+    again.refresh_pivot(1, 1).unwrap();
+    assert_eq!(cells(&again, 1), cells(&book, 1));
+}

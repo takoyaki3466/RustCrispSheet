@@ -208,8 +208,8 @@ fn read_setup(root: &Element, cache: &Element, book: &Book, styles: &Styles) -> 
         if column.child("fieldGroup").is_some_and(|group| group.child("rangePr").is_some()) {
             return None;
         }
-        let mut measure = Measure::new(&column.attr("name")?, summary);
-        measure.caption = element.attr("name");
+        let mut measure = Measure::new(&name_of(column)?, summary);
+        measure.caption = name_of(element);
         measure.format = number(element, "numFmtId").and_then(|id| styles.code(id)).cloned();
         setup.values.push(measure);
     }
@@ -276,7 +276,7 @@ fn read_field(element: &Element, columns: &[&Element], index: usize) -> Option<(
             }
         }
     }
-    let mut field = Field::new(&base.attr("name")?, part);
+    let mut field = Field::new(&name_of(base)?, part);
     let mut order = Vec::new();
     for item in items_of(element, "items") {
         match item.attr("t").as_deref() {
@@ -338,6 +338,11 @@ fn item_of(columns: &[&Element], index: usize, x: u32) -> Option<Option<Item>> {
 
 // ---- 書く ----
 
+/// 見出しや呼び名。`_x000A_` の形の改行などを、元の文字に戻す。
+fn name_of(element: &Element) -> Option<String> {
+    element.attr("name").map(|name| super::cells::unescape_control(&name))
+}
+
 /// 属性に書けない文字を `_x000A_` の形にする。
 fn encode(text: &str) -> String {
     super::xml::unescape(&super::cells::escape_text(text)).replace('\n', "_x000A_")
@@ -347,6 +352,11 @@ fn list(name: &str, children: Vec<Element>) -> Element {
     let mut element = Element::new(name).with("count", &children.len().to_string());
     element.children = children.into_iter().map(Node::Element).collect();
     element
+}
+
+/// 次の日。Excel の最後の日（9999年12月31日）より後にはしない。
+fn day_after(serial: f64) -> f64 {
+    (serial.floor() + 1.).min(2_958_465.)
 }
 
 fn day(serial: f64) -> String {
@@ -423,7 +433,7 @@ fn shared_items(items: &Items) -> Element {
                 set("containsNonDate", "0");
             }
             set("minDate", &day(low));
-            set("maxDate", &day(high.floor() + 1.));
+            set("maxDate", &day(day_after(high)));
         } else {
             set("containsNumber", "1");
             if numbers.iter().all(|number| number.fract() == 0.) {
@@ -439,7 +449,7 @@ fn shared_items(items: &Items) -> Element {
 /// 年や月の分け方。`parent` は、同じ日付を年で分けた列の番号。
 fn group(items: &Items, part: Part, base: usize, parent: Option<usize>) -> Element {
     let (low, high) = items.range.unwrap_or((1., 1.));
-    let (start, end) = (low.floor(), high.floor() + 1.);
+    let (start, end) = (low.floor(), day_after(high));
     let mut range = Element::new("rangePr")
         .with("groupBy", if part == Part::Year { "years" } else { "months" });
     range.set_attr("startDate", Some(&day(start)));
@@ -546,7 +556,7 @@ pub fn new_cache(setup: &Setup, report: &Report, main: &str) -> Option<Element> 
                     shared.set_attr("containsSemiMixedTypes", Some("0"));
                 }
                 shared.set_attr("minDate", Some(&day(low)));
-                shared.set_attr("maxDate", Some(&day(high.floor() + 1.)));
+                shared.set_attr("maxDate", Some(&day(day_after(high))));
                 element.children.push(Node::Element(shared));
                 let parent = columns.extra.iter().position(|(base, _)| *base == index);
                 let parent = parent.map(|at| report.headers.len() + at);
