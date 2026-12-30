@@ -48,7 +48,7 @@ cargo deny check
 ```
 
 依存を変えたら、`python scripts/licenses.py` でライセンスの一覧を作り直します。
-配布用の zip は `python scripts/package.py` で `dist/` に作ります。公開は [公開の手順](docs/RELEASING.md) に従います。
+配布用の zip は `python scripts/package.py` で `dist/` に作ります。
 コードの構成は [構成図](docs/ARCHITECTURE.md) にあります。
 
 ## ライセンス

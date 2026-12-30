@@ -6,3 +6,15 @@ __pycache__/
 *.pyc
 /shots/
 *.log
+
+# 手元だけに置く内部の文書と道具
+/AGENTS.md
+/CLAUDE.md
+/AppleStyle.md
+/PROGRESS.md
+/SPEC.md
+/docs/design/
+/docs/RELEASING.md
+/scripts/capture.py
+/scripts/contrast.py
+/scripts/measure.py
