@@ -466,6 +466,159 @@ fn references_to_another_sheet(s: &mut Screen) {
     assert_eq!((s.text(3, 6).as_str(), s.cell()), ("=2", Pos::new(3, 6)));
 }
 
+/// R2：入れ子の数式を縦に広げて、見て、直せる。
+#[test]
+fn nested_formulas_unfold_on_the_screen() {
+    for width in [820., 1280.] {
+        on_screen_waiting(width, 800., async move |s: &mut Screen| {
+            fill_sample(s);
+            nested_formula_is_unfolded(s).await;
+            rows_can_be_edited(s).await;
+            heights_of_the_field(s);
+        });
+    }
+}
+
+const NESTED: &str = "=IF(SUM(B2:B6)>10000,IF(COUNT(C2:C6)=5,\"達成\",\"入力不足\"),IF(SUM(B2:B6)>5000,\"あと少し\",\"未達\"))";
+
+fn put(s: &mut Screen, at: Pos, text: &str) {
+    s.with(|root, cx| {
+        root.workspace.select_cell(at, false);
+        root.workspace.on_input_changed(text.to_owned(), false, false);
+        root.workspace.commit_edit().unwrap();
+        cx.notify();
+    });
+    s.draw();
+}
+
+fn rows(s: &mut Screen) -> Vec<(usize, String, String, bool)> {
+    s.with(|root, cx| root.formula.rows(root.formula_input.read(cx).text()))
+}
+
+async fn nested_formula_is_unfolded(s: &mut Screen) {
+    let (width, _) = s.size();
+    put(s, Pos::new(2, 4), NESTED);
+    s.pick(NONE, 1, &["D3"]);
+    s.keys("up");
+    // 右端のボタンで広げる。
+    s.click(width - EDGE - 19., HEADER + 19.);
+    assert!(s.with(|root, _| root.settings.formula_open));
+    s.until("値を求める", |root| root.formula.is_told()).await;
+    let found = rows(s);
+    let shown: Vec<_> = found.iter().map(|(depth, text, _, _)| (*depth, text.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            (0, "=IF("),
+            (1, "SUM(B2:B6)>10000,"),
+            (1, "IF("),
+            (2, "COUNT(C2:C6)=5,"),
+            (2, "\"達成\","),
+            (2, "\"入力不足\""),
+            (1, "),"),
+            (1, "IF("),
+            (2, "SUM(B2:B6)>5000,"),
+            (2, "\"あと少し\","),
+            (2, "\"未達\""),
+            (1, ")"),
+            (0, ")"),
+        ]
+    );
+    assert_eq!(found[1].2, "12200 > 10000 → はい");
+    assert_eq!(found[3].2, "4 = 5 → いいえ");
+    assert_eq!(found[5].2, "使われた値");
+    let faded: Vec<_> = found.iter().map(|row| row.3).collect();
+    let mut wanted = [false; 13];
+    wanted[4] = true;
+    wanted[7..12].fill(true);
+    assert_eq!(faded, wanted);
+}
+
+async fn rows_can_be_edited(s: &mut Screen) {
+    // 広げて閉じただけ、広げて確定しただけでは、文字は変わらない。
+    s.keys("ctrl-shift-u ctrl-shift-u");
+    assert_eq!(s.text(2, 4), NESTED);
+    let row = |s: &mut Screen, line: usize| {
+        let (width, _) = s.size();
+        let names = if width < 700. { 0. } else { 96. };
+        (EDGE * 2. + RAIL + 8. + names + 50., HEADER + 38. + 6. + line as f32 * 24. + 12.)
+    };
+    let at = row(s, 3);
+    s.click(at.0, at.1);
+    assert!(s.with(|root, _| in_formula_bar(root)));
+    let line = |s: &mut Screen| {
+        let window = s.window;
+        window
+            .update(&mut s.cx, |_, window, cx| {
+                s.root.read(cx).formula_input.read(cx).caret_line(window)
+            })
+            .unwrap()
+    };
+    assert_eq!(line(s), 3);
+    s.keys("end");
+    assert_eq!(line(s), 3);
+    // 行の終わりは「,」の後ろなので、Ctrl と上下で行を移る。
+    s.keys("ctrl-down");
+    assert_eq!(line(s), 4);
+    s.keys("ctrl-up ctrl-up");
+    assert_eq!(line(s), 2);
+    s.click(at.0, at.1);
+    s.keys("up");
+    assert_eq!(line(s), 2);
+    s.keys("down down");
+    assert_eq!(line(s), 4);
+    s.keys("enter");
+    assert_eq!((s.text(2, 4).as_str(), s.cell()), (NESTED, Pos::new(3, 4)));
+
+    // 行の途中を直し、続きの行に引数を足す。
+    s.keys("up");
+    s.click(at.0, at.1);
+    // 「=5」の 5 の後ろへ動かしてから直す。
+    for _ in 0..12 {
+        s.keys("right");
+    }
+    s.keys("backspace 4");
+    let changed = NESTED.replace("=5,", "=4,");
+    assert_eq!(s.typed(), changed);
+    s.until("値を求め直す", |root| root.formula.is_told()).await;
+    let found = rows(s);
+    assert_eq!((found[3].2.as_str(), found[4].3, found[5].3), ("4 = 4 → はい", false, true));
+    // 元からある改行は残る。
+    s.keys("alt-enter enter");
+    assert_eq!(s.text(2, 4), changed.replace("=4,", "=4\n,"));
+    s.keys("up");
+    s.click(at.0, at.1);
+    s.keys("9 escape");
+    assert_eq!(s.text(2, 4), changed.replace("=4,", "=4\n,"));
+    // 途中の数式でも、行を分ける。
+    s.pick(NONE, 1, &["E8"]);
+    s.keys("= i f ( s u m ( left ) > 1 , i f (");
+    assert_eq!(rows(s).len(), 3);
+    s.keys("escape escape");
+}
+
+fn heights_of_the_field(s: &mut Screen) {
+    let height = |s: &mut Screen| s.with(|root, _| root.settings.formula_height);
+    s.pick(NONE, 1, &["D2"]);
+    assert_eq!(height(s), None);
+    let bottom = |s: &mut Screen| s.edges("A1")[0].1 - 24. - 6.;
+    let (x, y) = (400., bottom(s) - 1.);
+    s.mouse(MouseButton::Left, NONE, 1, &[(x, y), (x, y - 30.), (x, y - 100.)]);
+    let set = height(s).expect("高さが変わらない");
+    let moved = y - (bottom(s) - 1.);
+    assert!((98. ..=102.).contains(&moved), "{moved} {set}");
+    let y = bottom(s) - 1.;
+    s.mouse(MouseButton::Left, NONE, 2, &[(x, y)]);
+    assert_eq!(height(s), None);
+    // 数式でない文章は、折り返して見せる。
+    put(s, Pos::new(9, 1), &"長い文章。".repeat(60));
+    s.draw();
+    assert!(rows(s).len() > 3);
+    s.keys("ctrl-shift-u");
+    assert!(!s.with(|root, _| root.settings.formula_open));
+    s.keys("ctrl-shift-u ctrl-shift-u");
+}
+
 /// 最小の窓と広い窓の両方で、すべての操作盤を描き、機能の列と表に届く。
 #[test]
 fn narrow_and_wide_windows_reach_everything() {

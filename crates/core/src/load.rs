@@ -11,7 +11,9 @@ use formualizer::workbook::traits::CellData;
 use formualizer::{ASTNode, ReferenceType};
 
 use crate::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use crate::book::{Book, Cell, EditError, Result, check_formula, check_sheet_name, same_name};
+use crate::book::{
+    Book, Cell, EditError, Result, check_formula, check_sheet_name, has_space, same_name,
+};
 use crate::explain::walk;
 use crate::functions;
 use crate::input::ColumnKind;
@@ -213,6 +215,9 @@ impl Book {
                 Ok(tree) => {
                     trees.push((at.row, at.column, tree));
                     self.sheets[index].formulas.insert(at);
+                    if has_space(&text) {
+                        self.sheets[index].spaced.insert(at, text.into());
+                    }
                 }
                 Err(reason) => {
                     cells.extend(

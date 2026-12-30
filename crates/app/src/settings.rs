@@ -21,6 +21,10 @@ pub struct Settings {
     pub section: Option<Section>,
     /// 操作盤の中で、たたんである見出し。
     pub folded: Vec<Group>,
+    /// 数式の欄を縦に広げているか。
+    pub formula_open: bool,
+    /// 広げた数式の欄の高さ。`None` なら、中身に合わせる。
+    pub formula_height: Option<u16>,
     /// 変更履歴に残す名前。空なら、Windows の利用者名を使う。
     pub user: String,
     /// 変更履歴と版を残さないと答えたフォルダ。
@@ -34,6 +38,8 @@ impl Default for Settings {
             glass: 30,
             section: None,
             folded: Group::FOLDED.to_vec(),
+            formula_open: false,
+            formula_height: None,
             user: String::new(),
             declined: Vec::new(),
         }
@@ -101,6 +107,12 @@ impl Settings {
             "version={VERSION}\ntheme={theme}\nglass={}\nsection={section}\nfolded={folded}\n",
             self.glass.min(100)
         );
+        if self.formula_open {
+            text.push_str("formula=open\n");
+        }
+        if let Some(height) = self.formula_height {
+            text.push_str(&format!("formula-height={height}\n"));
+        }
         let user = self.user.trim();
         if !user.is_empty() && !user.contains(char::is_control) {
             text.push_str(&format!("user={user}\n"));
@@ -139,6 +151,8 @@ impl Settings {
                         settings.glass = value.min(100);
                     }
                 }
+                "formula" => settings.formula_open = value == "open",
+                "formula-height" => settings.formula_height = value.parse().ok(),
                 "user" => settings.user = value.to_owned(),
                 "no-history" if !value.is_empty() => settings.declined.push(PathBuf::from(value)),
                 "section" => settings.section = Section::from_key(value),
@@ -172,6 +186,8 @@ mod tests {
             glass: 65,
             section: Some(Section::Table),
             folded: vec![Group::Font, Group::Find],
+            formula_open: true,
+            formula_height: Some(240),
             user: "山田 = 太郎".to_owned(),
             declined: vec![PathBuf::from("C:\\a=b\\表"), PathBuf::from("D:\\")],
         };

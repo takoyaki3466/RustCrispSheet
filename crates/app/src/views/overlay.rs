@@ -7,6 +7,7 @@ use table_editor_core::chart::{ChartKind, StackMode};
 use table_editor_core::help::{self, Help};
 
 use crate::charts;
+use crate::grid::EDIT_LINE;
 use crate::grid::geometry::{COL_HEADER_HEIGHT, GridRect, ROW_HEADER_WIDTH};
 use crate::grid::m4::SidePanel;
 use crate::grid::m5::{SuggestKind, active_call};
@@ -373,7 +374,10 @@ impl Root {
         if rect.y + rect.height <= COL_HEADER_HEIGHT || rect.x >= right {
             return layers;
         }
-        let height = rect.height.max(26.);
+        // 折り返して下へ広がった編集欄に、重ならないようにする。
+        let in_cell = ws.editing.as_ref().is_some_and(|e| e.origin != EditOrigin::FormulaBar);
+        let lines = if in_cell { self.cell_input.read(cx).line_count() as f32 } else { 1. };
+        let height = rect.height.max(26.).max(lines * EDIT_LINE + 6.);
 
         if let Some(suggest) = &ws.suggest {
             let is_list = matches!(suggest.kind, SuggestKind::List(_));

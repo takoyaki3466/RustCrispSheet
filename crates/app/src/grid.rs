@@ -95,6 +95,7 @@ actions!(
         ToggleStrikethrough,
         OpenFormat,
         OpenWriting,
+        ToggleFormula,
         OpenFind,
         OpenReplace,
         ToggleFilter,
@@ -165,6 +166,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-5", ToggleStrikethrough, ws),
         KeyBinding::new("ctrl-1", OpenFormat, ws),
         KeyBinding::new("ctrl-e", OpenWriting, ws),
+        KeyBinding::new("ctrl-shift-u", ToggleFormula, ws),
         KeyBinding::new("ctrl-f", OpenFind, ws),
         KeyBinding::new("ctrl-h", OpenReplace, ws),
         KeyBinding::new("ctrl-shift-l", ToggleFilter, ws),
@@ -831,7 +833,7 @@ pub struct Layers {
 }
 
 /// 編集欄の1行の高さ。
-const EDIT_LINE: f32 = 20.;
+pub const EDIT_LINE: f32 = 20.;
 
 /// 表のキャンバスと、セル内の編集欄（編集中のみ）を組み立てる。
 /// 広い文章欄で編集しているときは、セルの上に編集欄を出さない。

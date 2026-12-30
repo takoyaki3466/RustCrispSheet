@@ -164,6 +164,7 @@ impl WorkspaceState {
 
     /// 参照を書き込む。返すのは数式とカーソル。裏の処理でブックを読めないときは `None`。
     pub fn point(&mut self, slot: Slot, selection: Selection) -> Option<(String, usize)> {
+        self.wait_for_background();
         let edit = self.formula_edit()?;
         let sheet = self.doc().active_sheet;
         let away = sheet != edit.sheet;

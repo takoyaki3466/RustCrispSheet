@@ -88,6 +88,8 @@ pub(crate) struct Sheet {
     pub name: String,
     /// 数式のあるセル。
     pub formulas: BTreeSet<Pos>,
+    /// 空白か改行を含む数式の、打ったままの文字。エンジンは空白を捨てるので、別に持つ。
+    pub spaced: BTreeMap<Pos, Arc<str>>,
     /// 計算できないため、読み込んだときの結果のまま残している数式。
     pub kept: BTreeMap<Pos, Arc<Kept>>,
     pub formats: BTreeMap<Pos, Arc<str>>,
@@ -99,6 +101,7 @@ impl Sheet {
         Self {
             name: name.to_owned(),
             formulas: BTreeSet::new(),
+            spaced: BTreeMap::new(),
             kept: BTreeMap::new(),
             formats: BTreeMap::new(),
             kinds: BTreeMap::new(),
@@ -450,8 +453,13 @@ impl Book {
     }
 
     fn formula_text(&self, sheet: usize, at: Pos) -> Option<String> {
-        let name = &self.sheets.get(sheet)?.name;
-        self.engine.get_formula(name, at.row, at.column).map(|text| tidy(&lost_sheets(&text)))
+        let data = self.sheets.get(sheet)?;
+        let text = self.engine.get_formula(&data.name, at.row, at.column)?;
+        let text = tidy(&lost_sheets(&text));
+        Some(match data.spaced.get(&at) {
+            Some(written) => respaced(written, &text).unwrap_or(text),
+            None => text,
+        })
     }
 
     // ---- 変える ----
@@ -895,6 +903,12 @@ impl Book {
                 _ => data.formulas.remove(&at),
             };
             match &cell.content {
+                Content::Formula(text) if has_space(text) => {
+                    data.spaced.insert(at, text.as_str().into())
+                }
+                _ => data.spaced.remove(&at),
+            };
+            match &cell.content {
                 Content::Kept(kept) => data.kept.insert(at, kept.clone()),
                 _ => data.kept.remove(&at),
             };
@@ -962,6 +976,8 @@ impl Book {
         })?;
         let moved = |pos: Pos| axis.after_insert(pos, at, count);
         data.formulas = std::mem::take(&mut data.formulas).into_iter().map(moved).collect();
+        data.spaced =
+            std::mem::take(&mut data.spaced).into_iter().map(|(p, t)| (moved(p), t)).collect();
         data.formats =
             std::mem::take(&mut data.formats).into_iter().map(|(p, f)| (moved(p), f)).collect();
         data.kept =
@@ -997,6 +1013,10 @@ impl Book {
         };
         let moved = |pos: Pos| axis.after_delete(pos, at, count);
         data.formulas = std::mem::take(&mut data.formulas).into_iter().filter_map(moved).collect();
+        data.spaced = std::mem::take(&mut data.spaced)
+            .into_iter()
+            .filter_map(|(pos, text)| Some((moved(pos)?, text)))
+            .collect();
         data.formats = std::mem::take(&mut data.formats)
             .into_iter()
             .filter_map(|(pos, format)| Some((moved(pos)?, format)))
@@ -1312,6 +1332,52 @@ fn lost_sheets(text: &str) -> String {
     result
 }
 
+const SPACES: [char; 4] = [' ', '\n', '\r', '\t'];
+
+/// 文字列の外に、空白か改行があるか。
+pub(crate) fn has_space(text: &str) -> bool {
+    text.contains(SPACES) && outside_quotes(text).any(|(_, c)| SPACES.contains(&c))
+}
+
+/// 数式の部分。前の空白、文字、語（囲まれた文字を含む）か。
+fn pieces(mut text: &str) -> Vec<(&str, &str, bool)> {
+    let mut found = Vec::new();
+    loop {
+        let body = text.trim_start_matches(SPACES);
+        let space = &text[..text.len() - body.len()];
+        let Some(c) = body.chars().next() else {
+            found.push((space, "", false));
+            return found;
+        };
+        let length = if c == '"' || c == '\'' {
+            let mut at = 1;
+            loop {
+                match body[at..].find(c) {
+                    // 2つ続く印は、中の文字。
+                    Some(next) if body[at + next + 1..].starts_with(c) => at += next + 2,
+                    Some(next) => break at + next + 1,
+                    None => break body.len(),
+                }
+            }
+        } else if is_word(c) {
+            word_end(body)
+        } else {
+            c.len_utf8()
+        };
+        found.push((space, &body[..length], c == '"' || c == '\'' || is_word(c)));
+        text = &body[length..];
+    }
+}
+
+/// `written` の空白と改行を、`text` に写す。参照の場所と大文字・小文字の違いは `text` に合わせる。
+/// 形が違えば `None`。
+fn respaced(written: &str, text: &str) -> Option<String> {
+    let (from, to) = (pieces(written), pieces(text));
+    let same = from.len() == to.len()
+        && from.iter().zip(&to).all(|(a, b)| a.2 == b.2 && (a.2 || a.1 == b.1));
+    same.then(|| from.iter().zip(&to).flat_map(|(a, b)| [a.0, b.1]).collect())
+}
+
 /// エンジンが演算子の前後に入れる空白を除き、Excel と同じ書き方にする。
 /// 範囲の重なりを表す空白は、演算子に隣り合わないので残る。
 pub(crate) fn tidy(text: &str) -> String {
@@ -1357,6 +1423,35 @@ mod tests {
         ] {
             assert_eq!(lost_sheets(from), to);
         }
+    }
+
+    #[test]
+    fn spaces_and_line_breaks_are_kept() {
+        let mut book = Book::new();
+        let at = Pos::new(3, 2);
+        let shown = |book: &Book, at| match book.cell(0, at).content {
+            Content::Formula(text) => text,
+            other => panic!("{other:?}"),
+        };
+        let text = "=if(A1 > 1,\n  sum( A1:A2 ),\r\n \"a  b\"\"\n\" )";
+        book.type_text(0, at, text).unwrap();
+        let kept = "=IF(A1 > 1,\n  SUM( A1:A2 ),\r\n \"a  b\"\"\n\" )";
+        assert_eq!(shown(&book, at), kept);
+        // 行を足すと、場所と参照だけが変わる。
+        book.insert(0, Axis::Rows, 1, 2).unwrap();
+        let moved = kept.replace("A1", "A3").replace("A2", "A4");
+        assert_eq!(shown(&book, Pos::new(5, 2)), moved);
+        book.undo().unwrap();
+        assert_eq!(shown(&book, at), kept);
+        book.type_text(0, at, "=A1").unwrap();
+        assert_eq!(shown(&book, at), "=A1");
+        book.undo().unwrap();
+        assert_eq!(shown(&book, at), kept);
+        book.delete(0, Axis::Rows, 1, 1).unwrap();
+        assert!(!shown(&book, Pos::new(2, 2)).is_empty());
+        // 形が違えば、写さない。
+        assert_eq!(respaced("= A1", "=A1+1"), None);
+        assert_eq!(respaced("= Old!A1", "='New one'!A1").as_deref(), Some("= 'New one'!A1"));
     }
 
     #[test]

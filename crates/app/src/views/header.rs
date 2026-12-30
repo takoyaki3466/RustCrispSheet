@@ -1,11 +1,10 @@
 //! 上の帯（操作の検索、元に戻す、保存、窓の操作）と、表の上の数式バー。
 
-use gpui::{Context, Div, MouseButton, Role, Window, WindowControlArea, div, prelude::*, px};
+use gpui::{Context, Div, Role, Window, WindowControlArea, div, prelude::*, px};
 
-use crate::grid::state::EditOrigin;
 use crate::theme::alpha;
 use crate::views::{EDGE, HEADER, RAIL, Root};
-use crate::widgets::{button, capsule, glyph, icon, icon_button, input_box};
+use crate::widgets::{button, capsule, glyph, icon, icon_button};
 
 impl Root {
     pub(crate) fn header(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -136,71 +135,5 @@ impl Root {
                         alpha(theme.danger, 0.75),
                     )),
             )
-    }
-
-    pub(crate) fn formula_bar(&self, cx: &mut Context<Self>) -> Div {
-        let theme = self.theme;
-        let editing = self.workspace.editing.as_ref();
-        let addr = editing.map_or_else(
-            || self.workspace.selection_area().to_string(),
-            |edit| edit.cell.to_string(),
-        );
-        let itself = self.own_reference;
-        div()
-            .h(px(38.))
-            .px(px(8.))
-            .rounded(px(10.))
-            .bg(theme.card)
-            .border_1()
-            .border_color(theme.line)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .w(px(82.))
-                    .flex_none()
-                    .text_size(px(12.5))
-                    .font_family("BIZ UDGothic")
-                    .text_color(theme.sub)
-                    .truncate()
-                    .child(addr),
-            )
-            .child(div().w(px(1.)).h(px(18.)).bg(theme.line))
-            .child(div().text_size(px(12.)).text_color(theme.sub).child("fx"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            let writing = this.workspace.writing;
-                            match &mut this.workspace.editing {
-                                Some(edit) if !writing => edit.origin = EditOrigin::FormulaBar,
-                                Some(_) => {}
-                                None => {
-                                    let _ = this.workspace.start_edit(EditOrigin::FormulaBar);
-                                }
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        input_box(&self.formula_input, &theme, cx)
-                            .h(px(28.))
-                            .bg(gpui::transparent_black()),
-                    ),
-            )
-            .when(itself, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(12.))
-                        .text_color(theme.warning)
-                        .child("自分のセルを含みます"),
-                )
-            })
     }
 }

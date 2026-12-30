@@ -188,6 +188,10 @@ impl Root {
                 self.open_writing(window, cx);
                 return;
             }
+            CommandId::ToggleFormula => {
+                self.toggle_formula(window, cx);
+                return;
+            }
             CommandId::OpenFind => {
                 self.open_find_panel(false, window, cx);
                 return;

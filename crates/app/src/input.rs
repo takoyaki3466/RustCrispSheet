@@ -720,7 +720,8 @@ impl TextInput {
         self.content =
             [&self.content[..range.start], text, &self.content[range.end..]].concat().into();
         self.preferred_x = None;
-        self.at_row_end = false;
+        // 行を分けて見せる間は、打った文字のすぐ後ろにカーソルを残す。
+        self.at_row_end = !text.is_empty() && !self.decor.rows.is_empty();
         range.start..range.start + text.len()
     }
 

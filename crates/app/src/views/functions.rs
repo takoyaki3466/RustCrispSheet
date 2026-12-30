@@ -63,7 +63,7 @@ pub(crate) struct Breakdown {
     pub parts: Vec<Part>,
 }
 
-fn shown_value(value: &Value) -> String {
+pub(super) fn shown_value(value: &Value) -> String {
     match value {
         Value::Empty => "空".to_owned(),
         Value::Text(text) => format!("「{}」", text.chars().take(40).collect::<String>()),

@@ -3,6 +3,7 @@
 mod dialogs;
 mod files;
 mod filter_find;
+mod formula;
 mod functions;
 mod header;
 mod history;
@@ -178,6 +179,7 @@ pub struct Root {
     /// 打っている数式が、自分のセルを参照している。
     pub(crate) own_reference: bool,
     pub(crate) region: Option<pointing::Region>,
+    pub(crate) formula: formula::FormulaView,
     /// 設定の「変更履歴に残す名前」と、版の名前の入力欄。
     pub(crate) user_input: Entity<TextInput>,
     pub(crate) version_input: Entity<TextInput>,
@@ -305,6 +307,7 @@ impl Root {
             breakdown: None,
             own_reference: false,
             region: None,
+            formula: Default::default(),
             user_input,
             version_input,
             inputs_stale: false,
@@ -315,6 +318,11 @@ impl Root {
         this.start_backups(window, cx);
         this.start_sharing(window, cx);
         this
+    }
+
+    /// 表の左端。操作盤を開いている間は、その右。
+    fn table_left(&self) -> f32 {
+        EDGE * 2. + RAIL + self.settings.section.map_or(0., |_| PANEL + EDGE)
     }
 
     /// 答えるまで、ほかの操作を受け付けない画面を出しているか。
@@ -529,6 +537,7 @@ impl Root {
         if !in_cell && !in_bar && !in_grid {
             return;
         }
+        self.formula.stop();
         let m = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         let plain = !m.control && !m.alt && !m.platform && !m.shift;
@@ -577,7 +586,11 @@ impl Root {
         if in_grid || !self.workspace.is_editing() {
             return;
         }
-        if self.on_point_key(key, m, window, cx) {
+        // 広げた欄では、Ctrl と上下はいつも行の間を動く。
+        if m.control && !m.alt && self.move_between_rows(key, m.shift, window, cx)
+            || self.on_point_key(key, m, window, cx)
+            || !m.alt && self.move_between_rows(key, m.shift, window, cx)
+        {
             cx.stop_propagation();
             return;
         }
@@ -1038,6 +1051,7 @@ impl Render for Root {
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| {
                     this.renaming_sheet = None;
+                    this.formula.stop();
                     if this.point_down(event, window, cx) {
                         return;
                     }
@@ -1198,7 +1212,7 @@ impl Render for Root {
         .children(self.writing_panel(window, cx));
 
         // 操作盤を開いている間は、表をその右へ寄せる。
-        let left = EDGE * 2. + RAIL + self.settings.section.map_or(0., |_| PANEL + EDGE);
+        let left = self.table_left();
         div()
             .id("root")
             // 確認の画面を出している間は、Ctrl+S などの割り当ても止める。
@@ -1210,6 +1224,13 @@ impl Render for Root {
             .text_size(px(13.5))
             .font_family("Yu Gothic UI")
             .on_key_down(cx.listener(Self::on_workspace_key_down))
+            .on_mouse_move(cx.listener(|this, event, window, cx| {
+                this.drag_formula_edge(event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.drop_formula_edge(cx)),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.open_path(path.clone(), window, cx);
@@ -1262,6 +1283,9 @@ impl Render for Root {
                 }
                 cx.notify();
             }))
+            .on_action(
+                cx.listener(|this, _: &grid::ToggleFormula, w, cx| this.toggle_formula(w, cx)),
+            )
             .on_action(cx.listener(|this, _: &grid::OpenWriting, w, cx| this.open_writing(w, cx)))
             .on_action(cx.listener(|this, _: &grid::OpenFormat, w, cx| {
                 this.toggle_section(Section::Text, w, cx);
@@ -1313,7 +1337,7 @@ impl Render for Root {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(self.formula_bar(cx))
+                    .child(self.formula_bar(window, cx))
                     .child(grid_container)
                     .child(self.sheet_tabs(cx))
                     .child(self.status_bar(cx))

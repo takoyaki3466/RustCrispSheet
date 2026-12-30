@@ -17,6 +17,7 @@ pub enum CommandId {
     CenterAcross,
     ToggleWrap,
     OpenWriting,
+    ToggleFormula,
     IndentIncrease,
     IndentDecrease,
     BorderGrid,
@@ -211,6 +212,13 @@ pub const ALL_COMMANDS: &[CommandEntry] = &[
         category: "編集",
         shortcut: Some("Ctrl+E"),
         aliases: &["ぶんしょう", "ながいぶん", "めも", "text", "note"],
+    },
+    CommandEntry {
+        id: CommandId::ToggleFormula,
+        name: "数式の欄を広げる・たたむ",
+        category: "編集",
+        shortcut: Some("Ctrl+Shift+U"),
+        aliases: &["すうしき", "ひろげる", "いれこ", "formula", "expand"],
     },
     CommandEntry {
         id: CommandId::IndentIncrease,

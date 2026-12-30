@@ -1,7 +1,6 @@
 //! 打っている数式へのセル参照の入力（R1）：表を押す・矢印・F4・枠の操作・色分け・範囲の中身の吹き出し。
 
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,7 +10,7 @@ use gpui::{
 };
 use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
 use table_editor_core::entry::{self, Spot};
-use table_editor_core::{Area, Book, unfold};
+use table_editor_core::{Area, Book};
 
 use crate::grid::DragMode;
 use crate::grid::batch::{
@@ -20,8 +19,7 @@ use crate::grid::batch::{
 use crate::grid::geometry::{COL_HEADER_HEIGHT, HitTarget, ROW_HEADER_WIDTH};
 use crate::grid::pointing::{Frame, heading};
 use crate::grid::state::{EditOrigin, EditState};
-use crate::input::{Decor, Mark, TextInput};
-use crate::theme::alpha;
+use crate::input::TextInput;
 use crate::views::Root;
 
 /// 吹き出しの高さと、端に寄せるときに見込む幅。
@@ -60,7 +58,7 @@ impl Root {
     }
 
     /// 書き換えた数式を両方の入力欄に写し、打っている欄へ戻る。
-    fn show_formula(
+    pub(super) fn show_formula(
         &mut self,
         text: &str,
         held: Range<usize>,
@@ -334,41 +332,20 @@ impl Root {
 
     /// 数式の色分けを入力欄に渡し、表に出す枠を返す。描くたびに呼ぶ。
     pub(crate) fn dress_formula(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<Frame> {
-        let theme = self.theme;
-        let spots = self.workspace.formula_spots();
-        let mut decor = Decor::default();
-        let mut frames = Vec::new();
+        let mut spots = self.workspace.formula_spots();
         self.own_reference = self.workspace.refers_to_itself(&spots);
-        if let Some(edit) = self.workspace.editing.as_ref().filter(|e| e.text.starts_with('=')) {
-            let over = [&self.cell_input, &self.formula_input]
-                .into_iter()
-                .find_map(|input| input.read(cx).hovered())
-                .filter(|_| !matches!(self.grid.drag, DragMode::Frame { .. }));
-            let plain = Mark { range: 0..0, color: None, bold: false, back: None, id: None };
-            decor.text.clone_from(&edit.text);
-            decor.marks.extend(unfold::names(&edit.text).into_iter().map(|range| Mark {
-                range,
-                bold: true,
-                ..plain.clone()
-            }));
-            decor.marks.extend(spots.iter().enumerate().map(|(index, spot)| {
-                let color = theme.refs[spot.color % theme.refs.len()];
-                let back = (over == Some(index)).then(|| alpha(color, 0.16).into());
-                Mark {
-                    range: spot.range.clone(),
-                    color: Some(color),
-                    back,
-                    id: Some(index),
-                    ..plain.clone()
-                }
-            }));
-            frames = self.workspace.frames(&spots, over);
-        }
-        let decor = Rc::new(decor);
-        for input in [&self.cell_input, &self.formula_input] {
-            input.update(cx, |input, _| input.set_decor(decor.clone()));
-        }
+        let is_editing = self.workspace.is_editing();
+        let over = [&self.cell_input, &self.formula_input]
+            .into_iter()
+            .find_map(|input| input.read(cx).hovered())
+            .filter(|_| is_editing && !matches!(self.grid.drag, DragMode::Frame { .. }));
+        let frames = self.workspace.frames(&spots, over);
         self.refresh_region(&spots, window, cx);
+        // 打っていなくても、広げた欄では参照に色を付ける。
+        if !is_editing && self.settings.formula_open {
+            spots = entry::spots(self.formula_input.read(cx).text(), "");
+        }
+        self.dress_inputs(&spots, over, window, cx);
         frames
     }
 

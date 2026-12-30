@@ -330,7 +330,7 @@ impl WorkspaceState {
 
     /// 裏の計算（合計・隠れた行）がブックを使っている間だけ、短く待つ。
     /// 保存のように長くかかるときは、待つのをやめて呼び出し側に任せる。
-    fn wait_for_background(&self) {
+    pub(super) fn wait_for_background(&self) {
         // 控えは後で取り直せるので、編集を優先する。
         if self.doc().read_book(|_| ()).is_none()
             && let Some(backup) = &self.backup
