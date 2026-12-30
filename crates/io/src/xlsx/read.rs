@@ -13,7 +13,8 @@ use table_editor_core::{
     Area, Axis, Book, Cell, ChartId, ColumnKind, Pos, SheetExtras, Sizes, Value, validation,
 };
 
-use super::cells::{Rows, read_strings, unescape_control};
+use super::blocks::{Feed, RowStream};
+use super::cells::{read_strings, unescape_control};
 use super::chart::{Context, Grid, chart_relation, has_chart, read_anchor, read_chart};
 use super::formula::{Table, from_file};
 use super::package::{Bytes, Package};
@@ -404,7 +405,7 @@ impl SheetSource<'_> {
         watch: &Watch,
         done: f32,
     ) -> Result<(SheetInput, Settings)> {
-        let mut reader = Reader::from_reader(package.stream(part)?);
+        let mut reader = Reader::from_reader(Feed::new(package.stream(part)?));
         let mut buffer = Vec::new();
         let mut input = SheetInput::default();
         let digit = self.styles.digit_width();
@@ -439,7 +440,8 @@ impl SheetSource<'_> {
                     cells: BTreeMap::new(),
                 };
                 if !empty {
-                    let rows = Rows::new(&mut reader, false);
+                    let name = start.name().as_ref().to_owned();
+                    let rows = RowStream::new(&mut reader, &name, false);
                     self.read_rows(rows, &mut input, &mut settings, watch, done)?;
                 }
                 found = Some(settings);
@@ -484,7 +486,7 @@ impl SheetSource<'_> {
 
     fn read_rows<R: std::io::BufRead>(
         &self,
-        mut rows: Rows<R>,
+        mut rows: RowStream<R>,
         input: &mut SheetInput,
         settings: &mut RowSettings,
         watch: &Watch,

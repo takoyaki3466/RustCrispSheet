@@ -8,7 +8,7 @@ use quick_xml::events::{BytesStart, Event};
 use crate::error::{Error, Result};
 
 /// 入れ子の深さの上限。悪意のあるファイルで、処理が落ちないようにする。
-const MAX_DEPTH: usize = 200;
+pub const MAX_DEPTH: usize = 200;
 
 #[derive(Clone, Debug)]
 pub enum Node {

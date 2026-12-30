@@ -426,7 +426,7 @@ impl Document {
         Ok((written, modified))
     }
 
-    pub(crate) fn write_backup<W: Write + Seek>(&self, out: W, watch: &Watch) -> Result<W> {
+    pub(crate) fn write_backup<W: Write + Seek + Send>(&self, out: W, watch: &Watch) -> Result<W> {
         self.with_template(|template| xlsx::save_backup(&self.book, template, out, watch))
     }
 

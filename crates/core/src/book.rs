@@ -327,7 +327,13 @@ impl Book {
                 if value == Value::Empty {
                     return None;
                 }
-                if !may_spill && data.kept.is_empty() {
+                // 印のないセルは、数式でも表示形式つきでもない。残りは、広がった結果だけ。
+                let spilled = may_spill
+                    && self
+                        .engine
+                        .engine()
+                        .cell_has_spill_projection(&data.name, at.row, at.column);
+                if !spilled {
                     return Some(Used {
                         column: at.column,
                         cell: Content::from(value).into(),

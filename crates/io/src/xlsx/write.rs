@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Read, Seek, Write};
 use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -18,7 +19,8 @@ use table_editor_core::{
 use zip::ZipWriter;
 
 use super::adjust::{Adjust, insert_after};
-use super::cells::{RawCell, RawRow, Rows, escape_text, read_strings};
+use super::blocks::{Feed, RowStream};
+use super::cells::{RawCell, RawRow, escape_text, push_text, read_strings};
 use super::chart::{
     Context, DRAWING, Grid, SHEET_DRAWING, change_chart, new_anchor, new_chart, normal,
     read_anchor, read_chart, same_place, write_anchor,
@@ -242,12 +244,17 @@ struct DynamicMark {
     used: std::cell::Cell<bool>,
 }
 
-pub fn save<W: Write + Seek>(book: &Book, template: &Template, out: W, watch: &Watch) -> Result<W> {
+pub fn save<W: Write + Seek + Send>(
+    book: &Book,
+    template: &Template,
+    out: W,
+    watch: &Watch,
+) -> Result<W> {
     write(book, template, out, watch, true)
 }
 
 /// 控えを書く。自分で読めればよいので、Excel の文字の数の上限を超えていても書く。
-pub fn save_backup<W: Write + Seek>(
+pub fn save_backup<W: Write + Seek + Send>(
     book: &Book,
     template: &Template,
     out: W,
@@ -256,7 +263,7 @@ pub fn save_backup<W: Write + Seek>(
     write(book, template, out, watch, false)
 }
 
-fn write<W: Write + Seek>(
+fn write<W: Write + Seek + Send>(
     book: &Book,
     template: &Template,
     out: W,
@@ -335,11 +342,13 @@ fn write<W: Write + Seek>(
     for (now, part) in parts.iter().enumerate() {
         zip.start_file(part.as_str(), options())?;
         let done = 0.15 + share * now as f32;
-        if saver.layout.first(now).is_some() {
-            saver.write_sheet(now, package.stream(part)?, &mut zip, watch, done)?;
-        } else {
-            saver.write_sheet(now, blank_sheet().as_bytes(), &mut zip, watch, done)?;
-        }
+        zip = squeeze(zip, |out| {
+            if saver.layout.first(now).is_some() {
+                saver.write_sheet(now, package.stream(part)?, out, watch, done)
+            } else {
+                saver.write_sheet(now, blank_sheet().as_bytes(), out, watch, done)
+            }
+        })?;
         changes.dropped.insert(part.to_lowercase());
         watch.step(done + share)?;
     }
@@ -994,7 +1003,7 @@ impl Saver<'_> {
     ) -> Result<()> {
         let first = self.layout.first(now);
         let adjust = self.adjust();
-        let mut reader = Reader::from_reader(input);
+        let mut reader = Reader::from_reader(Feed::new(input));
         let mut buffer = Vec::new();
         let mut writer = Writer {
             book: self.book,
@@ -1035,7 +1044,7 @@ impl Saver<'_> {
                         text += &format!("<{name}>");
                         out.write_all(text.as_bytes())?;
                         text.clear();
-                        let rows = (!empty).then(|| Rows::new(&mut reader, true));
+                        let rows = (!empty).then(|| RowStream::new(&mut reader, &name, true));
                         self.write_rows(now, first, rows, &columns, out, watch, done)?;
                         text += &format!("</{name}>");
                         continue;
@@ -1109,7 +1118,7 @@ impl Saver<'_> {
         &self,
         now: usize,
         first: Option<usize>,
-        rows: Option<Rows<R>>,
+        rows: Option<RowStream<R>>,
         columns: &ColumnStyles,
         out: &mut W,
         watch: &Watch,
@@ -1124,6 +1133,7 @@ impl Saver<'_> {
             spills: self.book.spill_areas(now),
             shared: Shared::default(),
             text: String::new(),
+            letters: Vec::new(),
             hidden: self.book.hidden_rows(now),
         };
         // 値がなくても、書式や高さのために書く行。
@@ -1187,6 +1197,46 @@ impl Saver<'_> {
     }
 }
 
+/// 書いたものを、圧縮するスレッドへ渡す。
+struct Pipe(SyncSender<Vec<u8>>);
+
+impl Write for Pipe {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let stopped = |_| std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        self.0.send(bytes.to_vec()).map_err(stopped)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `make` が書くものを、作りながら別のスレッドで圧縮する。
+fn squeeze<W: Write + Seek + Send>(
+    mut zip: ZipWriter<W>,
+    make: impl FnOnce(&mut Pipe) -> Result<()>,
+) -> Result<ZipWriter<W>> {
+    std::thread::scope(|scope| {
+        // 圧縮が遅れたら、作るほうを待たせる。
+        let (send, wait) = sync_channel::<Vec<u8>>(16);
+        let work = scope.spawn(move || -> std::io::Result<ZipWriter<W>> {
+            for bytes in wait {
+                zip.write_all(&bytes)?;
+            }
+            Ok(zip)
+        });
+        let mut pipe = Pipe(send);
+        let made = make(&mut pipe);
+        drop(pipe);
+        let done = work.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        // 書き込みの失敗（空きがないなど）は、`make` には「閉じた」としか見えない。
+        let zip = done?;
+        made?;
+        Ok(zip)
+    })
+}
+
 /// `limit` の行より前にある、値のない行を書く。
 fn write_between<R: BufRead, W: Write>(
     sheet: &mut SheetWriter,
@@ -1211,7 +1261,7 @@ fn write_between<R: BufRead, W: Write>(
 
 /// 元のファイルの行を、今の行の番号で取り出す。
 struct Originals<'a, 'r, R> {
-    rows: Option<Rows<'r, R>>,
+    rows: Option<RowStream<'r, R>>,
     next: Option<(u32, RawRow)>,
     first: Option<usize>,
     layout: &'a Layout,
@@ -1253,6 +1303,20 @@ impl<R: BufRead> Originals<'_, '_, R> {
     }
 }
 
+fn push_number(out: &mut String, mut number: u32) {
+    let mut digits = [0; 10];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (number % 10) as u8;
+        number /= 10;
+        if number == 0 {
+            break;
+        }
+    }
+    out.extend(digits[at..].iter().map(|digit| char::from(*digit)));
+}
+
 struct SheetWriter<'a> {
     saver: &'a Saver<'a>,
     now: usize,
@@ -1262,6 +1326,8 @@ struct SheetWriter<'a> {
     spills: BTreeMap<Pos, Area>,
     shared: Shared,
     text: String,
+    /// 列の名前。左から順に、使った所まで。
+    letters: Vec<String>,
     /// 隠れている行。
     hidden: BTreeSet<u32>,
 }
@@ -1393,7 +1459,8 @@ impl SheetWriter<'_> {
     }
 
     fn blank(&mut self, at: Pos, style: u32) {
-        self.text += &format!("<c r=\"{at}\" s=\"{style}\"/>");
+        self.open(at, Some(style));
+        self.text += "/>";
     }
 
     /// 元のファイルにもあるセル。中身が同じなら、書いてあるとおりに残す。
@@ -1428,14 +1495,9 @@ impl SheetWriter<'_> {
         {
             *used = true;
         }
-        self.text += &format!("<c r=\"{at}\"");
-        if style != 0 {
-            self.text += &format!(" s=\"{style}\"");
-        }
-        if !old.kind.is_empty() {
-            self.text += &format!(" t=\"{}\"", old.kind);
-        }
-        self.text += &format!("{}>{inner}</c>", old.attributes);
+        self.start(at, style, &old.kind, &old.attributes);
+        self.text += inner;
+        self.text += "</c>";
     }
 
     fn old_formula(
@@ -1549,8 +1611,9 @@ impl SheetWriter<'_> {
                 )));
             }
             self.start(at, style, "inlineStr", "");
-            self.text +=
-                &format!("<is><t xml:space=\"preserve\">{}</t></is></c>", escape_text(text));
+            self.text += "<is><t xml:space=\"preserve\">";
+            push_text(&mut self.text, text);
+            self.text += "</t></is></c>";
             return Ok(());
         }
         self.result(at, style, "", "", &value)
@@ -1569,13 +1632,28 @@ impl SheetWriter<'_> {
         format!("「{sheet}」の {}{}", column_name(at.column), at.row)
     }
 
-    fn start(&mut self, at: Pos, style: u32, kind: &str, attributes: &str) {
-        self.text += &format!("<c r=\"{at}\"");
-        if style != 0 {
-            self.text += &format!(" s=\"{style}\"");
+    /// `<c` と、番地と書式の番号。
+    fn open(&mut self, at: Pos, style: Option<u32>) {
+        self.text += "<c r=\"";
+        while self.letters.len() < at.column as usize {
+            self.letters.push(column_name(self.letters.len() as u32 + 1));
         }
+        self.text += &self.letters[at.column as usize - 1];
+        push_number(&mut self.text, at.row);
+        self.text.push('"');
+        if let Some(style) = style {
+            self.text += " s=\"";
+            push_number(&mut self.text, style);
+            self.text.push('"');
+        }
+    }
+
+    fn start(&mut self, at: Pos, style: u32, kind: &str, attributes: &str) {
+        self.open(at, if style == 0 { None } else { Some(style) });
         if !kind.is_empty() {
-            self.text += &format!(" t=\"{kind}\"");
+            self.text += " t=\"";
+            self.text += kind;
+            self.text.push('"');
         }
         self.text += attributes;
         self.text.push('>');
@@ -1615,9 +1693,75 @@ impl SheetWriter<'_> {
         self.start(at, style, kind, attributes);
         self.text += formula;
         if !matches!(value, Value::Empty) {
-            self.text += &format!("<v>{text}</v>");
+            self.text += "<v>";
+            self.text += &text;
+            self.text += "</v>";
         }
         self.text += "</c>";
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error as IoError, ErrorKind as IoKind, SeekFrom};
+
+    use super::*;
+
+    /// `room` バイトまで書ける、空きの少ない入れ物。
+    struct Small {
+        at: u64,
+        room: u64,
+    }
+
+    impl Write for Small {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.at + bytes.len() as u64 > self.room {
+                return Err(IoError::from(IoKind::StorageFull));
+            }
+            self.at += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Small {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            match to {
+                SeekFrom::Start(at) => self.at = at,
+                SeekFrom::Current(by) => self.at = self.at.saturating_add_signed(by),
+                SeekFrom::End(_) => {}
+            }
+            Ok(self.at)
+        }
+    }
+
+    #[test]
+    fn the_real_reason_of_a_failed_write_is_told() {
+        let zip = || {
+            let mut zip = ZipWriter::new(Small { at: 0, room: 4096 });
+            zip.start_file("a", options()).unwrap();
+            zip
+        };
+        let mut seed = 1u32;
+        let failed = squeeze(zip(), |out| {
+            for _ in 0..4096 {
+                let noise: Vec<u8> = (0..1024)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 24) as u8
+                    })
+                    .collect();
+                out.write_all(&noise)?;
+            }
+            Ok(())
+        });
+        assert!(matches!(failed, Err(Error::Io(error)) if error.kind() == IoKind::StorageFull));
+        // 作るほうの失敗も、そのまま伝わる。
+        let failed = squeeze(zip(), |_| Err(Error::TooBig("大きい")));
+        assert!(matches!(failed, Err(Error::TooBig(_))));
     }
 }

@@ -1,12 +1,13 @@
 //! シートの中の、行とセルの並びを読む。
 
+use std::borrow::Cow;
 use std::io::BufRead;
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use table_editor_core::{ErrorKind, Pos, Value, date};
 
-use super::xml::{Element, attribute, local, raw, unescape};
+use super::xml::{Element, MAX_DEPTH, attribute, local, raw, unescape};
 use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, Default)]
@@ -28,7 +29,7 @@ pub struct RawRow {
 pub struct RawCell {
     pub at: Pos,
     pub style: u32,
-    pub kind: String,
+    pub kind: Cow<'static, str>,
     /// `r`・`s`・`t` 以外の属性。先頭に空白を含む。
     pub attributes: String,
     pub formula: Option<RawFormula>,
@@ -62,7 +63,7 @@ impl RawCell {
             return Ok(Value::Text(text.clone()));
         }
         let Some(value) = &self.value else { return Ok(Value::Empty) };
-        Ok(match self.kind.as_str() {
+        Ok(match &*self.kind {
             "s" => {
                 let text = value.trim().parse().ok().and_then(|index: usize| strings.get(index));
                 let text = text.ok_or_else(|| {
@@ -88,15 +89,26 @@ impl RawCell {
 
 /// `<sheetData>` の中を、1行ずつ読む。
 pub struct Rows<'a, R> {
-    reader: &'a mut Reader<R>,
+    pub(super) reader: &'a mut Reader<R>,
     buffer: Vec<u8>,
-    last: u32,
+    pub(super) last: u32,
     keep: bool,
+    /// 行の並びの一部だけか。終わりのタグがなくてよい。
+    part: bool,
+    /// 行を包む要素（`mc:AlternateContent` など）の深さ。
+    depth: usize,
+    /// 最後に読んだ行に、番号が書いてあったか。
+    pub(super) numbered: bool,
 }
 
 impl<'a, R: BufRead> Rows<'a, R> {
     pub fn new(reader: &'a mut Reader<R>, keep: bool) -> Self {
-        Self { reader, buffer: Vec::new(), last: 0, keep }
+        Self { reader, buffer: Vec::new(), last: 0, keep, part: false, depth: 0, numbered: true }
+    }
+
+    /// 切り出した行だけの文字を読む。`last` は、前の行の番号。
+    pub fn part(reader: &'a mut Reader<R>, last: u32, keep: bool) -> Self {
+        Self { last, part: true, ..Self::new(reader, keep) }
     }
 
     /// 次の行。`</sheetData>` まで読んだら `None`。
@@ -105,18 +117,21 @@ impl<'a, R: BufRead> Rows<'a, R> {
             self.buffer.clear();
             match self.reader.read_event_into(&mut self.buffer)? {
                 Event::Start(start) if start.local_name().as_ref() == "row" => {
-                    let mut row = read_row(&start, self.last)?;
+                    let mut row = read_row(&start, self.last, &mut self.numbered)?;
                     self.last = row.number;
                     self.read_cells(&mut row)?;
                     return Ok(Some(row));
                 }
                 Event::Empty(start) if start.local_name().as_ref() == "row" => {
-                    let row = read_row(&start, self.last)?;
+                    let row = read_row(&start, self.last, &mut self.numbered)?;
                     self.last = row.number;
                     return Ok(Some(row));
                 }
                 Event::End(end) if end.local_name().as_ref() == "sheetData" => return Ok(None),
+                Event::Eof if self.part && self.depth == 0 => return Ok(None),
                 Event::Eof => return Err(Error::Damaged("シートが途中で終わっています".into())),
+                Event::Start(_) => self.depth += 1,
+                Event::End(_) => self.depth = self.depth.saturating_sub(1),
                 _ => {}
             }
         }
@@ -179,6 +194,14 @@ impl<'a, R: BufRead> Rows<'a, R> {
                                 place = In::Value;
                             }
                         }
+                        "is" if !empty => {
+                            if self.keep {
+                                push_start(&mut cell.inner, start, false);
+                            }
+                            let text = self.read_inline(cell)?;
+                            cell.inline = Some(text);
+                            continue;
+                        }
                         name => {
                             let inline = name == "is";
                             let start = start.to_owned();
@@ -197,11 +220,7 @@ impl<'a, R: BufRead> Rows<'a, R> {
                         }
                     }
                     if self.keep {
-                        let close = if empty { "/>" } else { ">" };
-                        cell.inner.push('<');
-                        cell.inner.push_str(start.name().as_ref());
-                        cell.inner.push_str(start.attributes_raw());
-                        cell.inner.push_str(close);
+                        push_start(&mut cell.inner, start, empty);
                     }
                 }
                 Event::End(end) => {
@@ -216,6 +235,15 @@ impl<'a, R: BufRead> Rows<'a, R> {
                     }
                 }
                 Event::Eof => return Err(Error::Damaged("セルが途中で終わっています".into())),
+                // 数と番号は、ここを通る。
+                Event::Text(text) if place == In::Value => {
+                    if let Some(value) = &mut cell.value {
+                        value.push_str(text);
+                    }
+                    if self.keep {
+                        cell.inner.push_str(text);
+                    }
+                }
                 other => {
                     let Some(text) = raw(other) else { continue };
                     let target = match place {
@@ -238,9 +266,94 @@ impl<'a, R: BufRead> Rows<'a, R> {
             }
         }
     }
+
+    /// `<is>` の中の文字。`rich_text` と同じものを、要素を作らずに集める。
+    fn read_inline(&mut self, cell: &mut RawCell) -> Result<String> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum In {
+            Whole,
+            Run,
+            Text,
+            Other,
+        }
+        let mut open = vec![In::Whole];
+        let mut out = String::new();
+        // 書いてあるとおりの文字。`&amp;` などは、つながりが切れた所でまとめて戻す。
+        let mut written = String::new();
+        let flush = |written: &mut String, out: &mut String| {
+            if written.contains('&') {
+                out.push_str(&unescape(written));
+            } else {
+                out.push_str(written);
+            }
+            written.clear();
+        };
+        loop {
+            self.buffer.clear();
+            let event = self.reader.read_event_into(&mut self.buffer)?;
+            let here = open.last().copied().unwrap_or(In::Other);
+            match &event {
+                Event::Start(start) | Event::Empty(start) => {
+                    let empty = matches!(event, Event::Empty(_));
+                    flush(&mut written, &mut out);
+                    if self.keep {
+                        push_start(&mut cell.inner, start, empty);
+                    }
+                    if empty {
+                        continue;
+                    }
+                    if open.len() >= MAX_DEPTH {
+                        return Err(Error::Damaged("要素の入れ子が深すぎます".into()));
+                    }
+                    open.push(match (here, start.local_name().as_ref()) {
+                        (In::Whole | In::Run, "t") => In::Text,
+                        (In::Whole, "r") => In::Run,
+                        _ => In::Other,
+                    });
+                }
+                Event::End(end) => {
+                    flush(&mut written, &mut out);
+                    if self.keep {
+                        cell.inner.push_str("</");
+                        cell.inner.push_str(end.name().as_ref());
+                        cell.inner.push('>');
+                    }
+                    open.pop();
+                    if open.is_empty() {
+                        return Ok(if out.contains("_x") { unescape_control(&out) } else { out });
+                    }
+                }
+                Event::Eof => return Err(Error::Damaged("セルが途中で終わっています".into())),
+                other => {
+                    let Some(text) = raw(other) else { continue };
+                    if here == In::Text {
+                        match other {
+                            Event::Text(_) | Event::GeneralRef(_) => written.push_str(&text),
+                            Event::CData(data) => {
+                                flush(&mut written, &mut out);
+                                out.push_str(data);
+                            }
+                            _ => flush(&mut written, &mut out),
+                        }
+                    }
+                    if self.keep {
+                        cell.inner.push_str(&text);
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn read_row(start: &BytesStart, last: u32) -> Result<RawRow> {
+fn push_start(out: &mut String, start: &BytesStart, empty: bool) {
+    out.push('<');
+    out.push_str(start.name().as_ref());
+    out.push_str(start.attributes_raw());
+    out.push_str(if empty { "/>" } else { ">" });
+}
+
+fn read_row(start: &BytesStart, last: u32, numbered: &mut bool) -> Result<RawRow> {
+    *numbered = false;
     let mut row = RawRow { number: last + 1, ..RawRow::default() };
     let mut custom = false;
     let mut custom_height = false;
@@ -249,6 +362,7 @@ fn read_row(start: &BytesStart, last: u32) -> Result<RawRow> {
         let key = attribute.key.as_ref();
         match key {
             "r" => {
+                *numbered = true;
                 row.number = attribute
                     .value
                     .trim()
@@ -281,7 +395,7 @@ fn read_cell(start: &BytesStart, row: u32, last: u32) -> Result<RawCell> {
     let mut cell = RawCell {
         at: Pos::new(row, last + 1),
         style: 0,
-        kind: String::new(),
+        kind: Cow::Borrowed(""),
         attributes: String::new(),
         formula: None,
         value: None,
@@ -300,7 +414,14 @@ fn read_cell(start: &BytesStart, row: u32, last: u32) -> Result<RawCell> {
                     })?;
             }
             "s" => cell.style = attribute.value.parse().unwrap_or(0),
-            "t" => cell.kind = attribute.value.into_owned(),
+            "t" => {
+                // よくある種類では、文字を写さない。
+                let known = ["s", "inlineStr", "str", "n", "b", "e"];
+                cell.kind = match known.into_iter().find(|kind| *kind == attribute.value) {
+                    Some(kind) => Cow::Borrowed(kind),
+                    None => Cow::Owned(attribute.value.into_owned()),
+                };
+            }
             key => cell.attributes.push_str(&format!(" {key}=\"{}\"", attribute.value)),
         }
     }
@@ -371,6 +492,18 @@ pub fn unescape_control(text: &str) -> String {
 /// XML に書けない文字を `_x0001_` の形にし、`< & >` を置き換える。
 pub fn escape_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    push_text(&mut out, text);
+    out
+}
+
+/// `escape_text` の結果を `out` に足す。
+pub fn push_text(out: &mut String, text: &str) {
+    // ほとんどの文字は、そのまま書ける。U+FFFE と U+FFFF は 0xEF で始まる。
+    let plain = |byte: u8| byte >= b' ' && !matches!(byte, b'&' | b'<' | b'>' | b'_' | 0xEF);
+    if text.bytes().all(plain) {
+        out.push_str(text);
+        return;
+    }
     for (at, c) in text.char_indices() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -389,7 +522,6 @@ pub fn escape_text(text: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
 }
 
 /// 文字の一覧を読む。
