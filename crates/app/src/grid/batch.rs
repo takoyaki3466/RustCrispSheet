@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::input::{ColumnKind, Input, interpret};
-use table_editor_core::{Area, Book, Cell, Content, EditError, Value};
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::input::{ColumnKind, Input, interpret};
+use rust_crisp_sheet_core::{Area, Book, Cell, Content, EditError, Value};
 
 use crate::grid::tsv::{PasteBatch, parse_tsv};
 

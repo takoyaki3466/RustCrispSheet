@@ -5,16 +5,16 @@ mod common;
 use std::io::Cursor;
 
 use common::{part, sample, sample_with};
-use table_editor_core::condition::{
+use rust_crisp_sheet_core::condition::{
     self, Average, ColorScale, ColorStop, Compare, Condition, DataBar, Format, Rank, RuleKind,
     TextMatch, Threshold,
 };
-use table_editor_core::filter::{self, Filter, Join, NumberOp, TextOp};
-use table_editor_core::style::{Border, BorderKind, Color, Horizontal, StylePatch, Vertical};
-use table_editor_core::validation::{Kind, ListSource, Message, Rule, Severity};
-use table_editor_core::{Area, Axis, Book, Frozen, Pos, Value};
-use table_editor_io::Watch;
-use table_editor_io::xlsx::{Opened, Template, open, save};
+use rust_crisp_sheet_core::filter::{self, Filter, Join, NumberOp, TextOp};
+use rust_crisp_sheet_core::style::{Border, BorderKind, Color, Horizontal, StylePatch, Vertical};
+use rust_crisp_sheet_core::validation::{Kind, ListSource, Message, Rule, Severity};
+use rust_crisp_sheet_core::{Area, Axis, Book, Frozen, Pos, Value};
+use rust_crisp_sheet_io::Watch;
+use rust_crisp_sheet_io::xlsx::{Opened, Template, open, save};
 
 const SHEET: &str = "xl/worksheets/sheet1.xml";
 

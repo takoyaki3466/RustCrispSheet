@@ -3,8 +3,8 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use gpui::{Bounds, Pixels, Point, Rgba, point, px, rgb, size};
-use table_editor_core::figure::{Body, Figure, Picture, Shape, ShapeKind};
-use table_editor_core::style::{CellStyle, Color};
+use rust_crisp_sheet_core::figure::{Body, Figure, Picture, Shape, ShapeKind};
+use rust_crisp_sheet_core::style::{CellStyle, Color};
 
 use crate::grid::wrap::{cell_font, wrap_with_font};
 use crate::imaging::Shown;

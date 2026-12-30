@@ -5,10 +5,10 @@ mod common;
 use std::io::Cursor;
 
 use common::{part, sample};
-use table_editor_core::print::{Margins, PAGE_NUMBERS, PrintSetup, Scale};
-use table_editor_core::{Area, Axis, Book};
-use table_editor_io::Watch;
-use table_editor_io::xlsx::{Opened, Template, open, save};
+use rust_crisp_sheet_core::print::{Margins, PAGE_NUMBERS, PrintSetup, Scale};
+use rust_crisp_sheet_core::{Area, Axis, Book};
+use rust_crisp_sheet_io::Watch;
+use rust_crisp_sheet_io::xlsx::{Opened, Template, open, save};
 
 fn load(bytes: Vec<u8>) -> Opened {
     open(bytes.into(), &Watch::default()).unwrap()

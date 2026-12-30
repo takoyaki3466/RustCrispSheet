@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use gpui::{ClipboardItem, Context, PathPromptOptions, Window};
 
-use table_editor_io::csv::CsvChoice;
-use table_editor_io::{Document as FileDocument, Error, Watch};
+use rust_crisp_sheet_io::csv::CsvChoice;
+use rust_crisp_sheet_io::{Document as FileDocument, Error, Watch};
 
 use crate::backups;
 use crate::files::{self, FileJob, JobKind, SaveConsent, SaveOutcome, SaveQuestion};

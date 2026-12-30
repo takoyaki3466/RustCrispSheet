@@ -7,12 +7,12 @@ use gpui::{
     AnyElement, ClickEvent, Context, Entity, Focusable as _, FontWeight, Role, Window, div,
     prelude::*, px,
 };
-use table_editor_core::{Cell, Content, Pos, Value, date, format, merged};
-use table_editor_io::diff::Difference;
-use table_editor_io::journal::{Journal, Moves, Query, Record};
-use table_editor_io::side::Side;
-use table_editor_io::versions::{self, Version};
-use table_editor_io::{Error, Watch};
+use rust_crisp_sheet_core::{Cell, Content, Pos, Value, date, format, merged};
+use rust_crisp_sheet_io::diff::Difference;
+use rust_crisp_sheet_io::journal::{Journal, Moves, Query, Record};
+use rust_crisp_sheet_io::side::Side;
+use rust_crisp_sheet_io::versions::{self, Version};
+use rust_crisp_sheet_io::{Error, Watch};
 
 use crate::files::{FileJob, JobKind};
 use crate::grid::sections::{Group, Section};
@@ -265,7 +265,8 @@ impl Root {
                         .gap(px(4.))
                         .text_color(theme.sub)
                         .child(
-                            div().child("このフォルダに、隠しフォルダ .TableEditor を作ります。"),
+                            div()
+                                .child("このフォルダに、隠しフォルダ .RustCrispSheet を作ります。"),
                         )
                         .child(div().child("中には、セルの内容が入ります。")),
                 )

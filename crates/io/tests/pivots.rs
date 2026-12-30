@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use common::{names, part};
-use table_editor_core::pivot::{Field, Item, Measure, Part, Setup, Summary};
-use table_editor_core::{Book, Cell, Content, Pos, Value};
-use table_editor_io::Watch;
-use table_editor_io::xlsx::{Opened, Template, open, save};
+use rust_crisp_sheet_core::pivot::{Field, Item, Measure, Part, Setup, Summary};
+use rust_crisp_sheet_core::{Book, Cell, Content, Pos, Value};
+use rust_crisp_sheet_io::Watch;
+use rust_crisp_sheet_io::xlsx::{Opened, Template, open, save};
 
 fn load(bytes: Vec<u8>) -> Opened {
     open(bytes.into(), &Watch::default()).unwrap()
@@ -165,7 +165,7 @@ fn changed_and_removed_pivots_are_written() {
     let removed = book.pivots(2)[0].id;
     book.remove_pivot(2, removed).unwrap();
     book.type_text(0, at("D2"), "99999").unwrap();
-    book.insert(0, table_editor_core::Axis::Rows, 1, 3).unwrap();
+    book.insert(0, rust_crisp_sheet_core::Axis::Rows, 1, 3).unwrap();
     book.rename_sheet(0, "売上 '24").unwrap();
     book.change_pivot(1, 1, |setup| {
         setup.columns = vec![Field::new("日付", Part::Month)];
@@ -228,7 +228,7 @@ fn unusual_sources_survive() {
         lines.push((Pos::new(row, 2), Content::Number(f64::from(row)).into()));
     }
     book.set_cells(ledger, "表", lines).unwrap();
-    book.add_table(ledger, table_editor_core::Area::parse("A1:B6").unwrap(), true).unwrap();
+    book.add_table(ledger, rust_crisp_sheet_core::Area::parse("A1:B6").unwrap(), true).unwrap();
     let name = book.tables(ledger)[0].name.clone();
     let mut table = Setup::new(book.read_pivot_source(&name, 0).unwrap());
     table.rows = vec![Field::new("日付", Part::Year), Field::new("日付", Part::Month)];
@@ -257,7 +257,7 @@ fn moved_sources_and_broken_lines_in_headers_survive() {
     wanted.values = vec![Measure::new("地\n域", Summary::Count)];
     book.add_pivot(None, wanted).unwrap();
     let mut opened = load(write(&book, &blank()));
-    let source = table_editor_core::Area::parse("A1:E13").unwrap();
+    let source = rust_crisp_sheet_core::Area::parse("A1:E13").unwrap();
     opened.book.move_cells(0, source, 0, at("H20")).unwrap();
     let bytes = write(&opened.book, &opened.template);
     let mut again = load(bytes.clone()).book;

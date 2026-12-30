@@ -4,18 +4,18 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use table_editor::files::{self, SaveConsent, SaveOutcome};
-use table_editor::grid::batch::{MoveDir, PasteBuilder, PasteControl};
-use table_editor::grid::fill::autofill_target;
-use table_editor::grid::state::{
+use rust_crisp_sheet::files::{self, SaveConsent, SaveOutcome};
+use rust_crisp_sheet::grid::batch::{MoveDir, PasteBuilder, PasteControl};
+use rust_crisp_sheet::grid::fill::autofill_target;
+use rust_crisp_sheet::grid::state::{
     CloseAction, ClosePlan, CloseTarget, EditKey, EditKeyOutcome, EditOrigin, SummaryState,
     WorkspaceState,
 };
-use table_editor::grid::tsv::{encode_tsv, parse_tsv};
-use table_editor_core::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::{Area, ErrorKind, Value};
-use table_editor_io::csv::CsvChoice;
-use table_editor_io::{Document as FileDocument, Watch};
+use rust_crisp_sheet::grid::tsv::{encode_tsv, parse_tsv};
+use rust_crisp_sheet_core::address::{Axis, MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::{Area, ErrorKind, Value};
+use rust_crisp_sheet_io::csv::CsvChoice;
+use rust_crisp_sheet_io::{Document as FileDocument, Watch};
 
 #[test]
 fn japanese_ime_flow_keeps_first_char_and_ignores_composing_keys() {

@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::condition::{self, Bar, Evaluator, Resolved};
-use table_editor_core::style::{CellStyle, Color};
-use table_editor_core::{Area, Book, Content, Frozen, Value, format, pivot, table};
-use table_editor_io::Document as FileDocument;
-use table_editor_io::csv::CsvStyle;
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::condition::{self, Bar, Evaluator, Resolved};
+use rust_crisp_sheet_core::style::{CellStyle, Color};
+use rust_crisp_sheet_core::{Area, Book, Content, Frozen, Value, format, pivot, table};
+use rust_crisp_sheet_io::Document as FileDocument;
+use rust_crisp_sheet_io::csv::CsvStyle;
 
 use crate::files;
 use crate::grid::geometry::{ScrollState, SheetSizes};

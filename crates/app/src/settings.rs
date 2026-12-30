@@ -54,12 +54,12 @@ impl Settings {
     pub fn file_path() -> Option<PathBuf> {
         // テストでは、ふだんの設定と控えに触れない。
         if cfg!(test) {
-            let folder = format!("TableEditor-test-{}", std::process::id());
+            let folder = format!("RustCrispSheet-test-{}", std::process::id());
             return Some(std::env::temp_dir().join(folder).join("settings.txt"));
         }
         std::env::var_os("APPDATA")
             .filter(|dir| !dir.is_empty())
-            .map(|dir| PathBuf::from(dir).join("TableEditor").join("settings.txt"))
+            .map(|dir| PathBuf::from(dir).join("RustCrispSheet").join("settings.txt"))
     }
 
     /// 設定ファイルから読む。読めないときは既定値を返す。

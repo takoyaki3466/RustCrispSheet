@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::{Area, Book, Cell, Content, merged, refs};
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::{Area, Book, Cell, Content, merged, refs};
 
 /// Ctrl+D（下方向へコピー）。1行だけ選んだときは1つ上の行を写す。
 pub fn plan_fill_down(book: &Book, sheet: usize, area: Area) -> Vec<(Pos, Cell)> {
@@ -671,7 +671,7 @@ fn filter_grid(grid: Vec<Vec<Pos>>, exclude: &BTreeSet<Pos>) -> Vec<Vec<Pos>> {
 }
 
 fn column_origins_visible(
-    merges: &table_editor_core::style::Merges,
+    merges: &rust_crisp_sheet_core::style::Merges,
     r1: u32,
     r2: u32,
     col: u32,
@@ -696,7 +696,7 @@ fn column_origins_visible(
 }
 
 fn row_origins(
-    merges: &table_editor_core::style::Merges,
+    merges: &rust_crisp_sheet_core::style::Merges,
     row: u32,
     c1: u32,
     c2: u32,
@@ -721,7 +721,7 @@ fn row_origins(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table_editor_core::Value;
+    use rust_crisp_sheet_core::Value;
 
     #[test]
     fn fill_down_and_right_translate_formulas_and_single_row() {

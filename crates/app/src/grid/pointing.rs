@@ -2,10 +2,10 @@
 
 use std::ops::Range;
 
-use table_editor_core::address::Pos;
-use table_editor_core::entry::{self, Spot};
-use table_editor_core::refs::Shape;
-use table_editor_core::{Area, Book, Value};
+use rust_crisp_sheet_core::address::Pos;
+use rust_crisp_sheet_core::entry::{self, Spot};
+use rust_crisp_sheet_core::refs::Shape;
+use rust_crisp_sheet_core::{Area, Book, Value};
 
 use crate::grid::batch::{MoveDir, ctrl_jump, is_non_empty};
 use crate::grid::document::Selection;

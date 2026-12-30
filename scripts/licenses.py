@@ -27,7 +27,7 @@ def shipped(data: dict) -> list[dict]:
     """実行ファイルに入るものだけ（テストとビルド用を除く）。"""
     nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
     packages = {package["id"]: package for package in data["packages"]}
-    start = next(i for i, p in packages.items() if p["name"] == "table_editor")
+    start = next(i for i, p in packages.items() if p["name"] == "rust_crisp_sheet")
     seen, rest = set(), [start]
     while rest:
         at = rest.pop()
@@ -61,7 +61,7 @@ def main() -> int:
         if not found:
             missing.append(label)
     rule = "=" * 78
-    out = ["TableEditor が使うライブラリとライセンス", ""]
+    out = ["RustCrispSheet が使うライブラリとライセンス", ""]
     out += ["scripts/licenses.py が作ったファイル。手で直さない。", ""]
     out += lines
     if missing:

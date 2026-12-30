@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use table_editor_core::address::Pos;
-use table_editor_core::style::{Border, BorderKind, CellStyle, Horizontal, StylePatch};
-use table_editor_core::{
+use rust_crisp_sheet_core::address::Pos;
+use rust_crisp_sheet_core::style::{Border, BorderKind, CellStyle, Horizontal, StylePatch};
+use rust_crisp_sheet_core::{
     Area, ColumnKind, EditError, Frozen, MergeCellsError, SortExecError, filter, sort,
 };
 
@@ -188,7 +188,7 @@ impl WorkspaceState {
                             }
                             let pos = Pos::new(row, item.column);
                             if pos != area.first
-                                && item.cell.content != table_editor_core::Content::Empty
+                                && item.cell.content != rust_crisp_sheet_core::Content::Empty
                             {
                                 count += 1;
                             }
@@ -486,7 +486,7 @@ impl WorkspaceState {
                 Some(f) => {
                     let area = f.area();
                     let (used_rows, _) = b.size(sheet);
-                    let last = if area.last.row == table_editor_core::address::MAX_ROWS {
+                    let last = if area.last.row == rust_crisp_sheet_core::address::MAX_ROWS {
                         used_rows.max(area.first.row)
                     } else {
                         area.last.row
@@ -674,8 +674,8 @@ impl WorkspaceState {
 mod tests {
     use std::path::PathBuf;
 
-    use table_editor_core::style::{Color, Horizontal, Vertical};
-    use table_editor_core::{Value, find};
+    use rust_crisp_sheet_core::style::{Color, Horizontal, Vertical};
+    use rust_crisp_sheet_core::{Value, find};
 
     use super::*;
     use crate::grid::batch::MoveDir;
@@ -1076,8 +1076,9 @@ mod tests {
             ws.confirm_merge_cells(false).unwrap();
         }
         let column = |ws: &WorkspaceState, column| -> Vec<String> {
-            let shown =
-                |b: &table_editor_core::Book, row| b.value(0, Pos::new(row, column)).to_string();
+            let shown = |b: &rust_crisp_sheet_core::Book, row| {
+                b.value(0, Pos::new(row, column)).to_string()
+            };
             ws.doc().read_book(|b| (1..=4).map(|row| shown(b, row)).collect()).unwrap()
         };
         let whole = |ws: &mut WorkspaceState, active| {

@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::{Area, Frozen, Sizes};
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::{Area, Frozen, Sizes};
 
-pub use table_editor_core::sizes::{
+pub use rust_crisp_sheet_core::sizes::{
     DEFAULT_HEIGHT as DEFAULT_ROW_HEIGHT, DEFAULT_WIDTH as DEFAULT_COL_WIDTH,
 };
 pub const ROW_HEADER_WIDTH: f32 = 52.;
@@ -798,7 +798,7 @@ pub fn hit_test_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table_editor_core::Axis;
+    use rust_crisp_sheet_core::Axis;
 
     #[test]
     fn handles_million_rows_and_custom_sizes() {

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use table_editor_core::EditError;
+use rust_crisp_sheet_core::EditError;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

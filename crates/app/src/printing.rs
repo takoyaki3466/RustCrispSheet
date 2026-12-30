@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gpui::{App, Bounds, Pixels, Window, WindowAppearance, font, point, px, size};
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos, column_name};
-use table_editor_core::chart::Placement;
-use table_editor_core::figure::Body;
-use table_editor_core::print::{INCH, Lines, Page, Piece, PrintSetup, layout, sections};
-use table_editor_core::style::Horizontal;
-use table_editor_core::{Area, Book, Value};
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos, column_name};
+use rust_crisp_sheet_core::chart::Placement;
+use rust_crisp_sheet_core::figure::Body;
+use rust_crisp_sheet_core::print::{INCH, Lines, Page, Piece, PrintSetup, layout, sections};
+use rust_crisp_sheet_core::style::Horizontal;
+use rust_crisp_sheet_core::{Area, Book, Value};
 
 use crate::charts;
 use crate::grid::document::VisibleCache;
@@ -71,7 +71,7 @@ fn spilled(book: &Book, sheet: usize, rows: u32, column: u32) -> u32 {
 fn extent(book: &Book, sheet: usize) -> Option<Area> {
     let (mut rows, mut columns) = book.size(sheet);
     // 罫線か塗りのあるセルと、結合したセルも出す。
-    let blank = table_editor_core::style::Borders::default();
+    let blank = rust_crisp_sheet_core::style::Borders::default();
     for (at, style) in book.style(sheet).cell_styles() {
         if style.fill.is_some() || style.borders != blank {
             (rows, columns) = (rows.max(at.row), columns.max(at.column));
@@ -480,7 +480,7 @@ fn body_place(book: &Book, paper: &Paper) -> Bounds<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table_editor_core::style::{Color, StylePatch};
+    use rust_crisp_sheet_core::style::{Color, StylePatch};
 
     fn pages(book: &Book, what: What) -> Vec<Page> {
         let setup = Arc::new(book.print(0).clone());

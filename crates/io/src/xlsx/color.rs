@@ -1,6 +1,6 @@
 //! ファイルの中の色の書き方を、RGB に直す。
 
-use table_editor_core::style::Color;
+use rust_crisp_sheet_core::style::Color;
 
 use super::xml::{Document, Element};
 

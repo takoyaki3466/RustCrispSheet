@@ -5,9 +5,9 @@ mod common;
 use std::io::Cursor;
 
 use common::{dump, names, part, sample, sample_with};
-use table_editor_core::{Area, Axis, Book, Cell, Content, Pos, Value};
-use table_editor_io::xlsx::{Opened, Template, open, save};
-use table_editor_io::{Error, Watch};
+use rust_crisp_sheet_core::{Area, Axis, Book, Cell, Content, Pos, Value};
+use rust_crisp_sheet_io::xlsx::{Opened, Template, open, save};
+use rust_crisp_sheet_io::{Error, Watch};
 
 fn at(text: &str) -> Pos {
     Area::parse(text).unwrap().first

@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
-use table_editor_core::input::{Input, exact};
-use table_editor_core::load::SheetInput;
-use table_editor_core::{Book, Cell, Content, Pos};
+use rust_crisp_sheet_core::input::{Input, exact};
+use rust_crisp_sheet_core::load::SheetInput;
+use rust_crisp_sheet_core::{Book, Cell, Content, Pos};
 
 use crate::error::{Error, Result, Watch};
 use crate::text::Charset;
@@ -245,8 +245,8 @@ pub(crate) fn read(
             }
         }
     }
-    if rows > table_editor_core::address::MAX_ROWS
-        || columns > table_editor_core::address::MAX_COLUMNS
+    if rows > rust_crisp_sheet_core::address::MAX_ROWS
+        || columns > rust_crisp_sheet_core::address::MAX_COLUMNS
     {
         return Err(Error::TooBig("1,048,576 行、16,384 列まで"));
     }
@@ -463,8 +463,8 @@ fn compose(
     }
 }
 
-fn book_value(content: &Content) -> table_editor_core::Value {
-    use table_editor_core::Value;
+fn book_value(content: &Content) -> rust_crisp_sheet_core::Value {
+    use rust_crisp_sheet_core::Value;
     match content {
         Content::Empty | Content::Formula(_) => Value::Empty,
         Content::Number(number) => Value::Number(*number),
@@ -505,7 +505,7 @@ impl Lost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table_editor_core::{Axis, Value};
+    use rust_crisp_sheet_core::{Axis, Value};
 
     fn open(bytes: &[u8]) -> Loaded {
         read(bytes, "S", ',', CsvChoice::default(), &Watch::default()).unwrap()
@@ -592,7 +592,7 @@ mod tests {
         let mut loaded = open(b"a,b,\n1,2,\n");
         let book = &mut loaded.book;
         book.type_text(0, Pos::new(3, 1), "=A2+0.5").unwrap();
-        book.set_column_kind(0, 2, table_editor_core::ColumnKind::Date).unwrap();
+        book.set_column_kind(0, 2, rust_crisp_sheet_core::ColumnKind::Date).unwrap();
         book.type_text(0, Pos::new(3, 2), "2026/1/5").unwrap();
         book.insert(0, Axis::Rows, 2, 1).unwrap();
         assert_eq!(String::from_utf8(saved(&loaded)).unwrap(), "a,b,\n,,\n1,2,\n1.5,2026/01/05,\n");

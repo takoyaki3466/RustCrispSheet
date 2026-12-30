@@ -7,18 +7,18 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use table_editor_core::condition::{
+use rust_crisp_sheet_core::condition::{
     self, Average, ColorScale, ColorStop, Compare, Condition, DataBar, Rank, RuleKind, TextMatch,
     Threshold,
 };
-use table_editor_core::filter::{self, Filter, Join, NumberOp, TextOp};
-use table_editor_core::format::plain;
-use table_editor_core::refs::{quote_sheet, rewrite};
-use table_editor_core::style::CellStyle;
-use table_editor_core::validation::{
+use rust_crisp_sheet_core::filter::{self, Filter, Join, NumberOp, TextOp};
+use rust_crisp_sheet_core::format::plain;
+use rust_crisp_sheet_core::refs::{quote_sheet, rewrite};
+use rust_crisp_sheet_core::style::CellStyle;
+use rust_crisp_sheet_core::validation::{
     self, Entry, Kind, ListSource, Message, Severity, subtract_area,
 };
-use table_editor_core::{Area, Axis, Book, ColumnKind, Frozen, Pos, Sizes, Value, format};
+use rust_crisp_sheet_core::{Area, Axis, Book, ColumnKind, Frozen, Pos, Sizes, Value, format};
 
 use super::cells::unescape_control;
 use super::color::hex;
@@ -171,7 +171,7 @@ pub fn read_reference(text: &str, names: &[String]) -> Option<Reference> {
 /// 「$」の付いた参照。
 pub fn write_reference(sheet: Option<&str>, area: Area) -> String {
     let cell =
-        |at: Pos| format!("${}${}", table_editor_core::address::column_name(at.column), at.row);
+        |at: Pos| format!("${}${}", rust_crisp_sheet_core::address::column_name(at.column), at.row);
     let prefix = sheet.map_or(String::new(), |name| format!("{}!", quote_sheet(name)));
     if area.first == area.last {
         format!("{prefix}{}", cell(area.first))

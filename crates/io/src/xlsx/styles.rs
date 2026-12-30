@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use table_editor_core::condition::{self, Format};
-use table_editor_core::style::{
+use rust_crisp_sheet_core::condition::{self, Format};
+use rust_crisp_sheet_core::style::{
     Border, BorderKind, CellStyle, Color, DEFAULT_FONT, Horizontal, Vertical,
 };
 
@@ -383,7 +383,7 @@ fn list_mut<'a>(root: &'a mut Element, name: &str) -> &'a mut Element {
 struct Looks {
     fonts: Vec<CellStyle>,
     fills: Vec<Option<Color>>,
-    borders: Vec<table_editor_core::style::Borders>,
+    borders: Vec<rust_crisp_sheet_core::style::Borders>,
 }
 
 impl Looks {
@@ -398,7 +398,7 @@ impl Looks {
                         let side = names.into_iter().find_map(|name| border.child(name));
                         side.map_or(Border::NONE, |side| read_side(side, palette))
                     };
-                    table_editor_core::style::Borders {
+                    rust_crisp_sheet_core::style::Borders {
                         top: side(["top", "top"]),
                         bottom: side(["bottom", "bottom"]),
                         left: side(["left", "start"]),
@@ -739,7 +739,7 @@ mod tests {
             italic: true,
             fill: None,
             wrap: true,
-            borders: table_editor_core::style::Borders {
+            borders: rust_crisp_sheet_core::style::Borders {
                 bottom: Border::new(BorderKind::Thick, Some(Color::new(1, 2, 3))),
                 ..same.borders
             },

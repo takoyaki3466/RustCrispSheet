@@ -16,7 +16,7 @@ jobs:
       run:
         shell: bash
     env:
-      PACKAGES: -p table_editor_core -p table_editor_io -p table_editor_macros -p table_editor
+      PACKAGES: -p rust_crisp_sheet_core -p rust_crisp_sheet_io -p rust_crisp_sheet_macros -p rust_crisp_sheet
       PYTHONUTF8: "1"
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -29,5 +29,5 @@ jobs:
       - name: 下書きを作る
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 \
-            --draft --verify-tag --title "TableEditor ${GITHUB_REF_NAME#v}" \
+            --draft --verify-tag --title "RustCrispSheet ${GITHUB_REF_NAME#v}" \
             --notes-file docs/RELEASE_NOTES.md

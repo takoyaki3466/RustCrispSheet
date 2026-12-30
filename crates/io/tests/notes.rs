@@ -5,10 +5,10 @@ mod common;
 use std::io::Cursor;
 
 use common::{PARTS, names, pack, part, sample};
-use table_editor_core::note::Note;
-use table_editor_core::{Axis, Pos};
-use table_editor_io::Watch;
-use table_editor_io::xlsx::{Opened, open, save};
+use rust_crisp_sheet_core::note::Note;
+use rust_crisp_sheet_core::{Axis, Pos};
+use rust_crisp_sheet_io::Watch;
+use rust_crisp_sheet_io::xlsx::{Opened, open, save};
 
 fn load(bytes: Vec<u8>) -> Opened {
     open(bytes.into(), &Watch::default()).unwrap()
@@ -189,7 +189,7 @@ fn names_are_added_changed_and_removed() {
     let bytes = write(&opened);
     assert_eq!(defined(&bytes).len(), before.len() + 1);
     let mut again = load(bytes);
-    let list = |book: &table_editor_core::Book| -> Vec<(String, Option<usize>, String)> {
+    let list = |book: &rust_crisp_sheet_core::Book| -> Vec<(String, Option<usize>, String)> {
         let mut all: Vec<_> =
             book.name_list().into_iter().map(|n| (n.name, n.scope, n.refers)).collect();
         all.sort();

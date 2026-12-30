@@ -11,10 +11,10 @@ use gpui::{
     AnyElement, Context, Div, Focusable, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
     Pixels, Rgba, Role, ScrollHandle, Task, Window, div, point, prelude::*, px,
 };
-use table_editor_core::breakdown::{Shown, Told, tell};
-use table_editor_core::entry::Spot;
-use table_editor_core::unfold::{self, Unfolded, unfold};
-use table_editor_core::{Pos, Value};
+use rust_crisp_sheet_core::breakdown::{Shown, Told, tell};
+use rust_crisp_sheet_core::entry::Spot;
+use rust_crisp_sheet_core::unfold::{self, Unfolded, unfold};
+use rust_crisp_sheet_core::{Pos, Value};
 
 use crate::grid::state::EditOrigin;
 use crate::input::{Decor, Mark};

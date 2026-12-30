@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{AnyElement, ClickEvent, Context, FontWeight, Window, div, prelude::*, px};
-use table_editor_core::Pos;
-use table_editor_io::diff::Difference;
-use table_editor_io::merge::{Conflict, Pick};
-use table_editor_io::presence::{self, Person, Presence};
+use rust_crisp_sheet_core::Pos;
+use rust_crisp_sheet_io::diff::Difference;
+use rust_crisp_sheet_io::merge::{Conflict, Pick};
+use rust_crisp_sheet_io::presence::{self, Person, Presence};
 
 use crate::files::{SaveConsent, SaveQuestion};
 use crate::grid::sections::Section;
@@ -229,7 +229,7 @@ impl Root {
                 let asked = path.clone();
                 let task = cx
                     .background_executor()
-                    .spawn(async move { table_editor_io::file::is_free(&asked) });
+                    .spawn(async move { rust_crisp_sheet_io::file::is_free(&asked) });
                 let free = task.await;
                 let _ = this.update(cx, |root, cx| {
                     if let Some(waiting) = &mut root.sharing.waiting
@@ -303,7 +303,10 @@ impl Root {
             names.iter().position(|name| name == old)
         };
         let place = |sheet: usize, at: Pos| -> Option<(usize, Pos)> {
-            Some((now_at(sheet)?, table_editor_io::merge::place_after(&taken.moved, sheet, at)?))
+            Some((
+                now_at(sheet)?,
+                rust_crisp_sheet_io::merge::place_after(&taken.moved, sheet, at)?,
+            ))
         };
         // 相手がシートを足していれば、シートごとの表示の状態も並べ直す。
         let mut views = vec![crate::grid::document::SheetView::default(); names.len()];

@@ -1,8 +1,8 @@
 //! 折り返しのあるセルに、行の高さを合わせる。手で決めた高さと、結合したセルは変えない。
 
 use gpui::Window;
-use table_editor_core::address::MAX_COLUMNS;
-use table_editor_core::{Area, Book, Pos};
+use rust_crisp_sheet_core::address::MAX_COLUMNS;
+use rust_crisp_sheet_core::{Area, Book, Pos};
 
 use crate::grid::document::{CachedCell, Document};
 use crate::grid::style_ui::font_size_px;

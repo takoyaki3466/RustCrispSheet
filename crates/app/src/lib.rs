@@ -1,4 +1,4 @@
-//! TableEditor の画面。
+//! RustCrispSheet の画面。
 
 pub mod backups;
 pub mod charts;

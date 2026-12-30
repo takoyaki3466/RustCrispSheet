@@ -7,10 +7,10 @@ use std::sync::mpsc::{TrySendError, sync_channel};
 use std::time::Duration;
 
 use gpui::{AnyElement, Context, FontWeight, Role, Window, canvas, div, prelude::*, px};
-use table_editor_core::Area;
-use table_editor_core::print::{Margins, PAGE_NUMBERS, PAPERS, PrintSetup, Scale};
+use rust_crisp_sheet_core::Area;
+use rust_crisp_sheet_core::print::{Margins, PAGE_NUMBERS, PAPERS, PrintSetup, Scale};
 
-use table_editor_io::Error;
+use rust_crisp_sheet_io::Error;
 
 use crate::files;
 use crate::log;

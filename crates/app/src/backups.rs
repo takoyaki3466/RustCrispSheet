@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use table_editor_io::backup::{Backups, Found, Slot};
-use table_editor_io::{Document, Error, Result, Watch};
+use rust_crisp_sheet_io::backup::{Backups, Found, Slot};
+use rust_crisp_sheet_io::{Document, Error, Result, Watch};
 
 /// 変わったブックがないかを調べる間隔。
 pub const INTERVAL: Duration = Duration::from_secs(10);
@@ -129,7 +129,7 @@ pub fn ago(at: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use table_editor_core::{Pos, Value};
+    use rust_crisp_sheet_core::{Pos, Value};
 
     use super::*;
 

@@ -2,9 +2,9 @@
 
 use std::collections::HashSet;
 
-use table_editor_core::{Area, Axis, Layout, Pos};
+use rust_crisp_sheet_core::{Area, Axis, Layout, Pos};
 
-use table_editor_core::structured::areas;
+use rust_crisp_sheet_core::structured::areas;
 
 use super::formula::{TableRef, rename_columns, rename_tables, repair_tables};
 use super::xml::{Element, Node};

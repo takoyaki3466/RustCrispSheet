@@ -1,8 +1,8 @@
 //! コマンド検索（Ctrl+K）の一覧・ひらがな/別名検索・実行可否と理由（GPUI 非依存）。
 
-use table_editor_core::Frozen;
-use table_editor_core::address::Pos;
-use table_editor_core::figure::ShapeKind;
+use rust_crisp_sheet_core::Frozen;
+use rust_crisp_sheet_core::address::Pos;
+use rust_crisp_sheet_core::figure::ShapeKind;
 
 /// 実行できるすべてのコマンド。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

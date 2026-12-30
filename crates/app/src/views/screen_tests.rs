@@ -9,8 +9,8 @@ use gpui::{
     AnyWindowHandle, App, AsyncApp, Entity, Keystroke, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PlatformInput, Window, point, px, size,
 };
-use table_editor_core::address::Pos;
-use table_editor_core::{Area, Value, sort};
+use rust_crisp_sheet_core::address::Pos;
+use rust_crisp_sheet_core::{Area, Value, sort};
 
 use super::history::VersionUse;
 use super::{EDGE, HEADER, PANEL, RAIL, Root};
@@ -888,7 +888,7 @@ fn lines_in_a_cell(s: &mut Screen) {
     // 列を狭めると折り返しが増え、行が高くなる。
     s.with(|root, cx| {
         root.workspace.doc_mut().sheet_view_mut().sizes.set_col_width(1, 24.);
-        root.workspace.commit_sizes(table_editor_core::Axis::Columns).unwrap();
+        root.workspace.commit_sizes(rust_crisp_sheet_core::Axis::Columns).unwrap();
         cx.notify();
     });
     s.draw();
@@ -896,7 +896,7 @@ fn lines_in_a_cell(s: &mut Screen) {
     // 手で決めた高さは変えない。
     s.with(|root, cx| {
         root.workspace.doc_mut().sheet_view_mut().sizes.set_row_height(1, 30.);
-        root.workspace.commit_sizes(table_editor_core::Axis::Rows).unwrap();
+        root.workspace.commit_sizes(rust_crisp_sheet_core::Axis::Rows).unwrap();
         cx.notify();
     });
     s.draw();
@@ -969,8 +969,8 @@ fn heights_are_kept(s: &mut Screen) {
         let sheet = doc.active_sheet;
         doc.write_book(|book| {
             let wrap =
-                table_editor_core::style::StylePatch { wrap: Some(true), ..Default::default() };
-            let area = |text| table_editor_core::Area::parse(text).unwrap();
+                rust_crisp_sheet_core::style::StylePatch { wrap: Some(true), ..Default::default() };
+            let area = |text| rust_crisp_sheet_core::Area::parse(text).unwrap();
             book.apply_style(sheet, area("A1:C1"), &wrap).unwrap();
             book.merge_cells(sheet, area("A1:B1")).unwrap();
             let mut sizes = book.sizes(sheet).clone();
@@ -1049,7 +1049,7 @@ fn functions_and_suggestions_work_on_the_screen() {
         );
         s.keys("enter");
         assert_eq!(s.cell(), Pos::new(5, 2));
-        assert_eq!(b4_value(s), table_editor_core::Value::Number(60.));
+        assert_eq!(b4_value(s), rust_crisp_sheet_core::Value::Number(60.));
 
         // 矢印なしの Enter は、候補が出ていても打った文字をそのまま確定して移動する。
         s.with(|root, cx| {
@@ -1092,7 +1092,7 @@ fn functions_and_suggestions_work_on_the_screen() {
         s.keys("= down up enter");
         assert!(!s.with(|root, _| root.workspace.is_editing()));
         assert_eq!(s.cell(), Pos::new(5, 2));
-        assert_eq!(b4_value(s), table_editor_core::Value::Number(60.));
+        assert_eq!(b4_value(s), rust_crisp_sheet_core::Value::Number(60.));
 
         // 引数の案内が、いま打っている引数（文字列中の「,」を除外）を指す。数式バーでも働く。
         s.with(|root, cx| {
@@ -1167,7 +1167,7 @@ fn functions_and_suggestions_work_on_the_screen() {
                 .is_some_and(|e| e.text.to_ascii_uppercase().starts_with("=SUM("))
         }));
         s.keys("enter");
-        assert_eq!(b4_value(s), table_editor_core::Value::Number(60.));
+        assert_eq!(b4_value(s), rust_crisp_sheet_core::Value::Number(60.));
     });
 }
 
@@ -1217,7 +1217,9 @@ fn history_and_versions_work_on_the_screen() {
         // 2回目の保存では、確かめない。保存した後に足した行の分も、場所を直して移る。
         s.with(|root, cx| {
             let doc = root.workspace.doc_mut();
-            doc.write_book(|b| b.insert(0, table_editor_core::Axis::Rows, 1, 1)).unwrap().unwrap();
+            doc.write_book(|b| b.insert(0, rust_crisp_sheet_core::Axis::Rows, 1, 1))
+                .unwrap()
+                .unwrap();
             root.workspace.select_cell(Pos::new(5, 5), false);
             cx.notify();
         });
@@ -1286,9 +1288,9 @@ fn s_text(root: &Root) -> String {
 fn sharing_a_file_works_on_the_screen() {
     use std::os::windows::fs::OpenOptionsExt;
 
-    use table_editor_io::merge::Pick;
-    use table_editor_io::presence::Presence;
-    use table_editor_io::side::Side;
+    use rust_crisp_sheet_io::merge::Pick;
+    use rust_crisp_sheet_io::presence::Presence;
+    use rust_crisp_sheet_io::side::Side;
 
     let folder = std::env::temp_dir().join(format!("te-screen-share-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
@@ -1647,10 +1649,10 @@ fn printing_shows_and_makes_a_pdf() {
     });
 }
 
-fn sample_to_print(book: &mut table_editor_core::Book) {
-    use table_editor_core::chart::ChartKind;
-    use table_editor_core::print::{PAGE_NUMBERS, PrintSetup};
-    use table_editor_core::style::{Border, BorderKind, Color, StylePatch};
+fn sample_to_print(book: &mut rust_crisp_sheet_core::Book) {
+    use rust_crisp_sheet_core::chart::ChartKind;
+    use rust_crisp_sheet_core::print::{PAGE_NUMBERS, PrintSetup};
+    use rust_crisp_sheet_core::style::{Border, BorderKind, Color, StylePatch};
     let mut inputs = vec![(Pos::new(1, 1), "2026年度 売上の一覧（部門ごと）".to_owned())];
     for (i, name) in ["日付", "部門", "担当", "数量", "金額", "備考"].iter().enumerate()
     {
@@ -1705,15 +1707,15 @@ fn sample_to_print(book: &mut table_editor_core::Book) {
     book.set_print(0, setup).unwrap();
     let data = area(3, 4, 12, 5);
     let mut chart =
-        table_editor_core::chart::suggest(book, 0, data, ChartKind::Column(Default::default()));
+        rust_crisp_sheet_core::chart::suggest(book, 0, data, ChartKind::Column(Default::default()));
     chart.placement.anchor = Pos::new(84, 1);
     book.add_chart(chart).unwrap();
     add_figures(book, 104);
 }
 
 /// `row` から下に、画像と、すべての種類の図形を置く。
-fn add_figures(book: &mut table_editor_core::Book, row: u32) {
-    use table_editor_core::figure::{Body, Picture, Shape, ShapeKind, placed};
+fn add_figures(book: &mut rust_crisp_sheet_core::Book, row: u32) {
+    use rust_crisp_sheet_core::figure::{Body, Picture, Shape, ShapeKind, placed};
     for (i, kind) in super::figures::SHAPES.into_iter().enumerate() {
         let mut shape = Shape::new(kind);
         if !kind.is_line() {
@@ -1731,7 +1733,7 @@ fn add_figures(book: &mut table_editor_core::Book, row: u32) {
 /// 図形と画像を、マウスとキーで置き、動かし、直し、消す。
 #[test]
 fn figures_are_placed_moved_and_written() {
-    use table_editor_core::figure::{Body, Figure, ShapeKind};
+    use rust_crisp_sheet_core::figure::{Body, Figure, ShapeKind};
     on_screen_waiting(1100., 760., async |s: &mut Screen| {
         fn all(s: &mut Screen) -> Vec<Figure> {
             s.with(|root, _| root.workspace.doc().read_book(|b| b.figures(0).to_vec()).unwrap())
@@ -1856,8 +1858,8 @@ fn figures_are_placed_moved_and_written() {
 }
 
 /// 地域・品名・日付・売上の、小さな表。
-fn sales(book: &mut table_editor_core::Book) -> Result<(), table_editor_core::EditError> {
-    use table_editor_core::{Cell, Content};
+fn sales(book: &mut rust_crisp_sheet_core::Book) -> Result<(), rust_crisp_sheet_core::EditError> {
+    use rust_crisp_sheet_core::{Cell, Content};
     let text = |text: &str| Cell::from(Content::Text(text.to_owned()));
     let mut cells: Vec<(Pos, Cell)> = Vec::new();
     for (column, name) in (1..).zip(["地域", "品名", "日付", "売上"]) {

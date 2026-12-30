@@ -1,4 +1,4 @@
-//! 履歴と版を置く隠しフォルダ `.TableEditor`（N5・N7）。
+//! 履歴と版を置く隠しフォルダ `.RustCrispSheet`（N5・N7）。
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::{Error, Result};
 
 /// 隠しフォルダの名前。
-pub const NAME: &str = ".TableEditor";
+pub const NAME: &str = ".RustCrispSheet";
 
 /// 表ごとのフォルダ名の長さの上限（バイト）。
 const MAX_NAME_BYTES: usize = 120;
@@ -34,13 +34,13 @@ impl Side {
         Ok(Self { folder })
     }
 
-    /// この表のための、`.TableEditor` の中のフォルダ。
+    /// この表のための、`.RustCrispSheet` の中のフォルダ。
     pub fn folder(&self) -> &Path {
         &self.folder
     }
 }
 
-/// `.TableEditor` と、その中の表ごとのフォルダの場所。
+/// `.RustCrispSheet` と、その中の表ごとのフォルダの場所。
 fn resolve(file: &Path) -> Option<(PathBuf, PathBuf)> {
     let raw = file.file_name()?.to_string_lossy();
     let name = safe_folder_name(&raw)?;
@@ -52,7 +52,7 @@ fn resolve(file: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((root, folder))
 }
 
-/// 表のファイル名から、`.TableEditor` の中だけで安全に使えるフォルダ名を作る。
+/// 表のファイル名から、`.RustCrispSheet` の中だけで安全に使えるフォルダ名を作る。
 /// 大文字と小文字だけが違う名前は、同じフォルダになる。
 fn safe_folder_name(raw: &str) -> Option<String> {
     if raw.is_empty() {
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(created, again);
         assert_eq!(Side::find(&lower), Some(created));
 
-        // 別のファイルも .TableEditor があれば find できるが、フォルダはまだ作らない。
+        // 別のファイルも .RustCrispSheet があれば find できるが、フォルダはまだ作らない。
         let other = dir.0.join("other.csv");
         let found = Side::find(&other).unwrap();
         assert!(!found.folder().exists());

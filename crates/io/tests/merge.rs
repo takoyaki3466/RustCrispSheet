@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use table_editor_core::layout::Structure;
-use table_editor_core::style::StylePatch;
-use table_editor_core::{Area, Axis, Book, Content, Frozen, Pos, Value};
-use table_editor_io::csv::CsvChoice;
-use table_editor_io::merge::{Conflict, Merged, Pick, place_after};
-use table_editor_io::{Document, Error, Watch};
+use rust_crisp_sheet_core::layout::Structure;
+use rust_crisp_sheet_core::style::StylePatch;
+use rust_crisp_sheet_core::{Area, Axis, Book, Content, Frozen, Pos, Value};
+use rust_crisp_sheet_io::csv::CsvChoice;
+use rust_crisp_sheet_io::merge::{Conflict, Merged, Pick, place_after};
+use rust_crisp_sheet_io::{Document, Error, Watch};
 
 struct Folder(PathBuf);
 

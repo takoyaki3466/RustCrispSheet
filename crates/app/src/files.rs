@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use table_editor_io::diff::Difference;
-use table_editor_io::merge::{Conflict, Pick};
-use table_editor_io::{Document, Error, Result, Watch};
+use rust_crisp_sheet_io::diff::Difference;
+use rust_crisp_sheet_io::merge::{Conflict, Pick};
+use rust_crisp_sheet_io::{Document, Error, Result, Watch};
 
 /// 保存する前に、利用者に確かめること。
 #[derive(Clone, Debug, PartialEq)]
@@ -164,10 +164,10 @@ pub fn suggested_save_name(current: Option<&Path>, title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use table_editor_core::Pos;
-    use table_editor_core::style::StylePatch;
-    use table_editor_core::{Area, Value};
-    use table_editor_io::csv::CsvChoice;
+    use rust_crisp_sheet_core::Pos;
+    use rust_crisp_sheet_core::style::StylePatch;
+    use rust_crisp_sheet_core::{Area, Value};
+    use rust_crisp_sheet_io::csv::CsvChoice;
 
     use super::*;
 

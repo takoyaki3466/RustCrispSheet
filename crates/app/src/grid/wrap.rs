@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use gpui::{Font, FontStyle, FontWeight, Pixels, SharedString, TextRun, Window, px};
-use table_editor_core::style::CellStyle;
+use rust_crisp_sheet_core::style::CellStyle;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::grid::style_ui::resolve_font_family;

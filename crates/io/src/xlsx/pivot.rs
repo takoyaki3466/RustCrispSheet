@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use table_editor_core::pivot::{
+use rust_crisp_sheet_core::pivot::{
     Field, Item, Items, LineKind, Measure, Part, Pivot, Report, Setup, Source, Summary,
 };
-use table_editor_core::{Area, Book, ErrorKind};
+use rust_crisp_sheet_core::{Area, Book, ErrorKind};
 
 use super::styles::Styles;
 use super::xml::{Element, Node};
@@ -330,7 +330,7 @@ fn item_of(columns: &[&Element], index: usize, x: u32) -> Option<Option<Item>> {
         "s" => Item::Text(super::cells::unescape_control(&value)),
         "n" => Item::Number(value.parse().ok()?),
         "b" => Item::Bool(matches!(value.as_str(), "1" | "true")),
-        "d" => Item::Number(table_editor_core::date::parse_iso(&value)?),
+        "d" => Item::Number(rust_crisp_sheet_core::date::parse_iso(&value)?),
         "e" => Item::Error(ErrorKind::try_parse(&value)?),
         _ => return None,
     }))
@@ -360,16 +360,16 @@ fn day_after(serial: f64) -> f64 {
 }
 
 fn day(serial: f64) -> String {
-    let (year, month, day) = table_editor_core::date::parts(serial).unwrap_or((1900, 1, 1));
+    let (year, month, day) = rust_crisp_sheet_core::date::parts(serial).unwrap_or((1900, 1, 1));
     let seconds = ((serial - serial.floor()) * 86_400.).round().min(86_399.) as u32;
     let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
 }
 
 fn is_date(items: &Items) -> bool {
-    let known = items.format.as_deref().is_some_and(table_editor_core::format::is_date);
+    let known = items.format.as_deref().is_some_and(rust_crisp_sheet_core::format::is_date);
     let fits = |item: &Item| match item {
-        Item::Number(number) => table_editor_core::date::parts(*number).is_some(),
+        Item::Number(number) => rust_crisp_sheet_core::date::parts(*number).is_some(),
         _ => true,
     };
     known && items.all.iter().all(fits)
@@ -455,7 +455,7 @@ fn group(items: &Items, part: Part, base: usize, parent: Option<usize>) -> Eleme
     range.set_attr("startDate", Some(&day(start)));
     range.set_attr("endDate", Some(&day(end)));
     let edge = |serial: f64| {
-        let (year, month, day) = table_editor_core::date::parts(serial).unwrap_or((1900, 1, 1));
+        let (year, month, day) = rust_crisp_sheet_core::date::parts(serial).unwrap_or((1900, 1, 1));
         format!("{year}/{month}/{day}")
     };
     let first = match items.all.contains(&Item::Blank) {
@@ -482,7 +482,8 @@ fn group_items(items: &Items, part: Part) -> Vec<Item> {
         return (1..=12).map(Item::Month).collect();
     }
     let (low, high) = items.range.unwrap_or((1., 1.));
-    let year = |serial: f64| table_editor_core::date::parts(serial).map_or(1900, |(year, ..)| year);
+    let year =
+        |serial: f64| rust_crisp_sheet_core::date::parts(serial).map_or(1900, |(year, ..)| year);
     (year(low)..=year(high)).map(Item::Year).collect()
 }
 
@@ -591,7 +592,7 @@ pub fn new_cache(setup: &Setup, report: &Report, main: &str) -> Option<Element> 
 
 /// 前の行（か列）と同じ項目を省いた書き方。
 fn lines(
-    lines: &[table_editor_core::pivot::Line],
+    lines: &[rust_crisp_sheet_core::pivot::Line],
     several: bool,
     in_columns: bool,
 ) -> Vec<Element> {

@@ -100,9 +100,9 @@ fn main() {
     let path = sample(&folder);
 
     gpui_platform::application().run(move |cx| {
-        table_editor::input::bind_keys(cx);
-        table_editor::grid::bind_keys(cx);
-        let opening = table_editor::views::open_window(Some(path), false, cx);
+        rust_crisp_sheet::input::bind_keys(cx);
+        rust_crisp_sheet::grid::bind_keys(cx);
+        let opening = rust_crisp_sheet::views::open_window(Some(path), false, cx);
         cx.spawn(async move |cx| {
             let window = opening.await.expect("窓を作れない");
             let mut s = Screen { window: window.into(), cx: cx.clone(), times: Vec::new() };

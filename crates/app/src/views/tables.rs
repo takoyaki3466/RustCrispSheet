@@ -3,10 +3,10 @@
 use gpui::{
     AnyElement, ClickEvent, Context, Focusable, IntoElement, Role, Window, div, prelude::*, px,
 };
-use table_editor_core::address::{Pos, column_name};
-use table_editor_core::style::Color;
-use table_editor_core::table::{Table, Total, look};
-use table_editor_core::{Area, EditError};
+use rust_crisp_sheet_core::address::{Pos, column_name};
+use rust_crisp_sheet_core::style::Color;
+use rust_crisp_sheet_core::table::{Table, Total, look};
+use rust_crisp_sheet_core::{Area, EditError};
 
 use crate::grid::m4::{detect_table_area, infer_has_header};
 use crate::grid::sections::Group;
@@ -40,7 +40,7 @@ impl Root {
 
     fn change_table(
         &mut self,
-        change: impl FnOnce(&mut table_editor_core::Book, usize) -> Result<(), EditError>,
+        change: impl FnOnce(&mut rust_crisp_sheet_core::Book, usize) -> Result<(), EditError>,
         cx: &mut Context<Self>,
     ) -> bool {
         let sheet = self.workspace.doc().active_sheet;
@@ -71,7 +71,7 @@ impl Root {
                     let first = area.first.row;
                     header |= (area.first.column..=area.last.column).all(|column| {
                         let value = book.value(sheet, Pos::new(first, column));
-                        matches!(value, table_editor_core::Value::Text(_))
+                        matches!(value, rust_crisp_sheet_core::Value::Text(_))
                     });
                     book.add_table(sheet, area, header).map(drop)
                 },

@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use table_editor_core::chart::Chart;
-use table_editor_core::figure::Picture;
-use table_editor_core::load::{FormulaInput, Name, SheetInput, Target};
-use table_editor_core::refs::{rewrite, translate};
-use table_editor_core::style::{CellStyle, Merges, StyleSheet};
-use table_editor_core::table::Table as ShownTable;
-use table_editor_core::{
+use rust_crisp_sheet_core::chart::Chart;
+use rust_crisp_sheet_core::figure::Picture;
+use rust_crisp_sheet_core::load::{FormulaInput, Name, SheetInput, Target};
+use rust_crisp_sheet_core::refs::{rewrite, translate};
+use rust_crisp_sheet_core::style::{CellStyle, Merges, StyleSheet};
+use rust_crisp_sheet_core::table::Table as ShownTable;
+use rust_crisp_sheet_core::{
     Area, Axis, Book, Cell, ChartId, ColumnKind, Pos, SheetExtras, Sizes, Value, validation,
 };
 

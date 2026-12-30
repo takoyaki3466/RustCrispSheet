@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use table_editor_core::{Axis, Book, Cell, Content, Pos, Value};
+use rust_crisp_sheet_core::{Axis, Book, Cell, Content, Pos, Value};
 
 const ROWS: u32 = 100_000;
 

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::{Area, Book, Value, filter, find, sort};
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::{Area, Book, Value, filter, find, sort};
 
 use crate::grid::geometry::HiddenIndex;
 
@@ -633,7 +633,7 @@ pub fn plan_number_format(
     sheet: usize,
     area: Area,
     format_str: Option<&str>,
-) -> Vec<(Pos, table_editor_core::Cell)> {
+) -> Vec<(Pos, rust_crisp_sheet_core::Cell)> {
     let (used_rows, used_cols) = book.size(sheet);
     let r1 = area.first.row.clamp(1, MAX_ROWS);
     let r2 = if area.last.row == MAX_ROWS {

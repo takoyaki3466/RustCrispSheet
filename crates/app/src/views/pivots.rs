@@ -8,11 +8,11 @@ use gpui::{
     AnyElement, ClickEvent, Context, Focusable, Role, Stateful, Task, Toggled, Window, div,
     prelude::*, px,
 };
-use table_editor_core::address::{MAX_COLUMNS, Pos};
-use table_editor_core::pivot::{
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, Pos};
+use rust_crisp_sheet_core::pivot::{
     Field, Header, Item, Items, Measure, Part, Pivot, Report, Setup, State, Summary,
 };
-use table_editor_core::{Area, Book};
+use rust_crisp_sheet_core::{Area, Book};
 
 use crate::grid::m4::detect_table_area;
 use crate::grid::sections::{Group, Section};
@@ -304,7 +304,7 @@ impl Root {
                                 last: Pos::new(rows.max(1), columns.max(1)),
                             };
                         }
-                        Book::pivot_source_text(&table_editor_core::pivot::Source::Area {
+                        Book::pivot_source_text(&rust_crisp_sheet_core::pivot::Source::Area {
                             sheet: name,
                             area,
                         })
@@ -988,7 +988,7 @@ fn check_row(
 
 #[cfg(test)]
 mod tests {
-    use table_editor_core::pivot::Source;
+    use rust_crisp_sheet_core::pivot::Source;
 
     use super::*;
 

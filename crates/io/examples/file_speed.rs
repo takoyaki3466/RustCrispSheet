@@ -4,8 +4,8 @@
 use std::path::Path;
 use std::time::Instant;
 
-use table_editor_core::Pos;
-use table_editor_io::{Document, Watch, csv::CsvChoice};
+use rust_crisp_sheet_core::Pos;
+use rust_crisp_sheet_io::{Document, Watch, csv::CsvChoice};
 
 fn main() {
     let folder = std::env::args().nth(1).expect("作業用のフォルダを指定してください");

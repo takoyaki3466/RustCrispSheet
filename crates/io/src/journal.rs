@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use table_editor_core::load::{FormulaInput, SheetInput};
-use table_editor_core::track::Change;
-use table_editor_core::{Axis, Book, Cell, Content, ErrorKind, Kept, Pos, Structure, Value};
+use rust_crisp_sheet_core::load::{FormulaInput, SheetInput};
+use rust_crisp_sheet_core::track::Change;
+use rust_crisp_sheet_core::{Axis, Book, Cell, Content, ErrorKind, Kept, Pos, Structure, Value};
 
 use crate::diff::Difference;
 use crate::error::Result;

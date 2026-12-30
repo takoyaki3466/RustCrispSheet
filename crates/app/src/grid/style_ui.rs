@@ -3,15 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use table_editor_core::Area;
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::style::{CellStyle, Color, Horizontal, Merges};
+use rust_crisp_sheet_core::Area;
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::style::{CellStyle, Color, Horizontal, Merges};
 
 use crate::grid::batch::MoveDir;
 use crate::grid::document::{CachedCell, CellKind, Selection};
 
 /// 既定の書体名（core の CellStyle::default() と同じ）。
-pub const CORE_DEFAULT_FONT: &str = table_editor_core::style::DEFAULT_FONT;
+pub const CORE_DEFAULT_FONT: &str = rust_crisp_sheet_core::style::DEFAULT_FONT;
 /// 画面の標準書体（AppleStyle.md に従う）。
 pub const UI_DEFAULT_FONT: &str = "Yu Gothic UI";
 
@@ -383,7 +383,7 @@ pub fn step_arrow_target(base: Pos, dir: MoveDir, merges: &Merges, hidden: &BTre
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table_editor_core::style::StylePatch;
+    use rust_crisp_sheet_core::style::StylePatch;
 
     #[test]
     fn dark_text_becomes_readable_and_numbers_round_to_fit() {

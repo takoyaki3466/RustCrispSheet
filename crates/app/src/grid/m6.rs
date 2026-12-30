@@ -1,9 +1,9 @@
 //! M6 の状態機械（グラフの挿入・選択・移動・大きさの変更・編集・削除）。GPUI に依存しない。
 
-use table_editor_core::chart::{
+use rust_crisp_sheet_core::chart::{
     self, AxisSpec, Chart, ChartData, ChartKind, LegendPosition, Placement, SeriesName, StackMode,
 };
-use table_editor_core::{Area, ChartId, EditError, Frozen, Pos, format};
+use rust_crisp_sheet_core::{Area, ChartId, EditError, Frozen, Pos, format};
 
 use crate::grid::document::Document;
 use crate::grid::geometry::{
@@ -227,8 +227,8 @@ fn text(field: &str) -> Option<String> {
 
 fn limit(field: &str) -> Result<Option<f64>, String> {
     let Some(text) = text(field) else { return Ok(None) };
-    match table_editor_core::input::interpret(&text, table_editor_core::ColumnKind::Auto) {
-        table_editor_core::input::Input::Number { value, .. } => Ok(Some(value)),
+    match rust_crisp_sheet_core::input::interpret(&text, rust_crisp_sheet_core::ColumnKind::Auto) {
+        rust_crisp_sheet_core::input::Input::Number { value, .. } => Ok(Some(value)),
         _ => Err("軸の最小値と最大値は、数で入れてください".to_owned()),
     }
 }

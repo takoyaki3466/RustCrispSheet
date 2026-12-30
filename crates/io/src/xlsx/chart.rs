@@ -5,11 +5,11 @@
 
 use std::collections::BTreeSet;
 
-use table_editor_core::chart::{
+use rust_crisp_sheet_core::chart::{
     AxisSpec, Chart, ChartKind, LegendPosition, Placement, Series, SeriesName, StackMode,
 };
-use table_editor_core::format::plain;
-use table_editor_core::{Area, Axis, Pos, Sizes};
+use rust_crisp_sheet_core::format::plain;
+use rust_crisp_sheet_core::{Area, Axis, Pos, Sizes};
 
 use super::color::{Palette, from_number, hex, to_number};
 use super::sheet::{read_reference, write_reference};

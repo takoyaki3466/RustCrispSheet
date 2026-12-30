@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use table_editor_core::{Book, Content, SheetExtras};
+use rust_crisp_sheet_core::{Book, Content, SheetExtras};
 
 use crate::csv::{self, CsvChoice, CsvStyle};
 use crate::error::{Error, Result, Watch};

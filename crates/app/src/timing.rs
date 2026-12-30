@@ -1,4 +1,4 @@
-//! 速さの計測。`TABLE_EDITOR_TIMING` にファイルの場所を入れて起動したときだけ動く。
+//! 速さの計測。`RUST_CRISP_SHEET_TIMING` にファイルの場所を入れて起動したときだけ動く。
 //! 描いた時刻を、起動からのミリ秒で1行ずつ書く（`scripts/measure.py` が読む）。
 //! 入力を受けて描いた行には、入力から画面が替わるまでのミリ秒も続けて書く。
 
@@ -16,8 +16,10 @@ static OUT: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 static INPUT: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn out() -> Option<&'static Mutex<File>> {
-    OUT.get_or_init(|| File::create(std::env::var_os("TABLE_EDITOR_TIMING")?).ok().map(Mutex::new))
-        .as_ref()
+    OUT.get_or_init(|| {
+        File::create(std::env::var_os("RUST_CRISP_SHEET_TIMING")?).ok().map(Mutex::new)
+    })
+    .as_ref()
 }
 
 /// キーを受けたときと、操作盤を開閉するときに呼ぶ。

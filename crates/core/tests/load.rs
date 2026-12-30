@@ -1,7 +1,7 @@
 //! ファイルから読んだ内容でブックを作り、構造の変更を追えるか。
 
-use table_editor_core::load::{FormulaInput, Name, SheetInput, Target};
-use table_editor_core::{Area, Axis, Book, Cell, Content, Pos, Value, book::canonical};
+use rust_crisp_sheet_core::load::{FormulaInput, Name, SheetInput, Target};
+use rust_crisp_sheet_core::{Area, Axis, Book, Cell, Content, Pos, Value, book::canonical};
 
 fn at(name: &str) -> Pos {
     Pos::parse(name).unwrap()
@@ -238,7 +238,7 @@ fn spilled_areas_are_known() {
 
 #[test]
 fn array_formulas_are_told_apart() {
-    use table_editor_core::load::needs_array;
+    use rust_crisp_sheet_core::load::needs_array;
     for text in ["=SUM(A1:A3*2)", "=A1:A3", "=SUM(LEN(A1:A3))", "=-A1:A3", "=FILTER(A:A,B:B)"] {
         assert!(needs_array(text), "{text}");
     }

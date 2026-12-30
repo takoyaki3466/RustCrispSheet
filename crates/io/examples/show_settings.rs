@@ -1,18 +1,18 @@
 //! いろいろな設定を入れた xlsx を書く。Excel で開けるかを確かめるために使う。
-//! `cargo run -p table_editor_io --example show_settings -- <書き出すファイル>`
+//! `cargo run -p rust_crisp_sheet_io --example show_settings -- <書き出すファイル>`
 
 use std::path::Path;
 
-use table_editor_core::chart::{ChartKind, StackMode, suggest};
-use table_editor_core::condition::{
+use rust_crisp_sheet_core::chart::{ChartKind, StackMode, suggest};
+use rust_crisp_sheet_core::condition::{
     self, Color as Tone, ColorScale, ColorStop, Compare, Condition, DataBar, Format, RuleKind,
     TextMatch, Threshold,
 };
-use table_editor_core::filter::{Condition as Wanted, Filter, NumberOp, Rule as FilterRule};
-use table_editor_core::style::{Border, BorderKind, Color, Horizontal, StylePatch};
-use table_editor_core::validation::{Kind, ListSource, Message, Rule, Severity};
-use table_editor_core::{Area, Axis, Frozen, Pos};
-use table_editor_io::{Document, Watch};
+use rust_crisp_sheet_core::filter::{Condition as Wanted, Filter, NumberOp, Rule as FilterRule};
+use rust_crisp_sheet_core::style::{Border, BorderKind, Color, Horizontal, StylePatch};
+use rust_crisp_sheet_core::validation::{Kind, ListSource, Message, Rule, Severity};
+use rust_crisp_sheet_core::{Area, Axis, Frozen, Pos};
+use rust_crisp_sheet_io::{Document, Watch};
 
 fn area(text: &str) -> Area {
     Area::parse(text).unwrap()

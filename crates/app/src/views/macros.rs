@@ -8,8 +8,8 @@ use gpui::{
     ScrollHandle, ScrollStrategy, UniformListScrollHandle, Window, canvas, div, list, point,
     prelude::*, px, uniform_list,
 };
-use table_editor_io::Error;
-use table_editor_macros::{Chart, Module, ModuleKind, Node, NodeKind, Procedure, Project};
+use rust_crisp_sheet_io::Error;
+use rust_crisp_sheet_macros::{Chart, Module, ModuleKind, Node, NodeKind, Procedure, Project};
 
 use crate::files;
 use crate::grid::sections::Section;
@@ -131,7 +131,7 @@ impl Root {
                     .lock()
                     .map_err(|_| Error::Damaged("ブックの状態が壊れています".to_owned()))?
                     .macros()?;
-                Ok(bytes.map(|bytes| table_editor_macros::read(&bytes)))
+                Ok(bytes.map(|bytes| rust_crisp_sheet_macros::read(&bytes)))
             })
         });
         cx.spawn(async move |this, cx| {

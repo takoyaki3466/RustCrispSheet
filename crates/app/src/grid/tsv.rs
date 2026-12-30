@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::{Area, Book, Cell, Content, EditError, format, merged, refs};
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::{Area, Book, Cell, Content, EditError, format, merged, refs};
 
 /// 貼り付けで書き込むセル一覧と、貼り付け後の選択範囲。
 pub type PasteBatch = (Vec<(Pos, Cell)>, Area);
@@ -698,7 +698,7 @@ fn translate_cell(cell: &Cell, from: Pos, to: Pos) -> Cell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table_editor_core::Value;
+    use rust_crisp_sheet_core::Value;
 
     #[test]
     fn tsv_round_trip_with_tabs_newlines_and_quotes() {

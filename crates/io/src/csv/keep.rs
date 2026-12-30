@@ -11,9 +11,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use encoding_rs::{Encoding, ISO_2022_JP, REPLACEMENT, UTF_16BE, UTF_16LE};
-use table_editor_core::format::display;
-use table_editor_core::layout::{Layout, Structure};
-use table_editor_core::{Axis, Book, Content, Pos};
+use rust_crisp_sheet_core::format::display;
+use rust_crisp_sheet_core::layout::{Layout, Structure};
+use rust_crisp_sheet_core::{Axis, Book, Content, Pos};
 
 use super::{CsvStyle, Fields, Lost, book_value};
 use crate::error::{Error, Result, Watch};
@@ -664,7 +664,9 @@ impl Lost {
 }
 
 /// 行の、空でないセルの列と、書き出す文字。
-pub(super) fn shown(cells: &[table_editor_core::Used]) -> impl Iterator<Item = (u32, String)> + '_ {
+pub(super) fn shown(
+    cells: &[rust_crisp_sheet_core::Used],
+) -> impl Iterator<Item = (u32, String)> + '_ {
     cells.iter().filter_map(|used| {
         if used.result.is_none() && used.cell.content == Content::Empty {
             return None;
@@ -741,7 +743,7 @@ mod tests {
     use super::super::{CsvChoice, Loaded, Newline, read};
     use super::*;
     use crate::text::Charset;
-    use table_editor_core::Value;
+    use rust_crisp_sheet_core::Value;
 
     struct Opened {
         loaded: Loaded,
@@ -770,7 +772,7 @@ mod tests {
         fn typed(&mut self, at: &str, text: &str) -> &mut Self {
             self.loaded
                 .book
-                .type_text(0, table_editor_core::Area::parse(at).unwrap().first, text)
+                .type_text(0, rust_crisp_sheet_core::Area::parse(at).unwrap().first, text)
                 .unwrap();
             self
         }
@@ -797,10 +799,13 @@ mod tests {
             let mut file = open(MIXED.as_bytes());
             assert_eq!(file.saved(), MIXED);
             assert_eq!(file.changed(), 0);
-            file.loaded.book.set_column_kind(0, 4, table_editor_core::ColumnKind::Text).unwrap();
+            file.loaded
+                .book
+                .set_column_kind(0, 4, rust_crisp_sheet_core::ColumnKind::Text)
+                .unwrap();
             file.typed(at, text);
             let shown =
-                file.loaded.book.value(0, table_editor_core::Area::parse(at).unwrap().first);
+                file.loaded.book.value(0, rust_crisp_sheet_core::Area::parse(at).unwrap().first);
             assert_eq!(file.saved(), MIXED.replacen(before, after, 1), "{at} {shown:?}");
             assert_eq!(file.changed(), 1, "{at}");
             file.loaded.book.undo().unwrap();
@@ -827,12 +832,13 @@ mod tests {
         assert_eq!(file.saved(), "\"a\", 1\r\n\"b\",2\nc,\"3\"\r\nd,4\r\ne,");
 
         let mut file = open(text.as_bytes());
-        let area = table_editor_core::Area { first: Pos::new(1, 1), last: Pos::new(4, 2) };
-        let key = table_editor_core::sort::Key {
+        let area = rust_crisp_sheet_core::Area { first: Pos::new(1, 1), last: Pos::new(4, 2) };
+        let key = rust_crisp_sheet_core::sort::Key {
             column: 1,
-            order: table_editor_core::sort::Order::Descending,
+            order: rust_crisp_sheet_core::sort::Order::Descending,
         };
-        let options = table_editor_core::sort::Options { has_header: false, case_sensitive: false };
+        let options =
+            rust_crisp_sheet_core::sort::Options { has_header: false, case_sensitive: false };
         file.loaded.book.sort(0, area, &[key], options).unwrap();
         assert_eq!(file.saved(), "d,4\r\nc,\"3\"\r\n\"b\",2\n\"a\", 1");
     }

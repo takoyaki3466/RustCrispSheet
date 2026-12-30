@@ -5,12 +5,12 @@ mod common;
 use std::io::Cursor;
 
 use common::{names, part, sample, sample_with};
-use table_editor_core::chart::{
+use rust_crisp_sheet_core::chart::{
     AxisSpec, Chart, ChartKind, LegendPosition, Placement, Series, SeriesName, StackMode, suggest,
 };
-use table_editor_core::{Area, Axis, Book, Pos};
-use table_editor_io::Watch;
-use table_editor_io::xlsx::{Opened, Template, open, save};
+use rust_crisp_sheet_core::{Area, Axis, Book, Pos};
+use rust_crisp_sheet_io::Watch;
+use rust_crisp_sheet_io::xlsx::{Opened, Template, open, save};
 
 const CHART: &str = "xl/charts/chart1.xml";
 

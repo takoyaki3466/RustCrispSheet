@@ -1,4 +1,4 @@
-//! 実際のファイルの確認用。`cargo run -p table_editor_macros --example read -- vbaProject.bin [出力先.svg]`
+//! 実際のファイルの確認用。`cargo run -p rust_crisp_sheet_macros --example read -- vbaProject.bin [出力先.svg]`
 //! 中身は出さず、数だけを出す。
 
 use std::time::Instant;
@@ -8,7 +8,7 @@ fn main() {
     let path = args.next().expect("vbaProject.bin の場所");
     let bytes = std::fs::read(path).expect("読めない");
     let start = Instant::now();
-    let found = match table_editor_macros::read(&bytes) {
+    let found = match rust_crisp_sheet_macros::read(&bytes) {
         Ok(found) => found,
         Err(error) => return println!("{error}"),
     };

@@ -4,8 +4,8 @@ use gpui::{
     AnyElement, App, Context, Div, FontWeight, MouseButton, Role, Window, deferred, div,
     prelude::*, px,
 };
-use table_editor_core::chart::{ChartKind, StackMode};
-use table_editor_core::help::{self, Help};
+use rust_crisp_sheet_core::chart::{ChartKind, StackMode};
+use rust_crisp_sheet_core::help::{self, Help};
 
 use crate::charts;
 use crate::grid::EDIT_LINE;
@@ -155,7 +155,7 @@ impl Root {
 
     fn change_chart(
         &mut self,
-        change: impl FnOnce(&mut table_editor_core::chart::Chart),
+        change: impl FnOnce(&mut rust_crisp_sheet_core::chart::Chart),
         cx: &mut Context<Self>,
     ) {
         if let Err(err) = self.workspace.change_chart(change) {

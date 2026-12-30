@@ -3,9 +3,9 @@
 use gpui::{
     AnyElement, Context, Entity, Focusable as _, Role, Window, canvas, div, prelude::*, px,
 };
-use table_editor_core::breakdown::{Outcome, Part, break_down};
-use table_editor_core::help::{self, Help, Purpose};
-use table_editor_core::{Pos, Value, format};
+use rust_crisp_sheet_core::breakdown::{Outcome, Part, break_down};
+use rust_crisp_sheet_core::help::{self, Help, Purpose};
+use rust_crisp_sheet_core::{Pos, Value, format};
 
 use crate::grid::m5::CachedGuess;
 use crate::grid::sections::{Group, Section};

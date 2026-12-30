@@ -8,10 +8,10 @@ use gpui::{
     Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Role, Window, canvas, deferred, div,
     prelude::*, px,
 };
-use table_editor_core::Area;
-use table_editor_core::address::Pos;
-use table_editor_core::names::NameInfo;
-use table_editor_core::note::Note;
+use rust_crisp_sheet_core::Area;
+use rust_crisp_sheet_core::address::Pos;
+use rust_crisp_sheet_core::names::NameInfo;
+use rust_crisp_sheet_core::note::Note;
 
 use crate::grid::commands::CommandId;
 use crate::grid::document::Selection;
@@ -582,7 +582,7 @@ impl Root {
         let text = self.place_input.read(cx).text().trim().to_owned();
         let doc = self.workspace.doc();
         let sheet = doc.active_sheet;
-        let names = doc.read_book(table_editor_core::Book::name_list).unwrap_or_default();
+        let names = doc.read_book(rust_crisp_sheet_core::Book::name_list).unwrap_or_default();
         let same = |name: &NameInfo| name.name.to_lowercase() == text.to_lowercase();
         let known = names
             .iter()
@@ -700,7 +700,7 @@ impl Root {
             Some(old) => old.refers.clone(),
             None => {
                 let name = self.sheet_name(sheet).unwrap_or_default();
-                let sheet = table_editor_core::refs::quote_sheet(&name);
+                let sheet = rust_crisp_sheet_core::refs::quote_sheet(&name);
                 format!("{sheet}!{}", self.workspace.selection_area())
             }
         };
@@ -760,7 +760,7 @@ impl Root {
     pub(crate) fn names_group(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let doc = self.workspace.doc();
-        let names = doc.read_book(table_editor_core::Book::name_list).unwrap_or_default();
+        let names = doc.read_book(rust_crisp_sheet_core::Book::name_list).unwrap_or_default();
         let count = names.len();
         let hover = theme.ink(0.05);
         let rows: Vec<AnyElement> = names

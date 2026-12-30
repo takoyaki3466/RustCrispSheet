@@ -1,5 +1,5 @@
 [package]
-name = "table_editor_macros"
+name = "rust_crisp_sheet_macros"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

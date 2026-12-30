@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use table_editor_core::chart::Chart;
-use table_editor_core::combine::{Part, combine_charts, combine_extras};
-use table_editor_core::layout::Structure;
-use table_editor_core::{Axis, Book, Cell, ColumnKind, Content, Pos, Value, format, merged};
+use rust_crisp_sheet_core::chart::Chart;
+use rust_crisp_sheet_core::combine::{Part, combine_charts, combine_extras};
+use rust_crisp_sheet_core::layout::Structure;
+use rust_crisp_sheet_core::{Axis, Book, Cell, ColumnKind, Content, Pos, Value, format, merged};
 
 use crate::csv::{self, CsvChoice, CsvStyle};
 use crate::diff::{self, Difference, collect_selected_rows, hash_row, same_cell};

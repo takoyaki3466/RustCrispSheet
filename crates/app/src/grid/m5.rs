@@ -1,16 +1,16 @@
 //! M5 の状態機械（条件付き書式と入力規則の編集、入力の判定、候補の一覧）。GPUI に依存しない。
 
-use table_editor_core::condition::{
+use rust_crisp_sheet_core::condition::{
     Average, Color, ColorScale, ColorStop, Compare, Condition, DataBar, Format, Rank, Rule,
     RuleKind, TextMatch, Threshold,
 };
-use table_editor_core::help;
-use table_editor_core::input::{Input, interpret};
-use table_editor_core::suggest::{self, Guess};
-use table_editor_core::validation::{
+use rust_crisp_sheet_core::help;
+use rust_crisp_sheet_core::input::{Input, interpret};
+use rust_crisp_sheet_core::suggest::{self, Guess};
+use rust_crisp_sheet_core::validation::{
     self, BookSource, Kind, ListSource, Message, Outcome, Severity, Source as _,
 };
-use table_editor_core::{
+use rust_crisp_sheet_core::{
     Area, Book, ColumnKind, Content, EditError, Pos, Value, format, functions, refs,
 };
 
@@ -1378,7 +1378,7 @@ impl WorkspaceState {
 mod tests {
     use super::*;
     use crate::grid::state::{EditKey, EditKeyOutcome};
-    use table_editor_core::Axis;
+    use rust_crisp_sheet_core::Axis;
 
     fn area(text: &str) -> Area {
         Area::parse(text).unwrap()

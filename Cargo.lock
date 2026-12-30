@@ -4450,6 +4450,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust_crisp_sheet"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "gpui",
+ "gpui_platform",
+ "rust_crisp_sheet_core",
+ "rust_crisp_sheet_io",
+ "rust_crisp_sheet_macros",
+ "unicode-segmentation",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "rust_crisp_sheet_core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "formualizer",
+]
+
+[[package]]
+name = "rust_crisp_sheet_io"
+version = "0.1.0"
+dependencies = [
+ "chardetng",
+ "encoding_rs",
+ "quick-xml 0.42.0",
+ "rust_crisp_sheet_core",
+ "windows 0.62.2",
+ "zip",
+]
+
+[[package]]
+name = "rust_crisp_sheet_macros"
+version = "0.1.0"
+dependencies = [
+ "cfb",
+ "encoding_rs",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5019,47 +5061,6 @@ dependencies = [
  "ntapi",
  "rayon",
  "windows 0.57.0",
-]
-
-[[package]]
-name = "table_editor"
-version = "0.1.0"
-dependencies = [
- "gpui",
- "gpui_platform",
- "table_editor_core",
- "table_editor_io",
- "table_editor_macros",
- "unicode-segmentation",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "table_editor_core"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "formualizer",
-]
-
-[[package]]
-name = "table_editor_io"
-version = "0.1.0"
-dependencies = [
- "chardetng",
- "encoding_rs",
- "quick-xml 0.42.0",
- "table_editor_core",
- "windows 0.62.2",
- "zip",
-]
-
-[[package]]
-name = "table_editor_macros"
-version = "0.1.0"
-dependencies = [
- "cfb",
- "encoding_rs",
 ]
 
 [[package]]

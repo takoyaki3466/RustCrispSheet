@@ -4,11 +4,11 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 
-use table_editor_core::address::{Axis, MAX_COLUMNS, Pos};
-use table_editor_core::explain::{Explanation, explain};
-use table_editor_core::{Area, Book, Cell, ChartId, Content, EditError, MoveError, Sizes};
-use table_editor_io::csv::CsvStyle;
-use table_editor_io::{Document as FileDocument, Watch};
+use rust_crisp_sheet_core::address::{Axis, MAX_COLUMNS, Pos};
+use rust_crisp_sheet_core::explain::{Explanation, explain};
+use rust_crisp_sheet_core::{Area, Book, Cell, ChartId, Content, EditError, MoveError, Sizes};
+use rust_crisp_sheet_io::csv::CsvStyle;
+use rust_crisp_sheet_io::{Document as FileDocument, Watch};
 
 use crate::files::same_file;
 use crate::grid::batch::{
@@ -1433,18 +1433,18 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use table_editor_core::Value;
-    use table_editor_core::address::MAX_ROWS;
+    use rust_crisp_sheet_core::Value;
+    use rust_crisp_sheet_core::address::MAX_ROWS;
 
     #[test]
     fn restored_work_survives_an_open_copy_of_the_file() {
         let folder =
-            std::env::temp_dir().join(format!("table_editor_state_{}", std::process::id()));
+            std::env::temp_dir().join(format!("rust_crisp_sheet_state_{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("a.csv");
         std::fs::write(&path, "1\n").unwrap();
         let read = |text: Option<&str>| {
-            let watch = table_editor_io::Watch::default();
+            let watch = rust_crisp_sheet_io::Watch::default();
             let mut file = FileDocument::open(&path, Default::default(), &watch).unwrap();
             if let Some(text) = text {
                 file.book.type_text(0, Pos::new(1, 1), text).unwrap();

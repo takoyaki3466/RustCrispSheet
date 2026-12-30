@@ -5,11 +5,11 @@ mod common;
 use std::io::Cursor;
 
 use common::{names, part, sample, sample_with};
-use table_editor_core::filter::{Condition, Filter};
-use table_editor_core::table::Total;
-use table_editor_core::{Area, Book, Pos, Value};
-use table_editor_io::Watch;
-use table_editor_io::xlsx::{Opened, Template, open, save};
+use rust_crisp_sheet_core::filter::{Condition, Filter};
+use rust_crisp_sheet_core::table::Total;
+use rust_crisp_sheet_core::{Area, Book, Pos, Value};
+use rust_crisp_sheet_io::Watch;
+use rust_crisp_sheet_io::xlsx::{Opened, Template, open, save};
 
 fn load(bytes: Vec<u8>) -> Opened {
     open(bytes.into(), &Watch::default()).unwrap()

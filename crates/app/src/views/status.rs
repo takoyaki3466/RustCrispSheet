@@ -1,7 +1,7 @@
 //! 下端の帯（進み具合・中止・エラー説明・フィルター状態・選択範囲の集計）。
 
 use gpui::{AnyElement, Context, Div, div, prelude::*, px};
-use table_editor_core::{Value, format};
+use rust_crisp_sheet_core::{Value, format};
 
 use crate::grid::state::SummaryState;
 use crate::views::Root;

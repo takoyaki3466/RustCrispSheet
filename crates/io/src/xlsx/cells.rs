@@ -5,7 +5,7 @@ use std::io::BufRead;
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use table_editor_core::{ErrorKind, Pos, Value, date};
+use rust_crisp_sheet_core::{ErrorKind, Pos, Value, date};
 
 use super::xml::{Element, MAX_DEPTH, attribute, local, raw, unescape};
 use crate::error::{Error, Result};

@@ -1,7 +1,7 @@
 //! 画像と図形の、選択・移動・大きさの変更（Q5）。GPUI に依存しない。
 
-use table_editor_core::figure::{Body, Figure, Order, ShapeKind};
-use table_editor_core::{EditError, chart::Placement};
+use rust_crisp_sheet_core::figure::{Body, Figure, Order, ShapeKind};
+use rust_crisp_sheet_core::{EditError, chart::Placement};
 
 use crate::grid::document::Document;
 use crate::grid::m6::{ChartBox, Grip};
@@ -160,7 +160,7 @@ impl WorkspaceState {
     ) -> Result<(), EditError> {
         self.commit_before_action()?;
         let (sheet, at) = (self.doc().active_sheet, self.selection_area().first);
-        let mut place = place.unwrap_or_else(|| table_editor_core::figure::placed(at, 0., 0.));
+        let mut place = place.unwrap_or_else(|| rust_crisp_sheet_core::figure::placed(at, 0., 0.));
         (place.width, place.height) = size;
         let id =
             self.doc_mut().write_book(|b| b.add_figure(sheet, place, body)).ok_or_else(busy)??;
@@ -170,7 +170,7 @@ impl WorkspaceState {
 
     pub fn insert_shape(&mut self, kind: ShapeKind) -> Result<(), EditError> {
         let size = if kind.is_line() { (160., 0.) } else { (160., 80.) };
-        self.insert_figure(Body::Shape(table_editor_core::figure::Shape::new(kind)), size, None)
+        self.insert_figure(Body::Shape(rust_crisp_sheet_core::figure::Shape::new(kind)), size, None)
     }
 
     /// 選んだ図を変える。
@@ -225,8 +225,8 @@ impl WorkspaceState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table_editor_core::figure::{Shape, placed};
-    use table_editor_core::{ChartId, Pos};
+    use rust_crisp_sheet_core::figure::{Shape, placed};
+    use rust_crisp_sheet_core::{ChartId, Pos};
 
     fn figure(kind: ShapeKind, flip: (bool, bool)) -> Figure {
         let mut shape = Shape::new(kind);

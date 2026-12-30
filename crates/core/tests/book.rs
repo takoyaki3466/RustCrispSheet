@@ -1,6 +1,8 @@
 //! ブックの編集・計算・履歴。
 
-use table_editor_core::{Axis, Book, Cell, ColumnKind, Content, EditError, ErrorKind, Pos, Value};
+use rust_crisp_sheet_core::{
+    Axis, Book, Cell, ColumnKind, Content, EditError, ErrorKind, Pos, Value,
+};
 
 fn at(name: &str) -> Pos {
     Pos::parse(name).unwrap()

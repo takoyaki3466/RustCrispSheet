@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use table_editor_core::{Book, Cell, Content, ErrorKind, Pos, Used, Value};
+use rust_crisp_sheet_core::{Book, Cell, Content, ErrorKind, Pos, Used, Value};
 
 /// 違うセル1つ。片方にしかない行のセルは、もう片方を空とみなす。
 #[derive(Clone, Debug, PartialEq)]
@@ -647,7 +647,7 @@ fn align_leaf(before: &[RowDigest], after: &[RowDigest], out: &mut Vec<RowPair>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table_editor_core::Axis;
+    use rust_crisp_sheet_core::Axis;
 
     fn pos(text: &str) -> Pos {
         Pos::parse(text).unwrap()

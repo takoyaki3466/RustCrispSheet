@@ -8,10 +8,10 @@ use gpui::{
     FontWeight, PathBuilder, Pixels, Rgba, TextAlign, TextRun, Window, fill, outline, point, px,
     size,
 };
-use table_editor_core::address::{Pos, column_name};
-use table_editor_core::condition::Bar;
-use table_editor_core::style::{Border, BorderKind, CellStyle, Color, Horizontal, Vertical};
-use table_editor_core::{Area, Book, Frozen};
+use rust_crisp_sheet_core::address::{Pos, column_name};
+use rust_crisp_sheet_core::condition::Bar;
+use rust_crisp_sheet_core::style::{Border, BorderKind, CellStyle, Color, Horizontal, Vertical};
+use rust_crisp_sheet_core::{Area, Book, Frozen};
 
 use crate::grid::document::{CellKind, Selection, VisibleCache, style_color};
 use crate::grid::geometry::{

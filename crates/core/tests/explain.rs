@@ -1,7 +1,7 @@
 //! エラーの説明（P7）。
 
-use table_editor_core::explain::{Explanation, explain};
-use table_editor_core::{Axis, Book, ErrorKind, Pos};
+use rust_crisp_sheet_core::explain::{Explanation, explain};
+use rust_crisp_sheet_core::{Axis, Book, ErrorKind, Pos};
 
 fn at(name: &str) -> Pos {
     Pos::parse(name).unwrap()

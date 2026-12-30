@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use gpui::{AnyElement, Context, Div, FontWeight, Role, Stateful, Toggled, div, prelude::*, px};
-use table_editor_core::address::column_name;
-use table_editor_core::sort;
-use table_editor_core::style::{Border, BorderKind, Color, Horizontal, StylePatch, Vertical};
-use table_editor_core::{Area, ColumnKind};
+use rust_crisp_sheet_core::address::column_name;
+use rust_crisp_sheet_core::sort;
+use rust_crisp_sheet_core::style::{Border, BorderKind, Color, Horizontal, StylePatch, Vertical};
+use rust_crisp_sheet_core::{Area, ColumnKind};
 
 use crate::grid::style_ui::{
     COLOR_SWATCHES, FONT_PRESETS, FONT_SIZE_PRESETS, NUMBER_FORMAT_PRESETS,

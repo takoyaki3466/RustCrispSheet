@@ -1,9 +1,9 @@
 //! 印刷の設定（Q1）の読み書き。範囲と繰り返しはブックの名前に、残りはシートに書いてある。
 
-use table_editor_core::Area;
-use table_editor_core::address::{Axis, Pos, column_name};
-use table_editor_core::print::{Margins, PrintSetup, Scale};
-use table_editor_core::refs::quote_sheet;
+use rust_crisp_sheet_core::Area;
+use rust_crisp_sheet_core::address::{Axis, Pos, column_name};
+use rust_crisp_sheet_core::print::{Margins, PrintSetup, Scale};
+use rust_crisp_sheet_core::refs::quote_sheet;
 
 use super::sheet::{child, find, is_on, number, place, read_reference, write_reference};
 use super::xml::Element;

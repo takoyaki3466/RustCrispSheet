@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use table_editor_core::layout::Structure;
-use table_editor_core::{Cell, Content};
-use table_editor_io::csv::{CsvChoice, CsvStyle};
-use table_editor_io::diff::{self, Difference};
-use table_editor_io::journal::{self, Entry, Journal, Record};
-use table_editor_io::merge::{self, Merged};
-use table_editor_io::side::Side;
-use table_editor_io::versions::{self, Version};
-use table_editor_io::{Document, Error, Result, Watch};
+use rust_crisp_sheet_core::layout::Structure;
+use rust_crisp_sheet_core::{Cell, Content};
+use rust_crisp_sheet_io::csv::{CsvChoice, CsvStyle};
+use rust_crisp_sheet_io::diff::{self, Difference};
+use rust_crisp_sheet_io::journal::{self, Entry, Journal, Record};
+use rust_crisp_sheet_io::merge::{self, Merged};
+use rust_crisp_sheet_io::side::Side;
+use rust_crisp_sheet_io::versions::{self, Version};
+use rust_crisp_sheet_io::{Document, Error, Result, Watch};
 
 use crate::files::{self, SaveConsent, SaveOutcome, SaveQuestion, same_file};
 
@@ -441,7 +441,7 @@ impl Scratch {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let unique = versions::local_secs(SystemTime::now());
         let folder = std::env::temp_dir()
-            .join(format!("TableEditor-{}-{unique}-{number}", std::process::id()));
+            .join(format!("RustCrispSheet-{}-{unique}-{number}", std::process::id()));
         std::fs::create_dir(&folder)?;
         Ok(Self { file: folder.join(name), folder })
     }
@@ -456,7 +456,7 @@ impl Drop for Scratch {
 
 #[cfg(test)]
 mod tests {
-    use table_editor_core::{Pos, Value};
+    use rust_crisp_sheet_core::{Pos, Value};
 
     use super::*;
 
@@ -774,10 +774,10 @@ mod tests {
         let folder = Folder::new("refused");
         let path = folder.0.join("表.csv");
         let (mut mine, mut theirs) = two_people(&path);
-        theirs.book.insert(0, table_editor_core::Axis::Rows, 2, 1).unwrap();
+        theirs.book.insert(0, rust_crisp_sheet_core::Axis::Rows, 2, 1).unwrap();
         put(&mut theirs, (2, 2), "足した行");
         save_as(&mut theirs, &path, "鈴木", Vec::new());
-        mine.book.insert(0, table_editor_core::Axis::Rows, 4, 1).unwrap();
+        mine.book.insert(0, rust_crisp_sheet_core::Axis::Rows, 4, 1).unwrap();
         put(&mut mine, (4, 2), "自分の行");
         let before = std::fs::read(&path).unwrap();
         let (asked, taken) = save_as(&mut mine, &path, "山田", Vec::new());

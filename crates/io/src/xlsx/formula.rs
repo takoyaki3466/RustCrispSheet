@@ -1,9 +1,9 @@
 //! ファイルの中の数式の書き方と、アプリの中の書き方の変換。
 
-use table_editor_core::Pos;
-use table_editor_core::refs::{bracket_end, rewrite, word_end};
-pub use table_editor_core::structured::TableRef;
-use table_editor_core::structured::{areas, words};
+use rust_crisp_sheet_core::Pos;
+use rust_crisp_sheet_core::refs::{bracket_end, rewrite, word_end};
+pub use rust_crisp_sheet_core::structured::TableRef;
+use rust_crisp_sheet_core::structured::{areas, words};
 
 /// `_xlfn.` を付けて書く関数。Excel 2010 より後に加わったもの。
 const NEWER: &str = " ACOT ACOTH AGGREGATE ARABIC ARRAYTOTEXT BASE BETA.DIST BETA.INV BINOM.DIST \
@@ -273,7 +273,7 @@ mod tests {
             name: "売上表".into(),
             sheet: 1,
             sheet_name: "My Data".into(),
-            area: table_editor_core::Area::parse("B2:D6").unwrap(),
+            area: rust_crisp_sheet_core::Area::parse("B2:D6").unwrap(),
             header: true,
             totals: true,
             columns: ["品名", "金額", "a[b]#"].map(str::to_owned).to_vec(),

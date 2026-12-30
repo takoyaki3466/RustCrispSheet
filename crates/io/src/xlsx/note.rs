@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use table_editor_core::Pos;
-use table_editor_core::note::{Note, Notes};
+use rust_crisp_sheet_core::Pos;
+use rust_crisp_sheet_core::note::{Note, Notes};
 
 use super::cells::{escape_text, rich_text};
 use super::package::Package;
@@ -256,8 +256,8 @@ fn place_of(shape: &str) -> Option<Pos> {
 fn new_shape(at: Pos, number: u64) -> String {
     let (row, column) = (at.row - 1, at.column - 1);
     let top = row.saturating_sub(1);
-    let left = (column + 1).min(table_editor_core::address::MAX_COLUMNS - 3);
-    let bottom = (top + 5).min(table_editor_core::address::MAX_ROWS - 1);
+    let left = (column + 1).min(rust_crisp_sheet_core::address::MAX_COLUMNS - 3);
+    let bottom = (top + 5).min(rust_crisp_sheet_core::address::MAX_ROWS - 1);
     let anchor = format!("{left}, 15, {top}, 10, {}, 15, {bottom}, 4", left + 2);
     let id = escape(&format!("_x0000_s{number}"));
     format!(

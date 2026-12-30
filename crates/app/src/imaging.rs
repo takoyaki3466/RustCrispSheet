@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use gpui::{App, Image, ImageFormat, RenderImage, SvgRenderer, Window};
-use table_editor_core::figure::{Picture, PictureKind};
+use rust_crisp_sheet_core::figure::{Picture, PictureKind};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
 use windows::Win32::System::Com::{
@@ -94,7 +94,7 @@ pub fn import(bytes: Vec<u8>) -> Result<Picture, String> {
     match Picture::new(bytes.as_slice()) {
         Ok(picture) if turn == 1 => Ok(picture),
         // 大きすぎるものは、直しても入らない。
-        Err(error) if table_editor_core::figure::is_known(&bytes) => Err(error),
+        Err(error) if rust_crisp_sheet_core::figure::is_known(&bytes) => Err(error),
         _ => {
             let made = |kind| {
                 convert(&bytes, turn, kind).map_err(|_| {

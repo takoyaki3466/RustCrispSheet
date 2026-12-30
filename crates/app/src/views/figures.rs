@@ -8,9 +8,9 @@ use gpui::{
     AnyElement, Bounds, ClipboardEntry, ClipboardItem, Context, Focusable, MouseButton,
     PathPromptOptions, Pixels, Point, Role, Window, canvas, deferred, div, prelude::*, px,
 };
-use table_editor_core::chart::Placement;
-use table_editor_core::figure::{Body, Order, Picture, Shape, ShapeKind};
-use table_editor_core::style::Color;
+use rust_crisp_sheet_core::chart::Placement;
+use rust_crisp_sheet_core::figure::{Body, Order, Picture, Shape, ShapeKind};
+use rust_crisp_sheet_core::style::Color;
 
 use crate::figures;
 use crate::grid::commands::CommandId;
@@ -156,7 +156,7 @@ impl Root {
             && at.x - bounds.origin.x > px(ROW_HEADER_WIDTH)
             && at.y - bounds.origin.y > px(COL_HEADER_HEIGHT);
         let place = inside.then(|| {
-            table_editor_core::figure::placed(self.grid.cell_at(&self.workspace, at), 0., 0.)
+            rust_crisp_sheet_core::figure::placed(self.grid.cell_at(&self.workspace, at), 0., 0.)
         });
         self.add_picture(move || read_picture(&path), place, window, cx);
     }

@@ -8,16 +8,16 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use table_editor_core::book::canonical;
-use table_editor_core::chart::Chart;
-use table_editor_core::figure::Body;
-use table_editor_core::filter::Filter;
-use table_editor_core::format::plain;
-use table_editor_core::load::needs_array;
-use table_editor_core::pivot::Pivot;
-use table_editor_core::style::CellStyle;
-use table_editor_core::table::Table;
-use table_editor_core::{
+use rust_crisp_sheet_core::book::canonical;
+use rust_crisp_sheet_core::chart::Chart;
+use rust_crisp_sheet_core::figure::Body;
+use rust_crisp_sheet_core::filter::Filter;
+use rust_crisp_sheet_core::format::plain;
+use rust_crisp_sheet_core::load::needs_array;
+use rust_crisp_sheet_core::pivot::Pivot;
+use rust_crisp_sheet_core::style::CellStyle;
+use rust_crisp_sheet_core::table::Table;
+use rust_crisp_sheet_core::{
     Area, Axis, Book, ChartId, Content, ErrorKind, Layout, Pos, Used, Value, address::column_name,
 };
 use zip::ZipWriter;
@@ -621,7 +621,7 @@ fn change_tables(
                 Value::Text(text) => text,
                 value => {
                     let format = book.cell(now, at).format;
-                    table_editor_core::format::display(&value, format.as_deref())
+                    rust_crisp_sheet_core::format::display(&value, format.as_deref())
                 }
             };
             let was = index.map(|index| old.columns[*index].clone());

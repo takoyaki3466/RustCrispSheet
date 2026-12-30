@@ -1,56 +1,63 @@
-# TableEditor
+<img src="crates/app/assets/app/icon.png" width="128" alt="RustCrispSheet icon">
 
-Windows 11 用の軽い表計算アプリです。xlsx と CSV を開いて編集し、保存できます。
+# RustCrispSheet
 
-- 打った文字を勝手に変えません。先頭の 0 や `1-2` は、そのまま残ります。
-- 広告、ログイン、AI、通信の機能はありません。
-- 元のファイルは、保存したときだけ書き換えます。作業中の控えは別の場所に残り、異常終了しても戻せます。
-- 開く・保存・大きい貼り付けは裏で動きます。開く処理は途中でやめられます。
-- 数式のエラーは、原因と直し方を日本語で示します。数式を部品に分けて、途中の値も見られます。
-- 数式を打ちながら、セルや範囲をマウスか矢印キーで選べます。入れ子の数式は、縦に広げて、いまの値を見ながら直せます。
-- 周りの表から数式を推測し、関数を日本語で説明します。
-- だれが、いつ、何を変えたかを残し、セルごとや版ごとに戻せます。
-- 共有フォルダの同じ表を複数の人が変えても、保存のときに両方の変更を合わせます。
-- ピボットテーブル、テーブル、コメント、名前、画像と図形を作り、直せます。Excel でも続きを直せます。
-- 紙の割り付けを見てから、印刷か PDF への保存ができます。
-- マクロ（VBA）を、流れ図と日本語の説明で読めます。実行はしません。
+English | [日本語](README.ja.md)
 
-## 使い始める
-「Releases」の zip を展開し、`TableEditor.exe` を起動します。インストールは要りません。ファイルを窓に落としても開けます。
-署名が付いていないため、初めての起動で「Windows によって PC が保護されました」と出ることがあります。配布元と SHA-256 を確かめてから、「詳細情報」→「実行」を選んでください。
-操作は [使い方](docs/USAGE.md)、使える関数は [関数の一覧](docs/FUNCTIONS.md) にあります。
+A lightweight spreadsheet app for Windows 11, written in Rust. It opens, edits, and saves xlsx and CSV files. The app's interface and detailed guides are in Japanese.
 
-## 対応している範囲
+- Keeps what you type. Leading zeros and entries such as `1-2` stay as they are.
+- No ads, sign-in, AI, or network features.
+- Changes the original file only when you save. Working backups are kept elsewhere, so you can recover after a crash.
+- Opens, saves, and pastes large data in the background. You can cancel opening a file partway through.
+- Explains the cause of formula errors and how to fix them, in Japanese. You can also break a formula into parts and see the intermediate values.
+- Lets you pick cells and ranges with the mouse or arrow keys while typing a formula. Nested formulas can be expanded vertically and edited with their current values in view.
+- Suggests formulas based on the surrounding table and explains functions in Japanese.
+- Records who changed what and when. You can restore a single cell or an entire version.
+- Merges both sets of changes on save when several people edit the same file in a shared folder.
+- Creates and edits pivot tables, tables, comments, names, images, and shapes. You can continue editing them in Excel.
+- Shows the page layout before you print or save as PDF.
+- Shows VBA macros as flowcharts with explanations in Japanese. Macros are never run.
+
+## Getting started
+Extract the zip from Releases and start `RustCrispSheet.exe`. No installation is needed. You can also open a file by dropping it onto the window.
+
+The app is not signed, so Windows may show "Windows protected your PC" the first time you start it. Check the source and the SHA-256 hash, then choose **More info** > **Run anyway**.
+
+See the [user guide](docs/USAGE.md) and the [function list](docs/FUNCTIONS.md) (both in Japanese).
+
+## Supported files
 | | |
 |---|---|
-| 開く | `.xlsx` `.xlsm` `.csv` `.tsv` |
-| 保存 | `.xlsx` `.xlsm`（マクロを含むものだけ） `.csv` `.tsv` |
-| 大きさ | 1,048,576 行 × 16,384 列 |
+| Open | `.xlsx` `.xlsm` `.csv` `.tsv` |
+| Save | `.xlsx` `.xlsm` (only for files that contain macros) `.csv` `.tsv` |
+| Size | 1,048,576 rows × 16,384 columns |
 
-マクロは実行しません。
-xlsx に入っている、扱えない内容（スライサー、SmartArt など）は、できるだけそのまま残し、失うものは保存の前に知らせます。
+Content in xlsx files that the app cannot edit, such as slicers and SmartArt, is preserved where possible. The app tells you before saving if anything will be lost.
 
-## 作る
-Rust 1.100 以降と、Visual Studio の C++ ビルドツールが要ります。
+## Building
+You need Rust 1.100 or later and the Visual Studio C++ build tools, including the Windows SDK.
 
 ```powershell
-cargo build --release -p table_editor --bin TableEditor
+cargo build --release -p rust_crisp_sheet --bin RustCrispSheet
 ```
 
-実行ファイルは `target/release/TableEditor.exe` にできます。作業中の確認には、次を使います。
+The executable is created at `target/release/RustCrispSheet.exe`. Use these commands to check your changes:
 
 ```powershell
-cargo test -p table_editor_core -p table_editor_io -p table_editor_macros -p table_editor
+cargo test -p rust_crisp_sheet_core -p rust_crisp_sheet_io -p rust_crisp_sheet_macros -p rust_crisp_sheet
 ```
 
 ```powershell
 cargo deny check
 ```
 
-依存を変えたら、`python scripts/licenses.py` でライセンスの一覧を作り直します。
-配布用の zip は `python scripts/package.py` で `dist/` に作ります。
-コードの構成は [構成図](docs/ARCHITECTURE.md) にあります。
+After changing dependencies, run `python scripts/licenses.py` to regenerate the license list.
+Run `python scripts/package.py` to create the distribution zip in `dist/`.
+The code structure is described in the [architecture document](docs/ARCHITECTURE.md) (in Japanese).
 
-## ライセンス
-[MIT](LICENSE)。使っているライブラリは [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES) にまとめています。
-`vendor/` は、変更した GPUI です（Apache License 2.0、[変更点](vendor/README.md)）。
+## License
+[MIT](LICENSE). Licenses for the libraries used are listed in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+`vendor/` contains a modified version of GPUI (Apache License 2.0, [changes](vendor/README.md)).
+
+Excel is a trademark of Microsoft Corporation. This project is not affiliated with Microsoft.

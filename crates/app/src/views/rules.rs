@@ -3,8 +3,8 @@
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, Stateful, Window, div, prelude::*, px,
 };
-use table_editor_core::condition::{Color, Compare, Format, RuleKind};
-use table_editor_io::text::Charset;
+use rust_crisp_sheet_core::condition::{Color, Compare, Format, RuleKind};
+use rust_crisp_sheet_io::text::Charset;
 
 use crate::grid::m4::SidePanel;
 use crate::grid::m5::{

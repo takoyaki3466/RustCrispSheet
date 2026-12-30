@@ -1,7 +1,7 @@
 """配布用の zip を作る。
 
 使い方：python scripts/package.py [--no-build]
-dist/ に TableEditor-<版>-windows-x64.zip と、その SHA-256 を書く。初めてのビルドは約10分。
+dist/ に RustCrispSheet-<版>-windows-x64.zip と、その SHA-256 を書く。初めてのビルドは約10分。
 """
 
 import hashlib
@@ -13,11 +13,11 @@ import tomllib
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-EXE = ROOT / "target" / "release" / "TableEditor.exe"
-NOTE = """TableEditor {version}
+EXE = ROOT / "target" / "release" / "RustCrispSheet.exe"
+NOTE = """RustCrispSheet {version}
 
 ■ 使い始める
-zip をすべて展開してから、TableEditor.exe を起動してください。インストールは要りません。
+zip をすべて展開してから、RustCrispSheet.exe を起動してください。インストールは要りません。
 Windows 11（64 ビット）用です。
 
 ■ 「Windows によって PC が保護されました」と出たとき
@@ -25,8 +25,8 @@ Windows 11（64 ビット）用です。
 配布元と SHA-256 を確かめてから、「詳細情報」→「実行」を選んでください。
 
 ■ 消すとき
-展開したフォルダを消してください。設定、控え、エラーの記録は %APPDATA%\\TableEditor にあります。
-変更履歴を残したフォルダには、隠しフォルダ .TableEditor があります。
+展開したフォルダを消してください。設定、控え、エラーの記録は %APPDATA%\\RustCrispSheet にあります。
+変更履歴を残したフォルダには、隠しフォルダ .RustCrispSheet があります。
 
 ■ 一緒に入っているもの
 使い方.md、関数の一覧.md、LICENSE（MIT）、THIRD_PARTY_LICENSES
@@ -41,7 +41,7 @@ def build() -> None:
     flags = [f"--remap-path-prefix={place}={name}" for place, name in places]
     env = {**os.environ, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
     command = ["cargo", "build", "--release", "--locked"]
-    command += ["-p", "table_editor", "--bin", "TableEditor"]
+    command += ["-p", "rust_crisp_sheet", "--bin", "RustCrispSheet"]
     subprocess.run(command, cwd=ROOT, env=env, check=True)
 
 
@@ -59,11 +59,11 @@ def main() -> None:
     check()
     with open(ROOT / "Cargo.toml", "rb") as file:
         version = tomllib.load(file)["workspace"]["package"]["version"]
-    name = f"TableEditor-{version}-windows-x64"
+    name = f"RustCrispSheet-{version}-windows-x64"
     target = ROOT / "dist" / f"{name}.zip"
     target.parent.mkdir(exist_ok=True)
     files = {
-        "TableEditor.exe": EXE,
+        "RustCrispSheet.exe": EXE,
         "使い方.md": ROOT / "docs" / "USAGE.md",
         "関数の一覧.md": ROOT / "docs" / "FUNCTIONS.md",
         "LICENSE": ROOT / "LICENSE",

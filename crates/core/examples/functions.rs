@@ -1,7 +1,7 @@
 //! 使える関数の一覧（docs/FUNCTIONS.md）を作る。
 //! `cargo run --example functions > docs/FUNCTIONS.md`
 
-use table_editor_core::functions;
+use rust_crisp_sheet_core::functions;
 
 fn main() {
     let known = functions::starting_with("", usize::MAX);

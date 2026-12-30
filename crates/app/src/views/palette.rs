@@ -4,10 +4,10 @@ use gpui::{
     AnimationExt as _, AnyElement, ClickEvent, Context, Focusable, MouseButton, Role, Window, div,
     prelude::*, px,
 };
-use table_editor_core::ColumnKind;
-use table_editor_core::chart::{ChartKind, StackMode};
-use table_editor_core::style::{Horizontal, StylePatch};
-use table_editor_core::{Axis, sort};
+use rust_crisp_sheet_core::ColumnKind;
+use rust_crisp_sheet_core::chart::{ChartKind, StackMode};
+use rust_crisp_sheet_core::style::{Horizontal, StylePatch};
+use rust_crisp_sheet_core::{Axis, sort};
 
 use crate::grid::commands::{CommandId, search_commands};
 use crate::grid::sections::{Group, Section};

@@ -1,8 +1,8 @@
 //! 右側に重なるポップアップ（フィルター・検索と置換）。表は見えたままにする。
 
 use gpui::{AnyElement, Context, Role, div, prelude::*, px};
-use table_editor_core::address::column_name;
-use table_editor_core::{filter, find};
+use rust_crisp_sheet_core::address::column_name;
+use rust_crisp_sheet_core::{filter, find};
 
 use crate::grid::m4::{FilterCondKind, FilterTab, FindScopeKind};
 use crate::views::Root;

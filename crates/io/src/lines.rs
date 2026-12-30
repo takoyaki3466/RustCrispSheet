@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use table_editor_core::layout::Structure;
-use table_editor_core::{Axis, Book, Content, Value};
+use rust_crisp_sheet_core::layout::Structure;
+use rust_crisp_sheet_core::{Axis, Book, Content, Value};
 
 use crate::diff::{RowHash, longest_increasing};
 
@@ -164,7 +164,7 @@ pub(crate) fn find_moves(
 
 #[cfg(test)]
 mod tests {
-    use table_editor_core::Pos;
+    use rust_crisp_sheet_core::Pos;
 
     use super::*;
 

@@ -6,7 +6,7 @@ use gpui::{
     Bounds, Div, Font, FontWeight, Hsla, Pixels, Rgba, TextAlign, canvas, div, font, point,
     prelude::*, px, rgb, size,
 };
-use table_editor_core::chart::{
+use rust_crisp_sheet_core::chart::{
     AxisScale, BarSeriesData, CategoryTick, ChartData, ChartPayload, LegendPosition, LinePoint,
     LineSeriesData, PieData, PieSlice, ScatterSeriesData, StackMode, format_tick,
 };

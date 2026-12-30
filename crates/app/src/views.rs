@@ -37,9 +37,9 @@ use gpui::{
     Pixels, Point, Role, ScrollHandle, Stateful, Subscription, Task, TitlebarOptions, Window,
     WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, size,
 };
-use table_editor_core::chart::ChartKind;
-use table_editor_core::style::BorderKind;
-use table_editor_io::backup::Found;
+use rust_crisp_sheet_core::chart::ChartKind;
+use rust_crisp_sheet_core::style::BorderKind;
+use rust_crisp_sheet_io::backup::Found;
 
 use crate::backups::Keeper;
 use crate::files::{FileJob, SaveConsent, SaveQuestion};
@@ -60,7 +60,7 @@ use crate::settings::Settings;
 use crate::theme::Theme;
 use crate::widgets::{glyph, icon_button, motion};
 
-pub(crate) const NAME: &str = "TableEditor";
+pub(crate) const NAME: &str = "RustCrispSheet";
 /// 窓の端と、浮いた部品の間。
 pub(crate) const EDGE: f32 = 12.;
 /// 機能の列の幅。
@@ -175,7 +175,7 @@ pub struct Root {
     pub(crate) found_backups: Vec<Found>,
     pub(crate) backing_up: bool,
     /// 控えを止めるためのもの。編集に譲らない控えも、終わるときには止める。
-    pub(crate) backup_watch: std::sync::Arc<table_editor_io::Watch>,
+    pub(crate) backup_watch: std::sync::Arc<rust_crisp_sheet_io::Watch>,
     pub(crate) backup_failed: bool,
     pub(crate) history: history::HistoryView,
     pub(crate) sharing: sharing::Sharing,

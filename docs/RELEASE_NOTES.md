@@ -1,4 +1,4 @@
-Windows 11 用の軽い表計算アプリ TableEditor の、最初の版です。
+Windows 11 用の軽い表計算アプリ RustCrispSheet の、最初の版です。
 
 ## 主な機能
 - xlsx、xlsm、CSV、TSV を開いて編集し、保存できます。打った文字を勝手に変えません。
@@ -11,14 +11,14 @@ Windows 11 用の軽い表計算アプリ TableEditor の、最初の版です�
 - 通信、広告、ログインはありません。
 
 ## 使い始める
-1. `TableEditor-0.1.0-windows-x64.zip` をダウンロードして、すべて展開します。
-2. `TableEditor.exe` を起動します。インストールは要りません。
+1. `RustCrispSheet-0.1.0-windows-x64.zip` をダウンロードして、すべて展開します。
+2. `RustCrispSheet.exe` を起動します。インストールは要りません。
 
 署名が付いていないため、初めての起動で「Windows によって PC が保護されました」と出ることがあります。
 下のコマンドの結果が `.sha256` のファイルと同じなら、「詳細情報」→「実行」で起動できます。
 
 ```powershell
-Get-FileHash .\TableEditor-0.1.0-windows-x64.zip
+Get-FileHash .\RustCrispSheet-0.1.0-windows-x64.zip
 ```
 
 ## できないこと

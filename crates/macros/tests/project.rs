@@ -2,7 +2,7 @@
 
 use std::io::{Cursor, Write};
 
-use table_editor_macros::{Error, ModuleKind, NodeKind, Project, read};
+use rust_crisp_sheet_macros::{Error, ModuleKind, NodeKind, Project, read};
 
 /// 圧縮せずに入れる形で、コードを包む。
 fn packed(bytes: &[u8]) -> Vec<u8> {

@@ -2,22 +2,22 @@
 
 use std::collections::BTreeSet;
 
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS};
-use table_editor_core::chart::{
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS};
+use rust_crisp_sheet_core::chart::{
     Chart, ChartKind, LegendPosition, Placement, Series, SeriesName, StackMode, suggest,
 };
-use table_editor_core::condition::{
+use rust_crisp_sheet_core::condition::{
     self, Color as CondColor, Compare, Condition as Cond, Format as CondFormat, Rule as CondRule,
     RuleKind,
 };
-use table_editor_core::filter::{self, Filter};
-use table_editor_core::find;
-use table_editor_core::load::SheetInput;
-use table_editor_core::sizes::{DEFAULT_HEIGHT, MAX_HEIGHT};
-use table_editor_core::sort;
-use table_editor_core::style::{Border, BorderKind, Color, MergeError, StylePatch};
-use table_editor_core::validation::{self, BookSource, Kind as ValKind, ListSource, Outcome};
-use table_editor_core::{
+use rust_crisp_sheet_core::filter::{self, Filter};
+use rust_crisp_sheet_core::find;
+use rust_crisp_sheet_core::load::SheetInput;
+use rust_crisp_sheet_core::sizes::{DEFAULT_HEIGHT, MAX_HEIGHT};
+use rust_crisp_sheet_core::sort;
+use rust_crisp_sheet_core::style::{Border, BorderKind, Color, MergeError, StylePatch};
+use rust_crisp_sheet_core::validation::{self, BookSource, Kind as ValKind, ListSource, Outcome};
+use rust_crisp_sheet_core::{
     Area, Axis, Book, Cell, ChartEntry, Content, EditError, Frozen, MergeCellsError, Pos,
     SheetExtras, Sizes, SortExecError, Value,
 };

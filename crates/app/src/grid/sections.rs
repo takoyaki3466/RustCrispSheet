@@ -1,6 +1,6 @@
 //! 左の「機能の列」と操作盤の区分け（N10）。GPUI に依存しない。
 
-use table_editor_core::help::Purpose;
+use rust_crisp_sheet_core::help::Purpose;
 
 use crate::grid::m4::SidePanel;
 

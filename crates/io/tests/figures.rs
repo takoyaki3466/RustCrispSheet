@@ -5,11 +5,11 @@ mod common;
 use std::io::Cursor;
 
 use common::{part, sample_with};
-use table_editor_core::figure::{Body, Order, Picture, Shape, ShapeKind, placed};
-use table_editor_core::style::Color;
-use table_editor_core::{Book, Pos};
-use table_editor_io::Watch;
-use table_editor_io::xlsx::{Opened, Template, open, save};
+use rust_crisp_sheet_core::figure::{Body, Order, Picture, Shape, ShapeKind, placed};
+use rust_crisp_sheet_core::style::Color;
+use rust_crisp_sheet_core::{Book, Pos};
+use rust_crisp_sheet_io::Watch;
+use rust_crisp_sheet_io::xlsx::{Opened, Template, open, save};
 
 fn load(bytes: Vec<u8>) -> Opened {
     open(bytes.into(), &Watch::default()).unwrap()

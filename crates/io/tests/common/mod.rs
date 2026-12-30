@@ -4,7 +4,7 @@
 use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
 
-use table_editor_core::{Book, Pos};
+use rust_crisp_sheet_core::{Book, Pos};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 

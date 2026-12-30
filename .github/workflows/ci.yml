@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  PACKAGES: -p table_editor_core -p table_editor_io -p table_editor_macros -p table_editor
+  PACKAGES: -p rust_crisp_sheet_core -p rust_crisp_sheet_io -p rust_crisp_sheet_macros -p rust_crisp_sheet
 
 jobs:
   check:
@@ -58,5 +58,5 @@ jobs:
       - run: python scripts/package.py
       - uses: actions/upload-artifact@v4
         with:
-          name: TableEditor
+          name: RustCrispSheet
           path: dist/*

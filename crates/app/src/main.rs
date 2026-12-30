@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
 
 fn main() {
-    table_editor::run();
+    rust_crisp_sheet::run();
 }

@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use table_editor_core::figure::{Body, Figure, Picture, PictureKind, Shape, ShapeKind};
-use table_editor_core::style::Color;
+use rust_crisp_sheet_core::figure::{Body, Figure, Picture, PictureKind, Shape, ShapeKind};
+use rust_crisp_sheet_core::style::Color;
 
 use super::chart::{DRAWING, Grid, RELATION, SHEET_DRAWING, read_anchor, same_place, write_anchor};
 use super::color::{Palette, to_number};

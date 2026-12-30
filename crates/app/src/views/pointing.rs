@@ -8,9 +8,9 @@ use gpui::{
     AnyElement, App, Context, CursorStyle, Entity, Focusable, Modifiers, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Window, deferred, div, prelude::*, px,
 };
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::entry::{self, Spot};
-use table_editor_core::{Area, Book};
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::entry::{self, Spot};
+use rust_crisp_sheet_core::{Area, Book};
 
 use crate::grid::DragMode;
 use crate::grid::batch::{

@@ -7,7 +7,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use table_editor_io::Error;
+use rust_crisp_sheet_io::Error;
 
 use crate::settings::Settings;
 
@@ -88,7 +88,8 @@ mod tests {
 
     #[test]
     fn old_lines_move_aside() {
-        let folder = std::env::temp_dir().join(format!("table_editor_log_{}", std::process::id()));
+        let folder =
+            std::env::temp_dir().join(format!("rust_crisp_sheet_log_{}", std::process::id()));
         let path = folder.join("errors.log");
         append(&path, "1つ目", 10).unwrap();
         append(&path, "2つ目", 10).unwrap();
@@ -106,7 +107,7 @@ mod tests {
             Error::Damaged(secret()),
             Error::Unwritable(secret()),
             Error::Unencodable { encoding: "Shift_JIS", count: 1, first: secret() },
-            Error::Edit(table_editor_core::EditError::Engine(secret())),
+            Error::Edit(rust_crisp_sheet_core::EditError::Engine(secret())),
             Error::Io(std::io::Error::other(secret())),
         ] {
             let code = error.code();

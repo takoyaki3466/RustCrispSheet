@@ -3,11 +3,11 @@
 mod common;
 
 use common::{Folder, dump, part, sample};
-use table_editor_core::style::StylePatch;
-use table_editor_core::{Area, ColumnKind, Pos, Value};
-use table_editor_io::backup::Backups;
-use table_editor_io::csv::CsvChoice;
-use table_editor_io::{Document, Error, Watch};
+use rust_crisp_sheet_core::style::StylePatch;
+use rust_crisp_sheet_core::{Area, ColumnKind, Pos, Value};
+use rust_crisp_sheet_io::backup::Backups;
+use rust_crisp_sheet_io::csv::CsvChoice;
+use rust_crisp_sheet_io::{Document, Error, Watch};
 
 fn open(path: &std::path::Path) -> Document {
     Document::open(path, CsvChoice::default(), &Watch::default()).unwrap()

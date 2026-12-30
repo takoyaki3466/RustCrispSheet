@@ -28,9 +28,9 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, actions,
     canvas, div, prelude::*, px,
 };
-use table_editor_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
-use table_editor_core::refs::Shape;
-use table_editor_core::{Area, Axis, ChartId};
+use rust_crisp_sheet_core::address::{MAX_COLUMNS, MAX_ROWS, Pos};
+use rust_crisp_sheet_core::refs::Shape;
+use rust_crisp_sheet_core::{Area, Axis, ChartId};
 
 use crate::grid::document::VisibleCache;
 use crate::grid::figures::{FigureCache, FigureMove};
